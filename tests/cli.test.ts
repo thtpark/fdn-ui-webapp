@@ -20,12 +20,18 @@ describe("fdn-ui-web CLI service manager", () => {
   beforeAll(() => {
     stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-ui-cli-test-"));
     if (!fs.existsSync(cliBundle)) {
+      if (!fs.existsSync(path.join(rootDir, "dist", "index.html"))) {
+        execFileSync(process.execPath, [path.join(rootDir, "node_modules", "vite", "bin", "vite.js"), "build"], {
+          cwd: rootDir,
+          stdio: "pipe",
+        });
+      }
       execFileSync(process.execPath, [path.join(rootDir, "scripts", "build-cli-executable.mjs"), "--bundle-only"], {
         cwd: rootDir,
         stdio: "pipe",
       });
     }
-  });
+  }, 60_000);
 
   afterAll(() => {
     try {

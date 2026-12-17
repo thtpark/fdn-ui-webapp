@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildGlobalArgs, buildMutationArguments, buildReadArguments } from "../shared/commands";
+import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
 import { checkWritePolicy } from "../shared/writePolicy";
@@ -90,6 +90,10 @@ describe("CLI commands, policies, and entity references", () => {
       usesStdin: false,
     });
 
+    expect(queryKey({ kind: "files", archived: false })).toBe(queryKey({ kind: "files" }));
+    expect(queryKey({ kind: "roomMessages", id: "room_1", limit: 0 })).toBe(
+      queryKey({ kind: "roomMessages", id: "room_1" }),
+    );
     expect(
       buildGlobalArgs(
         { executable: "/usr/local/bin/agent-cli", configuration: "/etc/fdn/config.json" },

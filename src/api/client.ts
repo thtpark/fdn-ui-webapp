@@ -192,11 +192,15 @@ export type ServerWsMessage =
   | { type: "chat_update"; conversation: ChatConversation }
   | { type: "chat_ui_effect"; effect: { type: string; payload: Record<string, unknown> } };
 
-export function connectEventSocket(onMessage: (msg: ServerWsMessage) => void): () => void {
+export function connectEventSocket(
+  onMessage: (msg: ServerWsMessage) => void,
+  onReconnect?: () => void,
+): () => void {
   if (typeof window === "undefined" || typeof WebSocket === "undefined") {
     return () => {};
   }
   let closed = false;
+  let hasConnectedOnce = false;
   let ws: WebSocket | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -205,6 +209,12 @@ export function connectEventSocket(onMessage: (msg: ServerWsMessage) => void): (
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const url = `${protocol}//${window.location.host}/ws`;
     ws = new WebSocket(url);
+    ws.onopen = () => {
+      if (hasConnectedOnce) {
+        onReconnect?.();
+      }
+      hasConnectedOnce = true;
+    };
     ws.onmessage = (ev) => {
       try {
         onMessage(JSON.parse(String(ev.data)) as ServerWsMessage);

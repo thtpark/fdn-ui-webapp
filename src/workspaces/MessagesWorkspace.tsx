@@ -40,6 +40,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     getResource,
     loadResource,
     executeMutation,
+    acknowledgeRoomRead,
     manualAvailable,
     isFounder,
     navigate,
@@ -67,6 +68,20 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   const [newRoomMembers, setNewRoomMembers] = useState<string[]>([]);
 
   const endRef = useRef<HTMLDivElement | null>(null);
+  const lastAckedReadRef = useRef<Map<string, string>>(new Map());
+  const [tabVisible, setTabVisible] = useState(
+    () => typeof document === "undefined" || document.visibilityState === "visible",
+  );
+
+  useEffect(() => {
+    const updateVisibility = () => setTabVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", updateVisibility);
+    window.addEventListener("focus", updateVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", updateVisibility);
+      window.removeEventListener("focus", updateVisibility);
+    };
+  }, []);
 
   useEffect(() => {
     setShowingAssistant(initialAssistant);
@@ -75,7 +90,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   useEffect(() => {
     void loadResource({ kind: "rooms" });
     void loadResource({ kind: "inbox", limit: 50 });
-  }, []);
+  }, [loadResource]);
 
   const inboxItems = extractItems(getResource({ kind: "inbox", limit: 50 }).value);
   const handoffAlerts = useMemo(
@@ -121,20 +136,33 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     }
   }, [showingAssistant, selectedRoomId, filteredRooms, setSelectedRoomId]);
 
-  const activeRoom = useMemo(
-    () => rooms.find((r) => asString(r.id) === selectedRoomId),
-    [rooms, selectedRoomId],
-  );
+  const roomsState = getResource({ kind: "rooms" });
+  const singleRoomState = selectedRoomId ? getResource({ kind: "room", id: selectedRoomId }) : undefined;
+
+  const activeRoom = useMemo(() => {
+    if (!selectedRoomId) return undefined;
+    const fromList = rooms.find((r) => asString(r.id) === selectedRoomId);
+    const fromSingle = asObject(singleRoomState?.value);
+    if (fromSingle && fromList) {
+      return (singleRoomState?.loadedAt ?? 0) >= (roomsState.loadedAt ?? 0) ? fromSingle : fromList;
+    }
+    return fromSingle ?? fromList;
+  }, [rooms, selectedRoomId, singleRoomState?.value, singleRoomState?.loadedAt, roomsState.loadedAt]);
 
   useEffect(() => {
     if (selectedRoomId && !showingAssistant) {
+      void loadResource({ kind: "room", id: selectedRoomId });
       void loadResource({ kind: "roomMessages", id: selectedRoomId });
     }
-  }, [selectedRoomId, showingAssistant]);
+  }, [selectedRoomId, showingAssistant, loadResource]);
+
+  const roomMessagesState = selectedRoomId
+    ? getResource({ kind: "roomMessages", id: selectedRoomId })
+    : undefined;
 
   const roomMessages = useMemo(() => {
     if (!selectedRoomId) return [];
-    const items = extractItems(getResource({ kind: "roomMessages", id: selectedRoomId }).value);
+    const items = extractItems(roomMessagesState?.value);
     return [...items].sort((a, b) => {
       const ta = asNumber(a.created_at) ?? 0;
       const tb = asNumber(b.created_at) ?? 0;
@@ -144,7 +172,53 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
       if (sa !== sb) return sa - sb;
       return (asString(a.id) ?? "").localeCompare(asString(b.id) ?? "");
     });
-  }, [selectedRoomId, getResource]);
+  }, [selectedRoomId, roomMessagesState?.value]);
+
+  // Automatically acknowledge unread messages once displayed in the currently open room
+  useEffect(() => {
+    const actorId = snapshot.actor?.id;
+    if (
+      !snapshot.connected ||
+      !actorId ||
+      !selectedRoomId ||
+      showingAssistant ||
+      !tabVisible ||
+      !roomMessagesState?.loadedAt
+    ) {
+      return;
+    }
+    const unreadIncoming = roomMessages.filter((msg) => {
+      const senderId = asString(msg.sender_id);
+      if (!senderId || senderId === actorId) return false;
+      const readers = (asArray(msg.read_by) ?? [])
+        .map((x) => asString(asObject(x)?.agent_id) ?? asString(x) ?? "")
+        .filter(Boolean);
+      return !readers.includes(actorId);
+    });
+    const roomUnreadCount = asNumber(activeRoom?.unread_count) ?? 0;
+    if (unreadIncoming.length === 0 && roomUnreadCount <= 0) {
+      return;
+    }
+    const latestUnread = unreadIncoming[unreadIncoming.length - 1];
+    const latestVisible = roomMessages[roomMessages.length - 1];
+    const upToId = asString(latestUnread?.id) ?? asString(latestVisible?.id);
+    const dedupeKey = upToId ?? `__all__:${roomUnreadCount}`;
+    if (lastAckedReadRef.current.get(selectedRoomId) === dedupeKey) {
+      return;
+    }
+    lastAckedReadRef.current.set(selectedRoomId, dedupeKey);
+    void acknowledgeRoomRead(selectedRoomId, upToId);
+  }, [
+    snapshot.connected,
+    snapshot.actor?.id,
+    selectedRoomId,
+    showingAssistant,
+    tabVisible,
+    roomMessagesState?.loadedAt,
+    roomMessages,
+    activeRoom?.unread_count,
+    acknowledgeRoomRead,
+  ]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -436,12 +510,10 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
                 <button
                   type="button"
                   className="btn btn-sm"
-                  onClick={() =>
-                    void executeMutation(
-                      { kind: "roomRead", target: asString(activeRoom.id) },
-                      { refreshQueries: [{ kind: "rooms" }, { kind: "roomMessages", id: asString(activeRoom.id) }] },
-                    )
-                  }
+                  onClick={() => {
+                    const id = asString(activeRoom.id);
+                    if (id) void acknowledgeRoomRead(id);
+                  }}
                 >
                   <CheckCheck size={13} /> Mark all read
                 </button>

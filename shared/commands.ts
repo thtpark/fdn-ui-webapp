@@ -45,7 +45,11 @@ export function queryKey(query: ReadQuery): string {
   const ordered: Record<string, unknown> = { kind: query.kind };
   const record = query as unknown as Record<string, unknown>;
   const keys = Object.keys(record)
-    .filter((k) => k !== "kind" && record[k] !== undefined && record[k] !== "")
+    .filter((k) => {
+      if (k === "kind") return false;
+      const v = record[k];
+      return v !== undefined && v !== "" && v !== false && v !== 0;
+    })
     .sort();
   for (const k of keys) {
     ordered[k] = record[k];

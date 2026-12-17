@@ -103,6 +103,7 @@ export interface AppContextValue {
     mutation: Mutation,
     opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
   ) => Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }>;
+  acknowledgeRoomRead: (roomId: string, upToMessageId?: string) => Promise<void>;
   proposals: ProposalRecord[];
   refreshProposals: () => Promise<void>;
 
@@ -298,17 +299,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return next;
     } catch (err) {
       const failure = err instanceof Error ? err.message : String(err);
-      const next: ResourceState = {
-        loading: false,
-        value: resources[key]?.value,
-        loadedAt: resources[key]?.loadedAt,
-        failure,
-        warnings: [],
-      };
-      setResources((prev) => ({ ...prev, [key]: next }));
-      return next;
+      let nextState: ResourceState = { loading: false, failure, warnings: [] };
+      setResources((prev) => {
+        nextState = {
+          loading: false,
+          value: prev[key]?.value,
+          loadedAt: prev[key]?.loadedAt,
+          failure,
+          warnings: [],
+        };
+        return { ...prev, [key]: nextState };
+      });
+      return nextState;
     }
-  }, [resources]);
+  }, []);
 
   const refreshProposals = useCallback(async () => {
     try {
@@ -328,6 +332,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
+  const activeSubscriptions = useMemo<ReadQuery[]>(() => {
+    const list: ReadQuery[] = [
+      { kind: "status" },
+      { kind: "agents" },
+      { kind: "projects" },
+      { kind: "rooms" },
+      { kind: "tasks", limit: 200 },
+      { kind: "taskSummary" },
+      { kind: "mentions" },
+      { kind: "files" },
+      { kind: "publications" },
+      { kind: "work" },
+      { kind: "inbox", limit: 50 },
+    ];
+    if (selectedRoomId) {
+      list.push({ kind: "room", id: selectedRoomId });
+      list.push({ kind: "roomMessages", id: selectedRoomId });
+    }
+    if (selectedTaskId) {
+      list.push({ kind: "task", id: selectedTaskId });
+      list.push({ kind: "discussion", id: selectedTaskId });
+      list.push({ kind: "runs", id: selectedTaskId });
+    }
+    if (selectedAgentId) {
+      list.push({ kind: "agent", id: selectedAgentId });
+    }
+    if (selectedProjectId) {
+      list.push({ kind: "project", id: selectedProjectId });
+    }
+    if (selectedFileId) {
+      list.push({ kind: "file", id: selectedFileId });
+    }
+    return list;
+  }, [selectedRoomId, selectedTaskId, selectedAgentId, selectedProjectId, selectedFileId]);
+
+  const activeSubscriptionsRef = useRef<ReadQuery[]>(activeSubscriptions);
+  activeSubscriptionsRef.current = activeSubscriptions;
+
   const refreshCore = useCallback(async () => {
     const coreQueries: ReadQuery[] = [
       { kind: "agents" },
@@ -342,9 +384,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       { kind: "inbox", limit: 50 },
     ];
     await Promise.all(coreQueries.map((q) => loadResource(q)));
-    void api.setSubscriptions(coreQueries).catch(() => {});
+    void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
     await refreshProposals();
   }, [loadResource, refreshProposals]);
+
+  // Keep CLI observer subscriptions synced with the active workspace & selection
+  useEffect(() => {
+    if (!snapshot.connected) return;
+    void api.setSubscriptions(activeSubscriptions).catch(() => {});
+  }, [snapshot.connected, activeSubscriptions]);
+
+  const acknowledgeRoomRead = useCallback(
+    async (roomId: string, upToMessageId?: string) => {
+      if (!snapshot.connected || !roomId) return;
+      try {
+        const body: JSONObject = upToMessageId ? { up_to_message_id: upToMessageId } : {};
+        await api.mutate({
+          mutation: { kind: "roomRead", target: roomId, body },
+        });
+        await Promise.all([
+          loadResource({ kind: "rooms" }),
+          loadResource({ kind: "room", id: roomId }),
+          loadResource({ kind: "roomMessages", id: roomId }),
+        ]);
+      } catch {
+        // Leave explicit notice untouched for background read receipts
+      }
+    },
+    [snapshot.connected, loadResource],
+  );
 
   const connect = useCallback(
     async (opts: { preview?: boolean; settings?: ConnectionSettings }) => {
@@ -549,39 +617,68 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // WebSocket live events
   useEffect(() => {
-    return connectEventSocket((msg) => {
-      if (msg.type === "connection_snapshot") {
-        setSnapshot(msg.snapshot);
-      } else if (msg.type === "observation") {
-        if (msg.event.type === "snapshot") {
-          const { queryKey: qk, response } = msg.event;
-          setResources((prev) => ({
-            ...prev,
-            [qk]: {
-              loading: false,
-              loadedAt: Date.now(),
-              value: response.data,
-              warnings: response.warnings,
-            },
-          }));
+    return connectEventSocket(
+      (msg) => {
+        if (msg.type === "connection_snapshot") {
+          setSnapshot(msg.snapshot);
+        } else if (msg.type === "observation") {
+          if (msg.event.type === "snapshot") {
+            const { queryKey: qk, response } = msg.event;
+            setResources((prev) => ({
+              ...prev,
+              [qk]: {
+                loading: false,
+                loadedAt: Date.now(),
+                value: response.data,
+                warnings: response.warnings,
+              },
+            }));
+          }
+        } else if (msg.type === "chat_update") {
+          setChats((prev) => [
+            msg.conversation,
+            ...prev.filter((c) => c.id !== msg.conversation.id),
+          ]);
+        } else if (msg.type === "chat_ui_effect") {
+          if (msg.effect.type === "navigate") {
+            const sec = String(msg.effect.payload.section ?? "tasks") as WorkspaceSection;
+            navigate(sec);
+          } else if (msg.effect.type === "open_sheet") {
+            const sheet = String(msg.effect.payload.sheet ?? "");
+            if (sheet === "agent_add") setShowAgentAddition(true);
+            else if (sheet === "providers") navigate("providers");
+          }
         }
-      } else if (msg.type === "chat_update") {
-        setChats((prev) => [
-          msg.conversation,
-          ...prev.filter((c) => c.id !== msg.conversation.id),
-        ]);
-      } else if (msg.type === "chat_ui_effect") {
-        if (msg.effect.type === "navigate") {
-          const sec = String(msg.effect.payload.section ?? "tasks") as WorkspaceSection;
-          navigate(sec);
-        } else if (msg.effect.type === "open_sheet") {
-          const sheet = String(msg.effect.payload.sheet ?? "");
-          if (sheet === "agent_add") setShowAgentAddition(true);
-          else if (sheet === "providers") navigate("providers");
+      },
+      () => {
+        // Re-sync live observer subscriptions and visible room state after a WS reconnect
+        void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
+        const roomId = currentRouteRef.current.roomId;
+        void loadResource({ kind: "rooms" });
+        if (roomId) {
+          void loadResource({ kind: "room", id: roomId });
+          void loadResource({ kind: "roomMessages", id: roomId });
         }
+      },
+    );
+  }, [navigate, loadResource]);
+
+  // Re-sync subscriptions and visible data when returning to the browser tab
+  useEffect(() => {
+    if (!snapshot.connected) return;
+    const onVisibility = () => {
+      if (document.visibilityState !== "visible") return;
+      void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
+      void loadResource({ kind: "rooms" });
+      const roomId = currentRouteRef.current.roomId;
+      if (roomId) {
+        void loadResource({ kind: "room", id: roomId });
+        void loadResource({ kind: "roomMessages", id: roomId });
       }
-    });
-  }, [navigate]);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [snapshot.connected, loadResource]);
 
   // Keyboard shortcuts & Electron menu actions
   useEffect(() => {
@@ -751,6 +848,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     loadResource,
     refreshCore,
     executeMutation,
+    acknowledgeRoomRead,
     proposals,
     refreshProposals,
     agents,

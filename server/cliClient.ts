@@ -88,6 +88,9 @@ class ObserverSession {
   private subscriptions = new Map<string, ReadQuery>();
   private listeners = new Set<(ev: ObservationEvent) => void>();
   private buffer = "";
+  private closed = false;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectDelayMs = 1000;
 
   constructor(private readonly settings: ConnectionSettings) {}
 
@@ -213,6 +216,7 @@ class ObserverSession {
         return;
       }
       this.ready = true;
+      this.reconnectDelayMs = 1000;
       for (const r of this.readyResolvers) r.resolve();
       this.readyResolvers = [];
       this.emit({ type: "connection", live: true });
@@ -293,6 +297,19 @@ class ObserverSession {
     await this.request({ op: "subscribe", queries: Array.from(map.values()) });
   }
 
+  private scheduleReconnect(): void {
+    if (this.closed || this.reconnectTimer || this.subscriptions.size === 0) return;
+    const delay = this.reconnectDelayMs;
+    this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, 5000);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closed || this.subscriptions.size === 0) return;
+      void this.start().catch(() => {
+        this.scheduleReconnect();
+      });
+    }, delay);
+  }
+
   private failAll(failure: CLIFailure): void {
     this.ready = false;
     const child = this.child;
@@ -308,9 +325,17 @@ class ObserverSession {
     }
     this.pending.clear();
     this.emit({ type: "connection", live: false });
+    if (!this.closed && failure.retryable) {
+      this.scheduleReconnect();
+    }
   }
 
   public async close(): Promise<void> {
+    this.closed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.subscriptions.clear();
     this.failAll({
       code: "cancelled",

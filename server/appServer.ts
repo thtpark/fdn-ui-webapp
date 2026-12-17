@@ -332,6 +332,22 @@ export class FoundationLocalServer {
       this.connected = true;
 
       this.unsubObserver = adapter.onObservation((event: ObservationEvent) => {
+        if (event.type === "snapshot" && event.query.kind === "status") {
+          try {
+            const nextActor = parseAgentSnapshot(event.response.data);
+            const changed =
+              !this.actor ||
+              this.actor.mode !== nextActor.mode ||
+              this.actor.revision !== nextActor.revision ||
+              this.actor.active !== nextActor.active;
+            this.actor = nextActor;
+            if (changed) {
+              this.broadcastWs({ type: "connection_snapshot", snapshot: this.getConnectionSnapshot() });
+            }
+          } catch {
+            // Keep previous actor snapshot
+          }
+        }
         this.broadcastWs({ type: "observation", event });
       });
 

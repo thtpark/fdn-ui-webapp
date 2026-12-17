@@ -10,6 +10,7 @@ import {
   openBrowserUrl,
   writeServiceState,
 } from "../cli/manager";
+import { discoverInstalledCLIs, isValidExecutablePath } from "../server/cliDiscovery";
 
 describe("fdn-ui-web CLI service manager", () => {
   let stateDir = "";
@@ -150,5 +151,61 @@ describe("fdn-ui-web CLI service manager", () => {
 
     const afterStatus = await getServiceStatus(stateDir);
     expect(afterStatus.running).toBe(false);
+  });
+});
+
+describe("automatic agent-cli discovery", () => {
+  it("discovers an executable agent-cli and infers companion ../config/agent.json", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-discover-"));
+    const binDir = path.join(tmpRoot, "bin");
+    const cfgDir = path.join(tmpRoot, "config");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(cfgDir, { recursive: true });
+
+    const fakeCli = path.join(binDir, "agent-cli");
+    const fakeCfg = path.join(cfgDir, "agent.json");
+    fs.writeFileSync(fakeCli, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+    fs.writeFileSync(fakeCfg, "{}", "utf8");
+
+    const nonExec = path.join(tmpRoot, "not-exec");
+    fs.writeFileSync(nonExec, "plain", { mode: 0o644 });
+
+    try {
+      expect(isValidExecutablePath(fakeCli)).toBe(true);
+      expect(isValidExecutablePath(nonExec)).toBe(false);
+      expect(isValidExecutablePath("relative/agent-cli")).toBe(false);
+
+      const discovered = discoverInstalledCLIs([binDir]);
+      const match = discovered.find((c) => c.executable === path.resolve(fakeCli));
+      expect(match).toBeDefined();
+      expect(match?.configuration).toBe(path.resolve(fakeCfg));
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("prioritizes FOUNDATION_CLI and FOUNDATION_CONFIG environment variables", () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-discover-env-"));
+    const fakeCli = path.join(tmpRoot, "custom-agent-cli");
+    const fakeCfg = path.join(tmpRoot, "custom-agent.json");
+    fs.writeFileSync(fakeCli, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+    fs.writeFileSync(fakeCfg, "{}", "utf8");
+
+    const prevCli = process.env.FOUNDATION_CLI;
+    const prevCfg = process.env.FOUNDATION_CONFIG;
+    process.env.FOUNDATION_CLI = fakeCli;
+    process.env.FOUNDATION_CONFIG = fakeCfg;
+    try {
+      const discovered = discoverInstalledCLIs();
+      expect(discovered[0]?.executable).toBe(path.resolve(fakeCli));
+      expect(discovered[0]?.configuration).toBe(path.resolve(fakeCfg));
+      expect(discovered[0]?.source).toBe("Environment variable");
+    } finally {
+      if (prevCli === undefined) delete process.env.FOUNDATION_CLI;
+      else process.env.FOUNDATION_CLI = prevCli;
+      if (prevCfg === undefined) delete process.env.FOUNDATION_CONFIG;
+      else process.env.FOUNDATION_CONFIG = prevCfg;
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

@@ -133,7 +133,11 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
                   <div className="row-between small muted">
                     <span>{asBool(item.founder) ? "Founder" : "Agent"}</span>
                     <span>
-                      {usageObj ? `${asString(usageObj.credits) ?? "0.00"} cr` : "0.00 cr"}
+                      {(() => {
+                        const t = asObject(usageObj?.totals) ?? usageObj;
+                        const cr = asString(t?.credits);
+                        return cr ? `${Number(cr).toFixed(2)} cr` : "0.00 cr";
+                      })()}
                     </span>
                   </div>
                 ) : (
@@ -173,6 +177,10 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
   const rev = asNumber(agent.revision) ?? 1;
   const statusObj = asObject(agent.status);
   const usageObj = asObject(agent.usage);
+  const usageTotals = asObject(usageObj?.totals) ?? usageObj;
+  const prefsObj = asObject(agent.preferences);
+  const prefProvider = asString(prefsObj?.provider) ?? asString(agent.preferred_provider);
+  const prefModel = asString(prefsObj?.model) ?? asString(agent.preferred_model);
   const isSelf = id === snapshot.actor?.id;
 
   return (
@@ -305,8 +313,8 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
               </div>
             </div>
             <div className="mono" style={{ fontWeight: 600 }}>
-              {asString(agent.preferred_provider) || "Worker default"} /{" "}
-              {asString(agent.preferred_model) || "Session default"}
+              {prefProvider || "Worker default"} /{" "}
+              {prefModel || "Session default"}
             </div>
             <div className="small muted" style={{ marginTop: 6 }}>
               Only fresh authenticated model choices reported by this computer are selectable.
@@ -352,16 +360,18 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
           <div className="metrics-grid">
             <div className="metric-card">
               <div className="metric-label">Credits</div>
-              <div className="metric-value">{asString(usageObj?.credits) ?? "0.00"}</div>
+              <div className="metric-value">
+                {asString(usageTotals?.credits) ? Number(asString(usageTotals?.credits)).toFixed(2) : "0.00"}
+              </div>
             </div>
             <div className="metric-card">
               <div className="metric-label">Invocations</div>
-              <div className="metric-value">{asNumber(usageObj?.invocations) ?? 0}</div>
+              <div className="metric-value">{asNumber(usageTotals?.invocations) ?? 0}</div>
             </div>
             <div className="metric-card">
               <div className="metric-label">Total tokens</div>
               <div className="metric-value">
-                {(asNumber(usageObj?.total_tokens) ?? 0).toLocaleString()}
+                {(asNumber(usageTotals?.total_tokens) ?? 0).toLocaleString()}
               </div>
             </div>
           </div>

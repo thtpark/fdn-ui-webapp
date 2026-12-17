@@ -15,7 +15,7 @@ import type {
   ReadQuery,
   ResourceState,
 } from "@shared/types";
-import { asArray, asNumber, asObject, asString } from "@shared/types";
+import { asNumber, asString, extractItems } from "@shared/types";
 import { queryKey } from "@shared/commands";
 import {
   DEFAULT_TASK_FILTERS,
@@ -646,32 +646,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [createChat, goBack, navigate, refreshCore, snapshot]);
 
-  // Derived caches
+  // Derived caches (supports both top-level array and { items: [...] } responses)
   const agents = useMemo(
-    () => (asArray(asObject(getResource({ kind: "agents" }).value)?.items) as JSONObject[]) ?? [],
+    () => extractItems(getResource({ kind: "agents" }).value),
     [getResource],
   );
   const projects = useMemo(
-    () => (asArray(asObject(getResource({ kind: "projects" }).value)?.items) as JSONObject[]) ?? [],
+    () => extractItems(getResource({ kind: "projects" }).value),
     [getResource],
   );
   const rooms = useMemo(
-    () => (asArray(asObject(getResource({ kind: "rooms" }).value)?.items) as JSONObject[]) ?? [],
+    () => extractItems(getResource({ kind: "rooms" }).value),
     [getResource],
   );
   const tasksCache = useMemo(
-    () =>
-      (asArray(asObject(getResource({ kind: "tasks", limit: 200 }).value)?.items) as JSONObject[]) ??
-      [],
+    () => extractItems(getResource({ kind: "tasks", limit: 200 }).value),
     [getResource],
   );
   const files = useMemo(
-    () => (asArray(asObject(getResource({ kind: "files" }).value)?.items) as JSONObject[]) ?? [],
+    () => extractItems(getResource({ kind: "files" }).value),
     [getResource],
   );
   const publications = useMemo(
-    () =>
-      (asArray(asObject(getResource({ kind: "publications" }).value)?.items) as JSONObject[]) ?? [],
+    () => extractItems(getResource({ kind: "publications" }).value),
     [getResource],
   );
 

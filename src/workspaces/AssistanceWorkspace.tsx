@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { KeyRound, Monitor, Shield, Terminal, Trash2 } from "lucide-react";
-import type { JSONObject } from "@shared/types";
-import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import { asBool, asNumber, asString, extractItems } from "@shared/types";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, StateBadge } from "../components/Common";
 
@@ -36,9 +35,9 @@ export const AssistanceWorkspace: React.FC = () => {
     }
   }, [selectedAgent, agents]);
 
-  const grants = (asArray(asObject(getResource({ kind: "grants" }).value)?.items) as JSONObject[]) ?? [];
-  const screens = (asArray(asObject(getResource({ kind: "screens" }).value)?.items) as JSONObject[]) ?? [];
-  const agentScreens = screens.filter((s) => asString(s.agent_id) === selectedAgent);
+  const grants = extractItems(getResource({ kind: "grants" }).value);
+  const screens = extractItems(getResource({ kind: "screens" }).value);
+  const agentScreens = screens.filter((s) => (asString(s.agent_id) ?? asString(s.target_id)) === selectedAgent);
   const hasRealScreen = agentScreens.some((s) => !asBool(s.headless));
 
   const createGrant = async () => {
@@ -205,11 +204,17 @@ export const AssistanceWorkspace: React.FC = () => {
                   const active = asBool(g.active) ?? false;
                   return (
                     <tr key={gid}>
-                      <td><strong>{resolveEntityLabel(asString(g.agent_id) ?? "")}</strong></td>
+                      <td><strong>{resolveEntityLabel(asString(g.target_id) ?? asString(g.agent_id) ?? "")}</strong></td>
                       <td className="mono">{asString(g.provider)}</td>
                       <td>{asString(g.mode)}</td>
                       <td><StateBadge text={active ? "active" : "revoked"} /></td>
-                      <td><EntityTimestamp seconds={asNumber(g.expires_at)} /></td>
+                      <td>
+                        {asNumber(g.expires_at) !== undefined ? (
+                          <EntityTimestamp seconds={asNumber(g.expires_at)} />
+                        ) : (
+                          <span className="small muted">Until revoked</span>
+                        )}
+                      </td>
                       <td className="row">
                         {active && (
                           <button
@@ -217,7 +222,7 @@ export const AssistanceWorkspace: React.FC = () => {
                             className="btn btn-sm"
                             onClick={() =>
                               openProtectedTerminal({
-                                title: `Assistance · ${resolveEntityLabel(asString(g.agent_id) ?? "")}`,
+                                title: `Assistance · ${resolveEntityLabel(asString(g.target_id) ?? asString(g.agent_id) ?? "")}`,
                                 subtitle: `Grant ${gid} · 5-minute TTL`,
                                 mode: asString(g.mode) === "vnc" ? "vnc" : "pty",
                                 command: ["assistance", "open", gid, "--ttl", "300"],

@@ -42,43 +42,75 @@ export const EnvironmentSection: React.FC<{ agentId: string }> = ({ agentId }) =
         <div style={{ marginTop: 12 }}>
           <ResourceContent state={state}>
             {(value) => {
-              const obj = asObject(value);
-              const problems = asArray(obj?.problems) ?? [];
+              const root = asObject(value);
+              const computers = asArray(root?.computers) ?? [];
+              const firstComp = asObject(computers[0]);
+              const obs = asObject(firstComp?.observation);
+              const sys = asObject(obs?.system);
+              const cpu = asObject(obs?.cpu);
+              const mem = asObject(obs?.memory);
+              const disk = asObject(obs?.disk);
+              const execs = (asArray(obs?.executables) ?? []).map((e) => asObject(e));
+              const cliExec = execs.find((e) => asString(e?.name) === "agent-cli") ?? execs[0];
+              const problems = asArray(root?.problems) ?? asArray(obs?.problems) ?? [];
+
+              const deviceName = asString(firstComp?.device_name) ?? asString(root?.device_name) ?? "Not reported";
+              const freshness =
+                firstComp !== undefined
+                  ? firstComp.stale === true
+                    ? "stale"
+                    : "fresh"
+                  : asString(root?.freshness) ?? "Not reported";
+              const receivedAt = asNumber(firstComp?.received_at) ?? asNumber(root?.server_received_at);
+              const osLabel = asString(sys?.os_version) ?? asString(sys?.os) ?? asString(root?.os) ?? "Not reported";
+              const kernel = asString(sys?.kernel) ?? asString(root?.kernel) ?? "Not reported";
+              const arch = asString(sys?.architecture) ?? asString(root?.architecture) ?? "Not reported";
+              const cpuModel = asString(cpu?.model) ?? asString(root?.cpu_model) ?? "Not reported";
+              const logicalCores = asNumber(cpu?.logical_cores) ?? asNumber(root?.logical_cores);
+              const physicalCores = asNumber(cpu?.physical_cores) ?? asNumber(root?.physical_cores);
+              const memTotal = asNumber(mem?.total_bytes) ?? asNumber(root?.memory_total_bytes);
+              const memAvail = asNumber(mem?.available_bytes) ?? asNumber(root?.memory_available_bytes);
+              const diskTotal = asNumber(disk?.total_bytes) ?? asNumber(root?.disk_total_bytes);
+              const diskAvail = asNumber(disk?.available_bytes) ?? asNumber(root?.disk_available_bytes);
+              const installedVer = asString(cliExec?.version) ?? asString(root?.installed_version) ?? "Not reported";
+              const runningVer = asString(cliExec?.running_version) ?? asString(cliExec?.version) ?? asString(root?.running_version) ?? "Not reported";
+              const commit = asString(cliExec?.commit) ?? asString(root?.source_commit) ?? "Not reported";
+
               return (
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                   <div className="row wrap">
-                    <strong>{asString(obj?.device_name) ?? "Not reported"}</strong>
-                    <StateBadge text={asString(obj?.freshness) ?? "Not reported"} />
-                    <EntityTimestamp seconds={asNumber(obj?.server_received_at)} label="Server received" />
+                    <strong>{deviceName}</strong>
+                    <StateBadge text={freshness} />
+                    <EntityTimestamp seconds={receivedAt} label="Server received" />
                   </div>
                   <div className="metrics-grid">
                     <div className="metric-card">
                       <div className="metric-label">OS &amp; Kernel</div>
-                      <div style={{ fontWeight: 600 }}>{asString(obj?.os) ?? "Not reported"}</div>
-                      <div className="small muted">{asString(obj?.kernel) ?? "Not reported"} · {asString(obj?.architecture) ?? "Not reported"}</div>
+                      <div style={{ fontWeight: 600 }}>{osLabel}</div>
+                      <div className="small muted">{kernel} · {arch}</div>
                     </div>
                     <div className="metric-card">
                       <div className="metric-label">Processor</div>
-                      <div style={{ fontWeight: 600 }}>{asString(obj?.cpu_model) ?? "Not reported"}</div>
+                      <div style={{ fontWeight: 600 }}>{cpuModel}</div>
                       <div className="small muted">
-                        {asNumber(obj?.logical_cores) ?? "—"} logical / {asNumber(obj?.physical_cores) ?? "—"} physical cores
+                        {logicalCores ?? "—"} logical / {physicalCores ?? "—"} physical cores
                       </div>
                     </div>
                     <div className="metric-card">
                       <div className="metric-label">Memory</div>
-                      <div style={{ fontWeight: 600 }}>{formatBytes(asNumber(obj?.memory_total_bytes))}</div>
-                      <div className="small muted">Available: {formatBytes(asNumber(obj?.memory_available_bytes))}</div>
+                      <div style={{ fontWeight: 600 }}>{formatBytes(memTotal)}</div>
+                      <div className="small muted">Available: {formatBytes(memAvail)}</div>
                     </div>
                     <div className="metric-card">
                       <div className="metric-label">State Volume</div>
-                      <div style={{ fontWeight: 600 }}>{formatBytes(asNumber(obj?.disk_total_bytes))}</div>
-                      <div className="small muted">Available: {formatBytes(asNumber(obj?.disk_available_bytes))}</div>
+                      <div style={{ fontWeight: 600 }}>{formatBytes(diskTotal)}</div>
+                      <div className="small muted">Available: {formatBytes(diskAvail)}</div>
                     </div>
                   </div>
                   <div className="row wrap small muted">
-                    <span>Installed: <strong className="mono">{asString(obj?.installed_version) ?? "Not reported"}</strong></span>
-                    <span>Running: <strong className="mono">{asString(obj?.running_version) ?? "Not reported"}</strong></span>
-                    <span>Commit: <strong className="mono">{(asString(obj?.source_commit) ?? "Not reported").slice(0, 12)}</strong></span>
+                    <span>Installed: <strong className="mono">{installedVer}</strong></span>
+                    <span>Running: <strong className="mono">{runningVer}</strong></span>
+                    <span>Commit: <strong className="mono">{commit.slice(0, 12)}</strong></span>
                   </div>
                   {problems.length > 0 && (
                     <div className="error-notice">

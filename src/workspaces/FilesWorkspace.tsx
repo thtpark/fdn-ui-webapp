@@ -19,7 +19,7 @@ import {
   X,
 } from "lucide-react";
 import type { JSONObject } from "@shared/types";
-import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import { asArray, asBool, asNumber, asString, extractItems } from "@shared/types";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, formatBytes, JSONInspector, StateBadge } from "../components/Common";
 
@@ -72,22 +72,26 @@ export const FilesWorkspace: React.FC = () => {
     void loadResource({ kind: "files", archived: location === "trash" });
   }, [location]);
 
-  const rawFiles =
-    (asArray(
-      asObject(getResource({ kind: "files", archived: location === "trash" }).value)?.items,
-    ) as JSONObject[]) ?? [];
+  const rawFiles = extractItems(
+    getResource({ kind: "files", archived: location === "trash" }).value,
+  );
+
+  const fileMime = (f: JSONObject) => asString(f.media_type) ?? asString(f.mime_type) ?? "";
+  const filePublished = (f: JSONObject) => asBool(f.team_readable) ?? asBool(f.published) ?? false;
+  const fileAutoDelete = (f: JSONObject) =>
+    asBool(f.delete_after_download) ?? asBool(f.auto_delete_after_download) ?? false;
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const actorId = snapshot.actor?.id ?? "";
     return rawFiles
       .filter((f) => {
-        const deleted = asBool(f.deleted) ?? false;
+        const deleted = asBool(f.deleted) ?? asString(f.state) === "deleted";
         if (location === "trash") return deleted;
         if (deleted) return false;
-        const mime = asString(f.mime_type) ?? "";
+        const mime = fileMime(f);
         const name = (asString(f.name) ?? "").toLowerCase();
-        if (location === "team" && !asBool(f.published)) return false;
+        if (location === "team" && !filePublished(f)) return false;
         if (location === "mine" && asString(f.owner_id) !== actorId) return false;
         if (
           location === "shared_with_me" &&
@@ -117,7 +121,7 @@ export const FilesWorkspace: React.FC = () => {
         if (sortBy === "name") return (asString(a.name) ?? "").localeCompare(asString(b.name) ?? "");
         if (sortBy === "size") return (asNumber(b.size) ?? 0) - (asNumber(a.size) ?? 0);
         if (sortBy === "kind") {
-          return (asString(a.mime_type) ?? "").localeCompare(asString(b.mime_type) ?? "");
+          return fileMime(a).localeCompare(fileMime(b));
         }
         return (asNumber(b.created_at) ?? 0) - (asNumber(a.created_at) ?? 0);
       });
@@ -304,7 +308,7 @@ export const FilesWorkspace: React.FC = () => {
                     </strong>
                     <div className="row-between small muted">
                       <span>{formatBytes(asNumber(f.size))}</span>
-                      <span>{asBool(f.published) ? "Team" : asString(f.recipient_id) ? "Transfer" : "Private"}</span>
+                      <span>{filePublished(f) ? "Team" : asString(f.recipient_id) ? "Transfer" : "Private"}</span>
                     </div>
                   </button>
                 );
@@ -336,10 +340,10 @@ export const FilesWorkspace: React.FC = () => {
                       <td><strong>{asString(f.name)}</strong></td>
                       <td><EntityTimestamp seconds={asNumber(f.created_at)} /></td>
                       <td>{formatBytes(asNumber(f.size))}</td>
-                      <td className="mono small">{asString(f.mime_type)}</td>
+                      <td className="mono small">{fileMime(f)}</td>
                       <td>
                         <StateBadge
-                          text={asBool(f.published) ? "Team" : asString(f.recipient_id) ? "Direct Transfer" : "Private"}
+                          text={filePublished(f) ? "Team" : asString(f.recipient_id) ? "Direct Transfer" : "Private"}
                         />
                       </td>
                     </tr>
@@ -385,7 +389,7 @@ export const FilesWorkspace: React.FC = () => {
           </div>
           <div>
             <strong>{asString(selected.name)}</strong>
-            <div className="small muted mono">{asString(selected.mime_type)} · {formatBytes(asNumber(selected.size))}</div>
+            <div className="small muted mono">{fileMime(selected)} · {formatBytes(asNumber(selected.size))}</div>
           </div>
 
           <div className="row wrap">
@@ -433,13 +437,13 @@ export const FilesWorkspace: React.FC = () => {
             </div>
             <div className="row-between small">
               <span className="muted">Access</span>
-              <span>{asBool(selected.published) ? "Team-readable" : "Private / Explicit grants"}</span>
+              <span>{filePublished(selected) ? "Team-readable" : "Private / Explicit grants"}</span>
             </div>
             <div className="row-between small">
               <span className="muted">SHA-256</span>
               <span className="mono">{(asString(selected.sha256) ?? "").slice(0, 14)}…</span>
             </div>
-            {asBool(selected.auto_delete_after_download) && (
+            {fileAutoDelete(selected) && (
               <div className="small" style={{ color: "var(--orange)" }}>
                 Auto-deletes after receiver&apos;s verified download receipt.
               </div>

@@ -26,7 +26,28 @@ export function asBool(v: JSONValue | undefined): boolean | undefined {
 export function entityIdOf(v: JSONValue | undefined): string | undefined {
   const obj = asObject(v);
   if (!obj) return undefined;
-  return asString(obj.id) ?? asString(obj.agent_id) ?? asString(obj.entry_id);
+  return (
+    asString(obj.id) ??
+    asString(obj.agent_id) ??
+    asString(obj.entry_id) ??
+    asString(obj.ref) ??
+    asString(obj.device_id)
+  );
+}
+
+export function extractItems(v: JSONValue | undefined): JSONObject[] {
+  if (Array.isArray(v)) {
+    return v.filter((x): x is JSONObject => asObject(x) !== undefined);
+  }
+  const obj = asObject(v);
+  if (!obj) return [];
+  const raw =
+    asArray(obj.items) ??
+    asArray(obj.files) ??
+    asArray(obj.events) ??
+    asArray(obj.entries) ??
+    [];
+  return raw.filter((x): x is JSONObject => asObject(x) !== undefined);
 }
 
 export interface CLIFailure {

@@ -10,8 +10,8 @@ import {
   Stethoscope,
   Terminal,
 } from "lucide-react";
-import type { ChatProviderId, JSONObject } from "@shared/types";
-import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import type { ChatProviderId } from "@shared/types";
+import { asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import type { WorkspaceSection } from "@shared/navigation";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
@@ -34,7 +34,20 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
     snapshot,
   } = useApp();
 
-  const [selectedGuideId, setSelectedGuideId] = useState("getting-started");
+  const [selectedGuideId, setSelectedGuideId] = useState("");
+
+  const guidesList = extractItems(getResource({ kind: "guides" }).value);
+  const resolvedGuideId =
+    selectedGuideId && guidesList.some((g) => (asString(g.id) ?? asString(g.path)) === selectedGuideId)
+      ? selectedGuideId
+      : (() => {
+          const preferred = ["README.md", "AGENTS.md", "getting-started"];
+          for (const candidate of preferred) {
+            const match = guidesList.find((g) => (asString(g.id) ?? asString(g.path)) === candidate);
+            if (match) return asString(match.id) ?? asString(match.path) ?? "";
+          }
+          return asString(guidesList[0]?.id) ?? asString(guidesList[0]?.path) ?? "";
+        })();
 
   useEffect(() => {
     if (section === "activity") {
@@ -45,7 +58,6 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
       void loadResource({ kind: "inventory" });
     } else if (section === "providers") {
       void loadResource({ kind: "preferences" });
-      void loadResource({ kind: "provider" });
       void refreshChatProviders();
     } else if (section === "devices") {
       void loadResource({ kind: "devices" });
@@ -53,19 +65,25 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
       void loadResource({ kind: "doctor" });
       void loadResource({ kind: "work" });
       void loadResource({ kind: "configuration" });
-      void loadResource({ kind: "upgrade" });
       void loadResource({ kind: "retention" });
       void refreshProposals();
     } else if (section === "help") {
       void loadResource({ kind: "guides" });
-      void loadResource({ kind: "guide", id: selectedGuideId });
     }
-  }, [section, selectedGuideId]);
+  }, [section]);
+
+  useEffect(() => {
+    if (section === "help" && resolvedGuideId) {
+      void loadResource({ kind: "guide", id: resolvedGuideId });
+    }
+  }, [section, resolvedGuideId]);
 
   if (section === "help") {
-    const guides =
-      (asArray(asObject(getResource({ kind: "guides" }).value)?.items) as JSONObject[]) ?? [];
-    const guideObj = asObject(getResource({ kind: "guide", id: selectedGuideId }).value);
+    const guides = guidesList;
+    const activeGuideId = resolvedGuideId;
+    const guideObj = activeGuideId
+      ? asObject(getResource({ kind: "guide", id: activeGuideId }).value)
+      : undefined;
     return (
       <div className="split-pane">
         <div className="split-list" style={{ width: 280 }}>
@@ -74,16 +92,20 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
           </div>
           <div className="split-list-body">
             {guides.map((g) => {
-              const id = asString(g.id) ?? "";
+              const id = asString(g.id) ?? asString(g.path) ?? "";
+              const title = asString(g.title) ?? asString(g.path) ?? id;
               return (
                 <button
                   key={id}
                   type="button"
-                  className={`list-row ${selectedGuideId === id ? "active" : ""}`}
-                  onClick={() => setSelectedGuideId(id)}
+                  className={`list-row ${activeGuideId === id ? "active" : ""}`}
+                  onClick={() => {
+                    setSelectedGuideId(id);
+                    void loadResource({ kind: "guide", id });
+                  }}
                 >
-                  <strong>{asString(g.title)}</strong>
-                  <span className="small muted">v{asString(g.version)}</span>
+                  <strong>{title}</strong>
+                  {asString(g.version) && <span className="small muted">v{asString(g.version)}</span>}
                 </button>
               );
             })}
@@ -238,7 +260,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
   if (section === "diagnostics") {
     const doctorState = getResource({ kind: "doctor" });
     const configState = getResource({ kind: "configuration" });
-    const upgradeState = getResource({ kind: "upgrade" });
+    const retentionState = getResource({ kind: "retention" });
     return (
       <div className="scroll-page">
         <div className="page-container">
@@ -318,9 +340,14 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
               </ResourceContent>
             </div>
             <div className="card">
-              <div className="card-title">Upgrade status</div>
-              <ResourceContent state={upgradeState}>
-                {(val) => <JSONInspector value={val} title="Version & upgrade" defaultOpen />}
+              <div className="card-title">Version &amp; retention</div>
+              {snapshot.version && (
+                <div style={{ marginBottom: 12 }}>
+                  <JSONInspector value={snapshot.version} title="Installed CLI version" defaultOpen />
+                </div>
+              )}
+              <ResourceContent state={retentionState}>
+                {(val) => <JSONInspector value={val} title="Retention status" defaultOpen />}
               </ResourceContent>
             </div>
           </div>
@@ -330,8 +357,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
   }
 
   if (section === "workspaces") {
-    const wsItems =
-      (asArray(asObject(getResource({ kind: "workspaces" }).value)?.items) as JSONObject[]) ?? [];
+    const wsItems = extractItems(getResource({ kind: "workspaces" }).value);
     const invState = getResource({ kind: "inventory" });
     return (
       <div className="scroll-page">
@@ -374,7 +400,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
               </thead>
               <tbody>
                 {wsItems.map((ws) => {
-                  const id = asString(ws.id) ?? "";
+                  const id = asString(ws.id) ?? asString(ws.ref) ?? "";
                   const enabled = asBool(ws.enabled) ?? false;
                   return (
                     <tr key={id}>
@@ -427,21 +453,25 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
           <div className="card">
             <ResourceContent state={devState}>
               {(val) => {
-                const items = (asArray(asObject(val)?.items) as JSONObject[]) ?? [];
+                const items = extractItems(val);
                 return (
                   <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                    {items.map((d) => (
-                      <div key={asString(d.id)} className="row-between" style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
+                    {items.map((d) => {
+                      const did = asString(d.device_id) ?? asString(d.id) ?? asString(d.agent_id) ?? "";
+                      const dname = asString(d.device_name) ?? asString(d.name) ?? did;
+                      const isActive = asBool(d.active) ?? asString(d.state) === "active";
+                      return (
+                      <div key={`${did}-${asNumber(d.generation) ?? 1}`} className="row-between" style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
                         <div className="row">
                           <Laptop size={16} />
                           <div>
-                            <strong>{asString(d.name)}</strong>
-                            <div className="small muted mono">{asString(d.id)} · Gen {asNumber(d.generation) ?? 1}</div>
+                            <strong>{dname}</strong>
+                            <div className="small muted mono">{did} · Gen {asNumber(d.generation) ?? 1}</div>
                           </div>
                         </div>
-                        <StateBadge text={asBool(d.active) ? "active" : "revoked"} />
+                        <StateBadge text={isActive ? "active" : "revoked"} />
                       </div>
-                    ))}
+                    );})}
                   </div>
                 );
               }}
@@ -453,8 +483,8 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
   }
 
   // Activity & Mentions
-  const events = (asArray(asObject(getResource({ kind: "events" }).value)?.items) as JSONObject[]) ?? [];
-  const mentions = (asArray(asObject(getResource({ kind: "mentions" }).value)?.items) as JSONObject[]) ?? [];
+  const events = extractItems(getResource({ kind: "events" }).value);
+  const mentions = extractItems(getResource({ kind: "mentions" }).value);
 
   return (
     <div className="scroll-page">
@@ -478,13 +508,25 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
 
         <div className="card">
           <div className="card-title">Mentions ({mentions.length})</div>
-          {mentions.map((m) => (
-            <div key={asString(m.id)} className="row-between" style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
+          {mentions.map((m) => {
+            const mid = asString(m.id) ?? asString(m.entry_id) ?? "";
+            const handled = asString(m.state) ? asString(m.state) !== "pending" : asBool(m.handled);
+            const taskId = asString(m.task_id);
+            const createdAt = asNumber(m.created_at);
+            const generation = asNumber(m.generation);
+            const excerpt =
+              asString(m.excerpt) ?? `Mention in ${taskId ? `@${taskId}` : mid}`;
+            return (
+            <div key={mid} className="row-between" style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
               <div>
-                <MarkdownContent text={asString(m.excerpt) ?? ""} />
-                <EntityTimestamp seconds={asNumber(m.created_at)} />
+                <MarkdownContent text={excerpt} />
+                <div className="row small muted" style={{ gap: 8, marginTop: 2 }}>
+                  {createdAt !== undefined && <EntityTimestamp seconds={createdAt} />}
+                  {generation !== undefined && <span>Gen {generation}</span>}
+                  {mid && <span className="mono">{mid}</span>}
+                </div>
               </div>
-              {asBool(m.handled) ? (
+              {handled ? (
                 <StateBadge text="handled" />
               ) : (
                 <button
@@ -493,7 +535,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
                   disabled={!manualAvailable}
                   onClick={() =>
                     void executeMutation(
-                      { kind: "mentionAcknowledge", target: asString(m.id) },
+                      { kind: "mentionAcknowledge", target: mid },
                       { refreshQueries: [{ kind: "mentions" }] },
                     )
                   }
@@ -502,20 +544,33 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
                 </button>
               )}
             </div>
-          ))}
+          );})}
         </div>
 
         <div className="card">
           <div className="card-title">Recent shared events ({events.length})</div>
-          {events.map((ev) => (
-            <div key={asString(ev.id)} className="row-between" style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
-              <div>
-                <span className="badge badge-neutral mono" style={{ marginRight: 8 }}>{asString(ev.kind)}</span>
-                <span>{asString(ev.summary)}</span>
+          {events.map((ev, idx) => {
+            const seq = asNumber(ev.sequence);
+            const key = asString(ev.id) ?? (seq !== undefined ? `seq-${seq}` : `ev-${idx}`);
+            const kind = asString(ev.kind) ?? asString(ev.topic) ?? "event";
+            const sourceId = asString(ev.source_id) ?? asString(ev.entity_id);
+            const summary = asString(ev.summary);
+            return (
+            <div key={key} className="row-between" style={{ padding: "8px 0", borderBottom: "1px solid var(--border)", gap: 12 }}>
+              <div className="row wrap" style={{ gap: 8 }}>
+                {seq !== undefined && <span className="small muted mono">#{seq}</span>}
+                <span className="badge badge-neutral mono">{kind}</span>
+                {summary ? (
+                  <span>{summary}</span>
+                ) : sourceId ? (
+                  <MarkdownContent text={`@${sourceId}`} />
+                ) : (
+                  <span className="muted">Workspace update</span>
+                )}
               </div>
               <EntityTimestamp seconds={asNumber(ev.created_at)} />
             </div>
-          ))}
+          );})}
         </div>
       </div>
     </div>

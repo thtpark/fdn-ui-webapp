@@ -102,8 +102,37 @@ export const CreditUsageWorkspace: React.FC = () => {
             const obj = asObject(value);
             const totals = asObject(obj?.totals);
             const byAgent = (asArray(obj?.by_agent) as JSONObject[]) ?? [];
-            const byProvider = (asArray(obj?.by_provider) as JSONObject[]) ?? [];
-            const ledger = (asArray(obj?.items) as JSONObject[]) ?? [];
+            const rawByProvider = (asArray(obj?.by_provider) as JSONObject[]) ?? [];
+            const byProvider: JSONObject[] =
+              rawByProvider.length > 0
+                ? rawByProvider
+                : (() => {
+                    const acc = new Map<
+                      string,
+                      { micro: number; invocations: number; tokens: number }
+                    >();
+                    for (const a of byAgent) {
+                      for (const bp of (asArray(a.by_provider) as JSONObject[]) ?? []) {
+                        const prov = asString(bp.provider) ?? "unknown";
+                        const bt = asObject(bp.totals) ?? bp;
+                        const cur = acc.get(prov) ?? { micro: 0, invocations: 0, tokens: 0 };
+                        cur.micro += asNumber(bt.micro_credits) ?? 0;
+                        cur.invocations += asNumber(bt.invocations) ?? 0;
+                        cur.tokens += asNumber(bt.total_tokens) ?? 0;
+                        acc.set(prov, cur);
+                      }
+                    }
+                    return Array.from(acc.entries()).map(([provider, v]) => ({
+                      provider,
+                      credits: (v.micro / 1_000_000).toFixed(2),
+                      invocations: v.invocations,
+                      total_tokens: v.tokens,
+                    }));
+                  })();
+            const ledger =
+              (asArray(obj?.items) as JSONObject[]) ??
+              (asArray(obj?.events) as JSONObject[]) ??
+              [];
 
             return (
               <>
@@ -149,14 +178,18 @@ export const CreditUsageWorkspace: React.FC = () => {
                         </tr>
                       </thead>
                       <tbody>
-                        {byAgent.map((row) => (
-                          <tr key={asString(row.agent_id)}>
-                            <td><strong>{resolveEntityLabel(asString(row.agent_id) ?? "")}</strong></td>
-                            <td className="mono">{asString(row.credits)}</td>
-                            <td>{asNumber(row.invocations)}</td>
-                            <td>{(asNumber(row.total_tokens) ?? 0).toLocaleString()}</td>
-                          </tr>
-                        ))}
+                        {byAgent.map((row) => {
+                          const rt = asObject(row.totals) ?? row;
+                          const cr = asString(rt.credits);
+                          return (
+                            <tr key={asString(row.agent_id)}>
+                              <td><strong>{asString(row.agent_name) ?? resolveEntityLabel(asString(row.agent_id) ?? "")}</strong></td>
+                              <td className="mono">{cr ? Number(cr).toFixed(2) : "0.00"}</td>
+                              <td>{asNumber(rt.invocations) ?? 0}</td>
+                              <td>{(asNumber(rt.total_tokens) ?? 0).toLocaleString()}</td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -173,14 +206,18 @@ export const CreditUsageWorkspace: React.FC = () => {
                         </tr>
                       </thead>
                       <tbody>
-                        {byProvider.map((row) => (
-                          <tr key={asString(row.provider)}>
-                            <td><strong>{asString(row.provider)}</strong></td>
-                            <td className="mono">{asString(row.credits)}</td>
-                            <td>{asNumber(row.invocations)}</td>
-                            <td>{(asNumber(row.total_tokens) ?? 0).toLocaleString()}</td>
-                          </tr>
-                        ))}
+                        {byProvider.map((row) => {
+                          const rt = asObject(row.totals) ?? row;
+                          const cr = asString(rt.credits);
+                          return (
+                            <tr key={asString(row.provider)}>
+                              <td><strong>{asString(row.provider)}</strong></td>
+                              <td className="mono">{cr ? Number(cr).toFixed(2) : "0.00"}</td>
+                              <td>{asNumber(rt.invocations) ?? 0}</td>
+                              <td>{(asNumber(rt.total_tokens) ?? 0).toLocaleString()}</td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>

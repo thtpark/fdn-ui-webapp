@@ -45,7 +45,10 @@ async function probeOllama(): Promise<{ ready: boolean; models: string[]; versio
   }
 }
 
-export async function discoverChatProviders(preview: boolean): Promise<ChatProviderOption[]> {
+export async function discoverChatProviders(
+  preview: boolean,
+  cli?: AgentCLIAdapter | null,
+): Promise<ChatProviderOption[]> {
   if (preview) {
     return [
       {
@@ -87,6 +90,54 @@ export async function discoverChatProviders(preview: boolean): Promise<ChatProvi
         models: ["qwen3.8:27b-q8_0"],
       },
     ];
+  }
+
+  // When connected to live agent-cli, query each provider's authoritative status directly
+  if (cli) {
+    const providerIds: Array<{ id: ChatProviderId; name: string }> = [
+      { id: "copilot", name: "Copilot" },
+      { id: "codex", name: "Codex" },
+      { id: "antigravity", name: "Antigravity CLI" },
+      { id: "local", name: "Local (Ollama)" },
+    ];
+    const results = await Promise.all(
+      providerIds.map(async ({ id, name }): Promise<ChatProviderOption> => {
+        try {
+          const res = await cli.query({ kind: "provider", id });
+          const obj = asObject(res.data);
+          const auth = typeof obj?.authentication === "string" ? obj.authentication : "";
+          const pPath = typeof obj?.path === "string" ? obj.path : undefined;
+          const version = typeof obj?.version === "string" ? obj.version : undefined;
+          const models = (asArray(obj?.models) ?? [])
+            .filter((m): m is string => typeof m === "string");
+          const authenticated =
+            auth === "authenticated" ||
+            (id === "codex" && auth === "credentials-present-unverified") ||
+            (id === "local" && Boolean(pPath || models.length > 0));
+          const ready = authenticated && models.length > 0;
+          return {
+            id,
+            name,
+            version,
+            path: pPath,
+            authenticated,
+            ready,
+            statusText: auth || (ready ? "Ready" : "Not configured"),
+            models,
+          };
+        } catch (err) {
+          return {
+            id,
+            name,
+            authenticated: false,
+            ready: false,
+            statusText: err instanceof Error ? err.message : "Unavailable",
+            models: [],
+          };
+        }
+      }),
+    );
+    return results;
   }
 
   const [copilotPath, codexPath, agPath, ollama] = await Promise.all([

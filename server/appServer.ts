@@ -25,6 +25,7 @@ import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "./cliC
 import { PrivateStore } from "./privateStore.js";
 import { discoverChatProviders, FounderChatService } from "./founderChatEngine.js";
 import { TerminalManager } from "./terminalManager.js";
+import { discoverInstalledCLIs, isValidExecutablePath, pickBestInstalledCLI } from "./cliDiscovery.js";
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -44,7 +45,7 @@ function parseIdentityBinding(value: JSONValue): IdentityBinding {
   const obj = asObject(value);
   const instance_id = asString(obj?.instance_id);
   const agent_id = asString(obj?.agent_id);
-  const device_id = asString(obj?.device_id) ?? agent_id;
+  const device_id = asString(obj?.device_id) || agent_id;
   const generation = asNumber(obj?.generation);
   if (!instance_id || !agent_id || !device_id || !generation || generation <= 0) {
     throw new Error("Invalid identity binding from CLI.");
@@ -270,8 +271,26 @@ export class FoundationLocalServer {
     const preview = params.preview === true;
     this.preview = preview;
     if (params.settings && !preview) {
-      this.settings = params.settings;
+      let nextSettings = { ...params.settings };
+      if (!isValidExecutablePath(nextSettings.executable)) {
+        const discovered = pickBestInstalledCLI();
+        if (discovered && !nextSettings.executable.trim()) {
+          nextSettings = {
+            executable: discovered.executable,
+            configuration: nextSettings.configuration || discovered.configuration,
+          };
+        }
+      }
+      this.settings = nextSettings;
       this.store.saveSettings(this.settings);
+    } else if (!preview && !isValidExecutablePath(this.settings.executable)) {
+      const discovered = pickBestInstalledCLI();
+      if (discovered) {
+        this.settings = {
+          executable: discovered.executable,
+          configuration: discovered.configuration,
+        };
+      }
     }
 
     this.store = preview
@@ -454,6 +473,15 @@ export class FoundationLocalServer {
       return sendJson(res, 200, { ok: true, snapshot: this.getConnectionSnapshot() });
     }
 
+    if (p === "/api/discover-cli" && method === "GET") {
+      const candidates = discoverInstalledCLIs();
+      return sendJson(res, 200, {
+        ok: true,
+        candidates,
+        recommended: candidates[0] ?? null,
+      });
+    }
+
     if (p === "/api/connect" && method === "POST") {
       const body = await readJsonBody<{ preview?: boolean; settings?: ConnectionSettings }>(req);
       const snapshot = await this.connect(body);
@@ -619,7 +647,7 @@ export class FoundationLocalServer {
 
     // Founder AI Chat endpoints
     if (p === "/api/chat/providers" && method === "GET") {
-      const providers = await discoverChatProviders(this.preview || !this.connected);
+      const providers = await discoverChatProviders(this.preview || !this.connected, this.cli);
       return sendJson(res, 200, { ok: true, providers });
     }
 

@@ -391,14 +391,20 @@ export class LocalCLIAdapter implements AgentCLIAdapter {
   }
 
   public async query(q: ReadQuery): Promise<CLIResponse> {
-    const direct = ["additionStatus", "assistanceStatus", "sharingStatus"].includes(q.kind);
+    const direct = ["additionStatus", "assistanceStatus", "sharingStatus", "provider"].includes(q.kind);
     const offline = ["version", "help", "guides", "guide"].includes(q.kind);
     if (!direct && (!offline || this.observer.started)) {
       try {
         return await this.observer.query(q);
       } catch (err) {
         const failure = err as CLIFailure;
-        if (failure?.code !== "unavailable" && failure?.code !== "transport") {
+        const msg = failure?.message?.toLowerCase() ?? "";
+        const transient =
+          failure?.code === "unavailable" ||
+          failure?.code === "transport" ||
+          failure?.retryable === true ||
+          msg.includes("not ready");
+        if (!transient) {
           throw err;
         }
       }

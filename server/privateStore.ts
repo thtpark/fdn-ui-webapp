@@ -10,6 +10,7 @@ import type {
   ProposalRecord,
 } from "../shared/types.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
+import { isValidExecutablePath, pickBestInstalledCLI } from "./cliDiscovery.js";
 
 function defaultDataRoot(preview: boolean): string {
   if (preview) {
@@ -82,10 +83,23 @@ export class PrivateStore {
 
   public getSettings(): ConnectionSettings {
     const saved = this.readJson<ConnectionSettings>(path.join(this.root, "settings.json"));
-    if (saved) return saved;
-    const defaultExec =
-      process.platform === "linux" ? "/usr/local/bin/agent-cli" : "/usr/local/bin/agent-cli";
-    return { executable: defaultExec, configuration: "" };
+    if (saved && isValidExecutablePath(saved.executable)) {
+      return saved;
+    }
+    const discovered = pickBestInstalledCLI();
+    if (discovered) {
+      return {
+        executable: discovered.executable,
+        configuration: discovered.configuration,
+      };
+    }
+    if (saved && saved.executable) {
+      return saved;
+    }
+    return {
+      executable: path.join(os.homedir(), ".foundation", "bin", "agent-cli"),
+      configuration: "",
+    };
   }
 
   public saveSettings(settings: ConnectionSettings): void {

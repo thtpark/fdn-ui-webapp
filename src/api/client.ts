@@ -34,6 +34,14 @@ export const api = {
     return apiFetch("/api/connection");
   },
 
+  discoverCli(): Promise<{
+    ok: boolean;
+    candidates: Array<{ executable: string; configuration: string; source: string }>;
+    recommended: { executable: string; configuration: string; source: string } | null;
+  }> {
+    return apiFetch("/api/discover-cli");
+  },
+
   connect(params: {
     preview?: boolean;
     settings?: ConnectionSettings;

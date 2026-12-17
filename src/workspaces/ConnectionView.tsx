@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Eye, FolderOpen, Link2, ShieldCheck, Unlink } from "lucide-react";
+import { Eye, FolderOpen, Link2, Search, ShieldCheck, Unlink } from "lucide-react";
+import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice, JSONInspector, StateBadge } from "../components/Common";
 
@@ -17,11 +18,37 @@ export const ConnectionView: React.FC = () => {
 
   const [executable, setExecutable] = useState(snapshot.settings.executable);
   const [configuration, setConfiguration] = useState(snapshot.settings.configuration);
+  const [discovered, setDiscovered] = useState<
+    Array<{ executable: string; configuration: string; source: string }>
+  >([]);
+  const [detecting, setDetecting] = useState(false);
 
   useEffect(() => {
     setExecutable(snapshot.settings.executable);
     setConfiguration(snapshot.settings.configuration);
   }, [snapshot.settings.executable, snapshot.settings.configuration]);
+
+  const runAutoDetect = async (applyBest: boolean) => {
+    setDetecting(true);
+    try {
+      const res = await api.discoverCli();
+      setDiscovered(res.candidates);
+      if (applyBest && res.recommended) {
+        setExecutable(res.recommended.executable);
+        setConfiguration(res.recommended.configuration);
+      }
+    } catch {
+      // Ignore discovery errors
+    } finally {
+      setDetecting(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!snapshot.connected) {
+      void runAutoDetect(false);
+    }
+  }, [snapshot.connected]);
 
   const identityState = getResource({ kind: "identity" });
   useEffect(() => {
@@ -66,7 +93,45 @@ export const ConnectionView: React.FC = () => {
         </div>
 
         <div className="card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          <div className="card-title">Local CLI</div>
+          <div className="card-title">
+            <span>Local CLI</span>
+            {!snapshot.connected && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={detecting || connecting}
+                onClick={() => void runAutoDetect(true)}
+              >
+                <Search size={13} /> {detecting ? "Detecting..." : "Auto-detect agent-cli"}
+              </button>
+            )}
+          </div>
+
+          {!snapshot.connected && discovered.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <span className="field-label">Detected local installations</span>
+              <div className="row wrap">
+                {discovered.map((c) => {
+                  const isSelected =
+                    c.executable === executable && c.configuration === configuration;
+                  return (
+                    <button
+                      key={`${c.executable}|${c.configuration}`}
+                      type="button"
+                      className={`btn btn-sm ${isSelected ? "btn-primary" : ""}`}
+                      onClick={() => {
+                        setExecutable(c.executable);
+                        setConfiguration(c.configuration);
+                      }}
+                      title={`${c.executable}${c.configuration ? `\nConfig: ${c.configuration}` : ""}`}
+                    >
+                      {c.source} · {c.executable.split("/").slice(-3).join("/")}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div className="field-group">
             <label className="field-label">agent-cli executable path</label>

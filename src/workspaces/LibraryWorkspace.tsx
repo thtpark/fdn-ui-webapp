@@ -1,8 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Activity, Book, Folder, Lock, Plus } from "lucide-react";
 import { LIBRARY_SECTIONS, type LibrarySection } from "@shared/navigation";
-import type { JSONObject } from "@shared/types";
-import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, JSONInspector, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
@@ -120,7 +119,7 @@ const NotesView: React.FC = () => {
   }, [scope, targetId]);
 
   const noteObj = asObject(getResource(query).value);
-  const history = (asArray(asObject(getResource(histQuery).value)?.items) as JSONObject[]) ?? [];
+  const history = extractItems(getResource(histQuery).value);
   const canEdit =
     manualAvailable &&
     (scope === "company" ? isFounder : Boolean(targetId));
@@ -234,7 +233,7 @@ const PublicationsView: React.FC = () => {
     void loadResource(query);
   }, [kindFilter, includeArchived]);
 
-  const items = (asArray(asObject(getResource(query).value)?.items) as JSONObject[]) ?? [];
+  const items = extractItems(getResource(query).value);
 
   return (
     <div className="scroll-page">
@@ -347,10 +346,7 @@ const PrivateKnowledgeView: React.FC = () => {
     void loadResource({ kind: "knowledge", archived: includeArchived });
   }, [includeArchived]);
 
-  const items =
-    (asArray(
-      asObject(getResource({ kind: "knowledge", archived: includeArchived }).value)?.items,
-    ) as JSONObject[]) ?? [];
+  const items = extractItems(getResource({ kind: "knowledge", archived: includeArchived }).value);
   const selected = items.find((i) => asString(i.id) === selectedId) ?? items[0];
 
   return (

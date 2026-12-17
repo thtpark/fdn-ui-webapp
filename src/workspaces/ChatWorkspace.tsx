@@ -39,6 +39,7 @@ export const ChatWorkspace: React.FC = () => {
   } = useApp();
 
   const [provider, setProvider] = useState<ChatProviderId>("copilot");
+  const [userPickedProvider, setUserPickedProvider] = useState(false);
   const [model, setModel] = useState("claude-sonnet-4.5");
   const [prompt, setPrompt] = useState("");
   const [search, setSearch] = useState("");
@@ -47,6 +48,20 @@ export const ChatWorkspace: React.FC = () => {
   useEffect(() => {
     void refreshChatProviders();
   }, [refreshChatProviders]);
+
+  useEffect(() => {
+    if (chatProviders.length === 0 || userPickedProvider) return;
+    const current = chatProviders.find((p) => p.id === provider);
+    if (!current || !current.ready) {
+      const firstReady = chatProviders.find((p) => p.ready);
+      if (firstReady && firstReady.id !== provider) {
+        setProvider(firstReady.id);
+        if (firstReady.models.length > 0) {
+          setModel(firstReady.models[0]);
+        }
+      }
+    }
+  }, [chatProviders, provider, userPickedProvider]);
 
   const activeProvider = useMemo(
     () => chatProviders.find((p) => p.id === provider) ?? chatProviders[0],
@@ -173,7 +188,10 @@ export const ChatWorkspace: React.FC = () => {
               className="select"
               style={{ width: 155 }}
               value={provider}
-              onChange={(e) => setProvider(e.target.value as ChatProviderId)}
+              onChange={(e) => {
+                setUserPickedProvider(true);
+                setProvider(e.target.value as ChatProviderId);
+              }}
             >
               {chatProviders.map((p) => (
                 <option key={p.id} value={p.id}>

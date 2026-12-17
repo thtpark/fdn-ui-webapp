@@ -191,23 +191,36 @@ export const AgentDiagnosticsView: React.FC = () => {
           <ResourceContent state={state}>
             {(value) => {
               const obj = asObject(value);
-              const activeProblems = (asArray(obj?.active_problems) as JSONObject[]) ?? [];
+              const health = asObject(obj?.health);
+              const activeProblems =
+                (asArray(obj?.active_problems) as JSONObject[]) ??
+                ((asArray(health?.problems) as JSONObject[]) ?? []).filter((p) => !asNumber(p.resolved_at));
               const ops = (asArray(obj?.operations) as JSONObject[]) ?? [];
+              const displayName = asString(obj?.agent_name) ?? asString(obj?.name) ?? diagnosticsAgentId;
+              const freshness =
+                asString(obj?.freshness) ??
+                (obj?.stale === true ? "stale" : obj?.stale === false ? "fresh" : "unknown");
+              const authMode = asString(obj?.authoritative_mode) ?? asString(obj?.mode) ?? "manual";
+              const reasonText =
+                asString(obj?.reason) ??
+                (health
+                  ? `Provider: ${asString(health.provider) ?? "—"} (${asString(health.authentication) ?? "unknown"}) · Phase: ${asString(health.phase) ?? "—"} · Activity: ${asString(health.activity) ?? "—"}`
+                  : "");
               return (
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                   <div className="row wrap">
-                    <strong>{asString(obj?.agent_name) ?? diagnosticsAgentId}</strong>
+                    <strong>{displayName}</strong>
                     <StateBadge text={asString(obj?.state) ?? "unknown"} />
-                    <StateBadge text={asString(obj?.freshness) ?? "stale"} />
-                    <StateBadge text={asString(obj?.authoritative_mode) ?? "manual"} />
+                    <StateBadge text={freshness} />
+                    <StateBadge text={authMode} />
                   </div>
-                  <p className="small" style={{ margin: 0 }}>{asString(obj?.reason)}</p>
+                  {reasonText && <p className="small" style={{ margin: 0 }}>{reasonText}</p>}
                   <div className="row wrap small muted">
-                    <EntityTimestamp seconds={asNumber(obj?.server_time)} label="Server clock" />
+                    <EntityTimestamp seconds={asNumber(obj?.server_time) ?? asNumber(obj?.observed_at)} label="Server clock" />
                     <span>·</span>
-                    <EntityTimestamp seconds={asNumber(obj?.target_clock_time)} label="Target clock" />
+                    <EntityTimestamp seconds={asNumber(obj?.target_clock_time) ?? asNumber(health?.observed_at)} label="Target clock" />
                     <span>·</span>
-                    <EntityTimestamp seconds={asNumber(obj?.last_heartbeat_at)} label="Last heartbeat" />
+                    <EntityTimestamp seconds={asNumber(obj?.last_heartbeat_at) ?? asNumber(obj?.last_seen)} label="Last heartbeat" />
                     <span>· Pending replies: <strong>{asNumber(obj?.pending_replies) ?? 0}</strong></span>
                   </div>
                   {activeProblems.length > 0 && (

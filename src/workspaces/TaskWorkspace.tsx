@@ -11,9 +11,10 @@ import {
   Search,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import type { JSONObject, ReadQuery } from "@shared/types";
-import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, formatRelative, JSONInspector, StateBadge } from "../components/Common";
@@ -21,9 +22,9 @@ import { EntityLinkButton } from "../components/EntityLink";
 import { MarkdownContent } from "../components/MarkdownContent";
 
 const BOARD_LANES: Array<{ id: string; label: string; statuses: string[] }> = [
-  { id: "backlog", label: "Backlog", statuses: ["backlog"] },
+  { id: "backlog", label: "Backlog", statuses: ["backlog", "backlogged", "draft"] },
   { id: "todo", label: "To Do", statuses: ["todo"] },
-  { id: "in-progress", label: "In Progress", statuses: ["in-progress", "paused"] },
+  { id: "in-progress", label: "In Progress", statuses: ["in-progress", "in_progress", "paused"] },
   { id: "completed", label: "Awaiting Verification", statuses: ["completed"] },
   { id: "done", label: "Done", statuses: ["done"] },
   { id: "closed", label: "Closed", statuses: ["cancelled", "wont-do"] },
@@ -80,24 +81,38 @@ export const TaskWorkspace: React.FC = () => {
   ]);
 
   const rawTasks = useMemo(
-    () => (asArray(asObject(getResource(tasksQuery).value)?.items) as JSONObject[]) ?? [],
+    () => extractItems(getResource(tasksQuery).value),
     [getResource, tasksQuery],
   );
   const allTasks = useMemo(
-    () => (asArray(asObject(getResource({ kind: "tasks", limit: 200 }).value)?.items) as JSONObject[]) ?? rawTasks,
+    () => {
+      const cached = extractItems(getResource({ kind: "tasks", limit: 200 }).value);
+      return cached.length > 0 ? cached : rawTasks;
+    },
     [getResource, rawTasks],
   );
   const visibleTasks = useMemo(
     () => filterAndSortTasks(rawTasks, taskFilters) as JSONObject[],
     [rawTasks, taskFilters],
   );
-  const summaryCounts = (asObject(asObject(getResource(summaryQ).value)?.counts) ?? {}) as Record<
-    string,
-    number
-  >;
-  const mentions = (
-    (asArray(asObject(getResource(mentionsQ).value)?.items) as JSONObject[]) ?? []
-  ).filter((m) => !asBool(m.handled));
+  const summaryObj = asObject(getResource(summaryQ).value);
+  const summaryCounts: Record<string, number> = (() => {
+    const nested = asObject(summaryObj?.counts) ?? asObject(summaryObj?.by_status);
+    return {
+      backlog:
+        asNumber(summaryObj?.backlog) ??
+        ((asNumber(nested?.backlog) ?? 0) + (asNumber(nested?.backlogged) ?? 0) + (asNumber(nested?.draft) ?? 0)),
+      todo: asNumber(summaryObj?.todo) ?? asNumber(nested?.todo) ?? 0,
+      "in-progress":
+        asNumber(summaryObj?.in_progress) ??
+        ((asNumber(nested?.["in-progress"]) ?? 0) + (asNumber(nested?.paused) ?? 0)),
+      completed: asNumber(summaryObj?.awaiting_verification) ?? asNumber(nested?.completed) ?? 0,
+      done: asNumber(summaryObj?.done) ?? asNumber(nested?.done) ?? 0,
+    };
+  })();
+  const mentions = extractItems(getResource(mentionsQ).value).filter((m) =>
+    asString(m.state) ? asString(m.state) === "pending" : !asBool(m.handled),
+  );
 
   const awaitingVerification = useMemo(
     () => allTasks.filter((t) => asString(t.status) === "completed"),
@@ -140,27 +155,18 @@ export const TaskWorkspace: React.FC = () => {
   const discussionItems = useMemo(
     () =>
       selectedTaskId
-        ? ((asArray(
-            asObject(getResource({ kind: "discussion", id: selectedTaskId, limit: 50 }).value)
-              ?.items,
-          ) as JSONObject[]) ?? [])
+        ? extractItems(getResource({ kind: "discussion", id: selectedTaskId, limit: 50 }).value)
         : [],
     [selectedTaskId, getResource],
   );
   const runItems = useMemo(
-    () =>
-      selectedTaskId
-        ? ((asArray(asObject(getResource({ kind: "runs", id: selectedTaskId }).value)?.items) as JSONObject[]) ??
-          [])
-        : [],
+    () => (selectedTaskId ? extractItems(getResource({ kind: "runs", id: selectedTaskId }).value) : []),
     [selectedTaskId, getResource],
   );
   const historyItems = useMemo(
     () =>
       selectedTaskId
-        ? ((asArray(
-            asObject(getResource({ kind: "taskHistory", id: selectedTaskId }).value)?.items,
-          ) as JSONObject[]) ?? [])
+        ? extractItems(getResource({ kind: "taskHistory", id: selectedTaskId }).value)
         : [],
     [selectedTaskId, getResource],
   );
@@ -168,9 +174,7 @@ export const TaskWorkspace: React.FC = () => {
     ? asObject(getResource({ kind: "taskRecurrence", id: selectedTaskId }).value)
     : undefined;
   const occurrences = selectedTaskId
-    ? ((asArray(
-        asObject(getResource({ kind: "taskOccurrences", id: selectedTaskId }).value)?.items,
-      ) as JSONObject[]) ?? [])
+    ? extractItems(getResource({ kind: "taskOccurrences", id: selectedTaskId }).value)
     : [];
 
   const combinedActivity = useMemo(() => {
@@ -361,6 +365,17 @@ export const TaskWorkspace: React.FC = () => {
             >
               Archive
             </button>
+            {taskTab === "board" && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                title="Close task detail"
+                aria-label="Close task detail"
+                onClick={() => setSelectedTaskId(undefined)}
+              >
+                <X size={14} />
+              </button>
+            )}
           </div>
         </div>
 
@@ -740,17 +755,23 @@ export const TaskWorkspace: React.FC = () => {
                 {mentions.length === 0 ? (
                   <div className="small muted">No pending mentions.</div>
                 ) : (
-                  mentions.map((m) => (
-                    <div key={asString(m.id)} className="card" style={{ padding: 10, marginBottom: 6 }}>
+                  mentions.map((m) => {
+                    const mid = asString(m.id) ?? asString(m.entry_id) ?? "";
+                    const mTaskId = asString(m.task_id);
+                    const excerpt =
+                      asString(m.excerpt) ??
+                      (mTaskId ? `Mention in ${resolveEntityLabel(mTaskId)}` : `Mention ${mid}`);
+                    return (
+                    <div key={mid} className="card" style={{ padding: 10, marginBottom: 6 }}>
                       <div className="small">
-                        <MarkdownContent text={asString(m.excerpt) ?? ""} />
+                        <MarkdownContent text={excerpt} />
                       </div>
                       <div className="row-between" style={{ marginTop: 6 }}>
                         <button
                           type="button"
                           className="btn btn-sm btn-ghost"
                           onClick={() => {
-                            if (asString(m.task_id)) setSelectedTaskId(asString(m.task_id));
+                            if (mTaskId) setSelectedTaskId(mTaskId);
                             else if (asString(m.room_id)) navigate("messages", { roomId: asString(m.room_id) });
                           }}
                         >
@@ -762,7 +783,7 @@ export const TaskWorkspace: React.FC = () => {
                           disabled={!manualAvailable}
                           onClick={() =>
                             void executeMutation(
-                              { kind: "mentionAcknowledge", target: asString(m.id) },
+                              { kind: "mentionAcknowledge", target: mid },
                               { refreshQueries: [{ kind: "mentions" }] },
                             )
                           }
@@ -771,7 +792,7 @@ export const TaskWorkspace: React.FC = () => {
                         </button>
                       </div>
                     </div>
-                  ))
+                  );})
                 )}
               </div>
 

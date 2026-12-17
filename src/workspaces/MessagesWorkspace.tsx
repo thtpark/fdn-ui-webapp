@@ -18,7 +18,7 @@ import {
   X,
 } from "lucide-react";
 import type { JSONObject } from "@shared/types";
-import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import { useApp } from "../state/AppContext";
 import { formatRelative, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
@@ -77,22 +77,43 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     void loadResource({ kind: "inbox", limit: 50 });
   }, []);
 
-  const inboxItems =
-    (asArray(asObject(getResource({ kind: "inbox", limit: 50 }).value)?.items) as JSONObject[]) ??
-    [];
+  const inboxItems = extractItems(getResource({ kind: "inbox", limit: 50 }).value);
   const handoffAlerts = useMemo(
     () => inboxItems.filter((m) => asObject(m.help_scope) !== undefined),
     [inboxItems],
   );
+
+  const roomMembersOf = (room: JSONObject | undefined): string[] =>
+    (asArray(room?.member_ids) ?? asArray(room?.members) ?? [])
+      .map((m) => asString(m) ?? "")
+      .filter(Boolean);
+
+  const roomDisplayName = (room: JSONObject): string => {
+    const explicit = asString(room.name)?.trim();
+    if (explicit) return explicit;
+    const kind = asString(room.kind);
+    const members = roomMembersOf(room);
+    if (kind === "project" && asString(room.project_id)) {
+      return resolveEntityLabel(asString(room.project_id)!);
+    }
+    if (kind === "direct") {
+      const peer = members.find((id) => id !== snapshot.actor?.id) ?? members[0];
+      if (peer) return resolveEntityLabel(peer);
+    }
+    if (members.length > 0) {
+      return members.map(resolveEntityLabel).join(", ");
+    }
+    return asString(room.id) ?? "Conversation";
+  };
 
   const filteredRooms = useMemo(() => {
     const q = search.trim().toLowerCase();
     return rooms.filter((r) => {
       if (roomFilter !== "all" && asString(r.kind) !== roomFilter) return false;
       if (!q) return true;
-      return (asString(r.name) ?? "").toLowerCase().includes(q);
+      return roomDisplayName(r).toLowerCase().includes(q);
     });
-  }, [rooms, roomFilter, search]);
+  }, [rooms, roomFilter, search, resolveEntityLabel]);
 
   useEffect(() => {
     if (!showingAssistant && !selectedRoomId && filteredRooms.length > 0) {
@@ -111,22 +132,26 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     }
   }, [selectedRoomId, showingAssistant]);
 
-  const roomMessages = useMemo(
-    () =>
-      selectedRoomId
-        ? ((asArray(
-            asObject(getResource({ kind: "roomMessages", id: selectedRoomId }).value)?.items,
-          ) as JSONObject[]) ?? [])
-        : [],
-    [selectedRoomId, getResource],
-  );
+  const roomMessages = useMemo(() => {
+    if (!selectedRoomId) return [];
+    const items = extractItems(getResource({ kind: "roomMessages", id: selectedRoomId }).value);
+    return [...items].sort((a, b) => {
+      const ta = asNumber(a.created_at) ?? 0;
+      const tb = asNumber(b.created_at) ?? 0;
+      if (ta !== tb) return ta - tb;
+      const sa = asNumber(a.sequence) ?? 0;
+      const sb = asNumber(b.sequence) ?? 0;
+      if (sa !== sb) return sa - sb;
+      return (asString(a.id) ?? "").localeCompare(asString(b.id) ?? "");
+    });
+  }, [selectedRoomId, getResource]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [roomMessages.length, selectedRoomId]);
 
   const activeRoomMembers = useMemo(
-    () => (asArray(activeRoom?.members) ?? []).map((m) => asString(m) ?? "").filter(Boolean),
+    () => roomMembersOf(activeRoom),
     [activeRoom],
   );
 
@@ -353,7 +378,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
                       <User size={14} className="muted" />
                     )}
                     <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {asString(room.name)}
+                      {roomDisplayName(room)}
                     </span>
                   </span>
                   <div className="row" style={{ gap: 4 }}>
@@ -386,7 +411,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
             style={{ padding: "12px 18px", borderBottom: "1px solid var(--border)", background: "var(--bg-card)" }}
           >
             <div className="row">
-              <strong>{asString(activeRoom.name)}</strong>
+              <strong>{roomDisplayName(activeRoom)}</strong>
               <StateBadge text={asString(activeRoom.kind) ?? "room"} />
               <span className="small muted">{activeRoomMembers.length} members</span>
             </div>
@@ -456,7 +481,10 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
               const senderId = asString(msg.sender_id) ?? "";
               const isMine = senderId === snapshot.actor?.id;
               const replyId = asString(msg.reply_to_id);
-              const quoted = replyId ? roomMessages.find((m) => asString(m.id) === replyId) : undefined;
+              const quoted =
+                asObject(msg.reply_preview) ??
+                (replyId ? roomMessages.find((m) => asString(m.id) === replyId) : undefined);
+              const isAiOrigin = asBool(msg.ai_origin) || asString(msg.origin) === "ai";
               const readBy = (asArray(msg.read_by) ?? [])
                 .map((x) => asString(x) ?? "")
                 .filter((id) => id && id !== senderId);
@@ -467,7 +495,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
                   <div className="row-between">
                     <div className="row" style={{ gap: 6 }}>
                       <strong style={{ fontSize: 13 }}>{resolveEntityLabel(senderId)}</strong>
-                      {asBool(msg.ai_origin) && <span className="badge badge-blue">AI</span>}
+                      {isAiOrigin && <span className="badge badge-blue">AI</span>}
                       <span className="small muted">{formatRelative(asNumber(msg.created_at))}</span>
                     </div>
                     <div className="row" style={{ gap: 4 }}>

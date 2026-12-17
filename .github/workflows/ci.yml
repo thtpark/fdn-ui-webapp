@@ -1,0 +1,163 @@
+name: CI & Linux Builds
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Typecheck, Unit Tests & Web Build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run automated tests
+        run: npm test
+
+      - name: Build web, Electron, and CLI bundle
+        run: npm run build
+
+  build-linux-electron:
+    name: Build Linux Electron (${{ matrix.arch }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            deb_arch: amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            deb_arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build web and Electron sources
+        run: npm run build
+
+      - name: Package Ubuntu .deb and AppImage
+        run: npx electron-builder --linux deb AppImage --${{ matrix.arch }}
+
+      - name: Verify built Linux Electron artifacts
+        run: |
+          set -euo pipefail
+          ls -lh release/*.deb release/*.AppImage
+          deb_file="$(ls release/*_${{ matrix.deb_arch }}.deb)"
+          dpkg-deb --info "$deb_file"
+          dpkg-deb --contents "$deb_file" | head -n 40
+          test -s "$(ls release/*.AppImage)"
+          (cd release && sha256sum *.deb *.AppImage > SHA256SUMS-electron-${{ matrix.arch }}.txt)
+          cat release/SHA256SUMS-electron-${{ matrix.arch }}.txt
+
+      - name: Upload Linux Electron artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: foundation-linux-electron-${{ matrix.arch }}
+          path: |
+            release/*.deb
+            release/*.AppImage
+            release/SHA256SUMS-electron-${{ matrix.arch }}.txt
+          if-no-files-found: error
+
+  build-linux-cli:
+    name: Build Linux CLI Executable (${{ matrix.arch }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build standalone CLI executable with embedded web assets
+        run: npm run build:cli:executable
+
+      - name: Smoke-test standalone Linux CLI executable
+        run: |
+          set -euo pipefail
+          BIN="$PWD/release/fdn-ui-web-linux-${{ matrix.arch }}"
+          test -x "$BIN"
+          "$BIN" --version
+          "$BIN" --help | head -n 10
+
+          STATE_DIR="$(mktemp -d)"
+          trap ' "$BIN" stop --state-dir "$STATE_DIR" >/dev/null 2>&1 || true; rm -rf "$STATE_DIR" ' EXIT
+
+          # Run from an empty directory to prove zero dependency on dist/ or node_modules/
+          (
+            cd /tmp
+            "$BIN" start --port 0 --preview --no-open --state-dir "$STATE_DIR"
+            "$BIN" status --json --state-dir "$STATE_DIR"
+            URL="$("$BIN" url --state-dir "$STATE_DIR")"
+            echo "Verified localhost URL: $URL"
+            BASE_URL="${URL%%\?*}"
+            BASE_URL="${BASE_URL%/}"
+            test "$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/")" = "200"
+            test "$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/api/health")" = "200"
+            test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: remote.example.com' "$BASE_URL/api/health")" = "403"
+            "$BIN" logs --lines 10 --state-dir "$STATE_DIR"
+            "$BIN" stop --state-dir "$STATE_DIR"
+          )
+
+          (cd release && sha256sum "fdn-ui-web-linux-${{ matrix.arch }}" > "SHA256SUMS-cli-${{ matrix.arch }}.txt")
+          cat "release/SHA256SUMS-cli-${{ matrix.arch }}.txt"
+
+      - name: Upload Linux CLI executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: foundation-linux-cli-${{ matrix.arch }}
+          path: |
+            release/fdn-ui-web-linux-${{ matrix.arch }}
+            release/SHA256SUMS-cli-${{ matrix.arch }}.txt
+          if-no-files-found: error

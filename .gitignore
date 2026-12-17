@@ -1,7 +1,9 @@
 node_modules/
 dist/
+dist-cli/
 dist-electron/
 release/
+.cache/
 .DS_Store
 *.log
 .vite/

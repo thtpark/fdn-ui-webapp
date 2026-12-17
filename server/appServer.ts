@@ -104,10 +104,16 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }
 
+export interface EmbeddedAsset {
+  contentType: string;
+  content: Buffer;
+}
+
 export interface FoundationServerOptions {
   port?: number;
   staticDir?: string;
   novncDir?: string;
+  embeddedAssets?: Map<string, EmbeddedAsset>;
   initialPreview?: boolean;
   storeRoot?: string;
 }
@@ -132,11 +138,13 @@ export class FoundationLocalServer {
 
   public readonly staticDir?: string;
   public readonly novncDir?: string;
+  public readonly embeddedAssets?: Map<string, EmbeddedAsset>;
   public port = 0;
 
   constructor(private readonly options: FoundationServerOptions = {}) {
     this.staticDir = options.staticDir;
     this.novncDir = options.novncDir;
+    this.embeddedAssets = options.embeddedAssets;
     this.store = new PrivateStore({ root: options.storeRoot, preview: false });
     this.settings = this.store.getSettings();
 
@@ -366,6 +374,16 @@ export class FoundationLocalServer {
       if (url.pathname.startsWith("/novnc/") && this.novncDir) {
         this.serveStaticFile(this.novncDir, url.pathname.slice("/novnc/".length), res);
         return;
+      }
+      if (this.embeddedAssets && this.embeddedAssets.size > 0) {
+        const key = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+        const asset = this.embeddedAssets.get(key) ?? this.embeddedAssets.get("index.html");
+        if (asset) {
+          res.statusCode = 200;
+          res.setHeader("Content-Type", asset.contentType);
+          res.end(asset.content);
+          return;
+        }
       }
       if (this.staticDir) {
         const rel = url.pathname === "/" ? "index.html" : url.pathname.slice(1);

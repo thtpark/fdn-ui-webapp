@@ -47,6 +47,33 @@ npm run start:web
 # Serves built UI + API strictly on http://127.0.0.1:4177
 ```
 
+### Manage the webapp via standalone CLI (`fdn-ui-web`)
+
+For users who prefer using their own web browser instead of Electron, `fdn-ui-web` packages the complete localhost server and embedded web UI into a single executable binary with service lifecycle commands:
+
+```sh
+# Build standalone native executable (bundles web UI + server + CLI into release/fdn-ui-web-<os>-<arch>)
+npm run build:cli:executable
+
+# Or cross-target Linux x64 / arm64:
+npm run build:web && node scripts/build-cli-executable.mjs --target linux-x64
+npm run build:web && node scripts/build-cli-executable.mjs --target linux-arm64
+```
+
+CLI usage:
+
+```sh
+fdn-ui-web start --open              # Start localhost server (127.0.0.1:4177) in background & open browser
+fdn-ui-web start --port 4177 --preview  # Start in Preview mode without opening a browser
+fdn-ui-web status                    # Show running status, PID, localhost URL, and log path
+fdn-ui-web url                       # Print the active localhost URL
+fdn-ui-web open                      # Open the running localhost URL in your default browser
+fdn-ui-web open --start              # Start service if needed, then open in browser
+fdn-ui-web logs --lines 50           # Show recent server logs (add --follow to stream)
+fdn-ui-web restart                   # Restart the background service
+fdn-ui-web stop                      # Stop the localhost server cleanly
+```
+
 ### Run Electron desktop app locally
 
 ```sh
@@ -65,6 +92,11 @@ npm run build && npx electron-builder --linux deb AppImage --x64
 Output artifacts are created in `release/` (for example `release/fdn-ui-webapp_0.4.32_amd64.deb` and `release/Foundation-0.4.32.AppImage`).
 
 > **Note on cross-building `.deb` from macOS:** `AppImage` cross-builds cleanly on macOS, while `.deb` packaging requires GNU `ar` (build on Ubuntu Linux, in a Linux Docker container, or with GNU `binutils` ahead of `/usr/bin` on PATH).
+
+### GitHub Actions CI & Releases
+
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml): Runs typecheck, tests, and builds **Linux Electron** (`.deb` + `.AppImage`) and the **standalone Linux CLI executable** (`fdn-ui-web-linux-x64` / `fdn-ui-web-linux-arm64`) on `ubuntu-24.04` and `ubuntu-24.04-arm`, including `dpkg-deb` verification and a live `/tmp` smoke test of the CLI binary.
+- [`.github/workflows/release.yml`](.github/workflows/release.yml): Builds all Linux `x64`/`arm64` Electron and CLI artifacts with combined `SHA256SUMS.txt` and publishes a GitHub Release on `v*` tags (or manual `workflow_dispatch`).
 
 ### Typecheck & Tests
 

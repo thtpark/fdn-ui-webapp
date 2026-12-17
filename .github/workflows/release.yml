@@ -1,0 +1,161 @@
+name: Release Linux Electron & CLI Executable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Create a GitHub Release (uses VERSION file as tag)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Verify Typecheck & Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  build-electron:
+    name: Package Linux Electron (${{ matrix.arch }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npx electron-builder --linux deb AppImage --${{ matrix.arch }}
+      - name: Upload Electron packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-electron-${{ matrix.arch }}
+          path: |
+            release/*.deb
+            release/*.AppImage
+          if-no-files-found: error
+
+  build-cli:
+    name: Package Linux CLI Executable (${{ matrix.arch }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm run build:cli:executable
+      - name: Smoke-test CLI binary
+        run: |
+          set -euo pipefail
+          BIN="$PWD/release/fdn-ui-web-linux-${{ matrix.arch }}"
+          "$BIN" --version
+          STATE_DIR="$(mktemp -d)"
+          trap ' "$BIN" stop --state-dir "$STATE_DIR" >/dev/null 2>&1 || true; rm -rf "$STATE_DIR" ' EXIT
+          (
+            cd /tmp
+            "$BIN" start --port 0 --preview --no-open --state-dir "$STATE_DIR"
+            URL="$("$BIN" url --state-dir "$STATE_DIR")"
+            BASE_URL="${URL%%\?*}"
+            BASE_URL="${BASE_URL%/}"
+            test "$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/api/health")" = "200"
+            "$BIN" stop --state-dir "$STATE_DIR"
+          )
+      - name: Upload CLI executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-cli-${{ matrix.arch }}
+          path: release/fdn-ui-web-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  publish:
+    name: Collect Artifacts & Publish Release
+    needs: [build-electron, build-cli]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist-release
+          chmod +x fdn-ui-web-linux-* *.AppImage
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: foundation-linux-release-bundle
+          path: dist-release/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v$(tr -d '\r\n' < VERSION)"
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Foundation Web & Linux Desktop $TAG" \
+            --generate-notes \
+            dist-release/*

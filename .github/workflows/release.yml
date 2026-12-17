@@ -39,10 +39,8 @@ jobs:
       matrix:
         include:
           - arch: x64
-            runner: ubuntu-24.04
           - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,7 +51,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      - run: npx electron-builder --linux deb AppImage --${{ matrix.arch }}
+      - run: npx electron-builder --linux deb AppImage --${{ matrix.arch }} --publish never
       - name: Upload Electron packages
         uses: actions/upload-artifact@v7
         with:

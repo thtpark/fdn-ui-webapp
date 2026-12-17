@@ -45,12 +45,10 @@ jobs:
       matrix:
         include:
           - arch: x64
-            runner: ubuntu-24.04
             deb_arch: amd64
           - arch: arm64
-            runner: ubuntu-24.04-arm
             deb_arch: arm64
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -70,7 +68,7 @@ jobs:
         run: npm run build
 
       - name: Package Ubuntu .deb and AppImage
-        run: npx electron-builder --linux deb AppImage --${{ matrix.arch }}
+        run: npx electron-builder --linux deb AppImage --${{ matrix.arch }} --publish never
 
       - name: Verify built Linux Electron artifacts
         run: |

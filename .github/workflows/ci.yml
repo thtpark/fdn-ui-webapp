@@ -76,7 +76,7 @@ jobs:
           ls -lh release/*.deb release/*.AppImage
           deb_file="$(ls release/*_${{ matrix.deb_arch }}.deb)"
           dpkg-deb --info "$deb_file"
-          dpkg-deb --contents "$deb_file" | head -n 40
+          dpkg-deb --contents "$deb_file" | sed -n '1,40p'
           test -s "$(ls release/*.AppImage)"
           (cd release && sha256sum *.deb *.AppImage > SHA256SUMS-electron-${{ matrix.arch }}.txt)
           cat release/SHA256SUMS-electron-${{ matrix.arch }}.txt
@@ -127,7 +127,7 @@ jobs:
           BIN="$PWD/release/fdn-ui-web-linux-${{ matrix.arch }}"
           test -x "$BIN"
           "$BIN" --version
-          "$BIN" --help | head -n 10
+          "$BIN" --help | sed -n '1,10p'
 
           STATE_DIR="$(mktemp -d)"
           trap ' "$BIN" stop --state-dir "$STATE_DIR" >/dev/null 2>&1 || true; rm -rf "$STATE_DIR" ' EXIT

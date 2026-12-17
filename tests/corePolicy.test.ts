@@ -48,6 +48,49 @@ describe("CLI commands, policies, and entity references", () => {
     });
 
     expect(
+      buildMutationArguments({
+        kind: "roomSend",
+        target: "room_11111111111111111111111111111111",
+        body: { body: "Hello", origin: "human", response_requested: true },
+      }),
+    ).toEqual({
+      args: ["room", "send", "room_11111111111111111111111111111111", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(
+      buildMutationArguments({
+        kind: "roomMessageRead",
+        target: "rmsg_11111111111111111111111111111111",
+      }),
+    ).toEqual({
+      args: ["room", "message-read", "rmsg_11111111111111111111111111111111"],
+      usesStdin: false,
+    });
+    expect(buildMutationArguments({ kind: "status", body: { text: "Ready" } })).toEqual({
+      args: ["agent", "status", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(
+      buildMutationArguments({
+        kind: "mentionAcknowledge",
+        target: "mention_11111111111111111111111111111111",
+        body: { state: "handled" },
+      }),
+    ).toEqual({
+      args: ["mention", "acknowledge", "mention_11111111111111111111111111111111", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(
+      buildMutationArguments({
+        kind: "workspaceBind",
+        body: { path: "/tmp/project", allow_tools: true },
+      }),
+    ).toEqual({
+      args: ["workspace", "bind", "--path", "/tmp/project", "--allow-tools"],
+      usesStdin: false,
+    });
+
+    expect(
       buildGlobalArgs(
         { executable: "/usr/local/bin/agent-cli", configuration: "/etc/fdn/config.json" },
         ["task", "create", "--input", "-"],
@@ -124,7 +167,7 @@ describe("CLI commands, policies, and entity references", () => {
     expect(
       checkWritePolicy(manualWorker, {
         kind: "messageSend",
-        body: { to: manualWorker.id, body: "hi" },
+        body: { recipient_id: manualWorker.id, body: "hi" },
       }).allowed,
     ).toBe(false);
   });

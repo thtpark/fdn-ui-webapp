@@ -313,15 +313,19 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           },
           refresh: [{ kind: "task", id: t }, { kind: "taskRecurrence", id: t }],
         };
-      case "commentAdd":
+      case "commentAdd": {
+        const fields: Record<string, string | string[]> = { body, attachment_ids: [] };
+        const parentId = asString(init.parent_id) ?? asString(init.reply_to_id);
+        if (parentId) fields.parent_id = parentId;
         return {
           mutation: {
             kind: "commentAdd",
             target: t,
-            body: { body, reply_to_id: asString(init.reply_to_id) ?? null },
+            body: fields,
           },
           refresh: [{ kind: "discussion", id: t }],
         };
+      }
       case "commentEdit":
         return {
           mutation: {
@@ -405,7 +409,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             kind: "agentPreferences",
             target: t,
             revision: request.revision,
-            body: { provider, model },
+            body: { provider, model, ...(reason.trim() ? { reason: reason.trim() } : {}) },
           },
           refresh: [{ kind: "agents" }, { kind: "agent", id: t }],
         };
@@ -413,7 +417,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         return {
           mutation: {
             kind: "preferences",
-            body: { default_provider: provider, default_model: model },
+            body: { provider, model },
           },
           refresh: [{ kind: "preferences" }],
         };
@@ -427,24 +431,31 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           },
           refresh: [{ kind: "usage", id: t }, { kind: "agents" }],
         };
-      case "signInRequest":
+      case "signInRequest": {
+        const fields: Record<string, string> = { provider, reason: reason.trim() };
+        if (projectId) fields.project_id = projectId;
         return {
           mutation: {
             kind: "signInRequest",
             target: t,
-            body: { provider, reason: reason.trim(), project_id: projectId || "" },
+            body: fields,
           },
           refresh: [{ kind: "diagnostics", id: t }],
         };
+      }
       case "modelChoiceRequest":
         return {
           mutation: {
             kind: "messageSend",
             body: {
-              to: t,
+              recipient_id: t,
               body:
                 body.trim() ||
                 "Please review your authenticated model options and propose your preferred default model with a brief explanation.",
+              origin: "human",
+              kind: "direct",
+              urgent: false,
+              response_requested: true,
             },
           },
           refresh: [{ kind: "inbox" }],
@@ -453,7 +464,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         return {
           mutation: {
             kind: "publicationCreate",
-            body: { kind: pubKind, title: title.trim(), scope, body },
+            body: { kind: pubKind, title: title.trim(), scope, body, attachment_ids: [] },
           },
           refresh: [{ kind: "publications" }],
         };
@@ -471,15 +482,28 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         return {
           mutation: {
             kind: "workspaceBind",
-            body: { project_id: projectId, path: title.trim() },
+            body: { path: title.trim(), allow_tools: true },
           },
           refresh: [{ kind: "workspaces" }],
         };
-      default:
-        return {
-          mutation: { kind: "messageSend", body: { to: t, body } },
-          refresh: [],
+      default: {
+        const fields: Record<string, string | boolean> = {
+          recipient_id: t,
+          body: body.trim(),
+          origin: "human",
+          kind: "direct",
+          urgent: false,
+          response_requested: true,
         };
+        const replyId = asString(init.reply_to_id);
+        if (request.kind === "messageReply" && replyId) {
+          fields.reply_to_id = replyId;
+        }
+        return {
+          mutation: { kind: "messageSend", body: fields },
+          refresh: [{ kind: "inbox" }],
+        };
+      }
     }
   };
 

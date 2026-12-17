@@ -13,7 +13,7 @@ const UPGRADE_TEMPLATE = `Please prepare for a Foundation software upgrade:
 export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ request }) => {
   const { closeAnnouncement, getResource, loadResource, executeMutation, manualAvailable, writing } =
     useApp();
-  const [kind, setKind] = useState<"request" | "notice" | "upgrade">("request");
+  const [kind, setKind] = useState<"request" | "notice" | "upgrade-request">("request");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -30,15 +30,21 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
   }, [request.scope, request.projectId]);
 
   const audienceObj = asObject(audienceState.value);
-  const recipients = (asArray(audienceObj?.recipients) ?? []).map((r) => ({
-    id: asString(asObject(r)?.id) ?? "",
-    name: asString(asObject(r)?.name) ?? "",
-  }));
-  const epoch = asNumber(audienceObj?.epoch) ?? 1;
+  const recipients = (asArray(audienceObj?.recipients) ?? [])
+    .map((r) => {
+      const ro = asObject(r);
+      const id = asString(ro?.agent_id) ?? asString(ro?.id) ?? "";
+      return {
+        id,
+        name: asString(ro?.name) ?? id,
+      };
+    })
+    .filter((r) => r.id);
+  const epoch = asNumber(audienceObj?.project_epoch) ?? asNumber(audienceObj?.epoch) ?? 0;
 
-  const handleKindChange = (next: "request" | "notice" | "upgrade") => {
+  const handleKindChange = (next: "request" | "notice" | "upgrade-request") => {
     setKind(next);
-    if (next === "upgrade" && !body.trim()) {
+    if (next === "upgrade-request" && !body.trim()) {
       setTitle("Foundation Software Upgrade Preparation");
       setBody(UPGRADE_TEMPLATE);
     }
@@ -54,13 +60,14 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
       {
         kind: "announcementSend",
         body: {
-          scope: request.scope,
-          project_id: request.projectId ?? "",
+          scope: asString(audienceObj?.scope) ?? request.scope,
+          project_id: asString(audienceObj?.project_id) ?? request.projectId ?? "",
+          project_epoch: epoch,
           kind,
           title: title.trim(),
           body: body.trim(),
-          epoch,
-          recipients: recipients.map((r) => r.id),
+          recipient_ids: recipients.map((r) => r.id),
+          attachment_ids: [],
         },
       },
       { refreshQueries: [{ kind: "inbox" }] },
@@ -131,8 +138,8 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
               </button>
               <button
                 type="button"
-                className={kind === "upgrade" ? "active" : ""}
-                onClick={() => handleKindChange("upgrade")}
+                className={kind === "upgrade-request" ? "active" : ""}
+                onClick={() => handleKindChange("upgrade-request")}
               >
                 Upgrade request
               </button>

@@ -165,14 +165,29 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     let body = composerText.trim();
     for (const fid of queuedAttachments) {
       const f = files.find((x) => asString(x.id) === fid);
-      const mime = asString(f?.mime_type) ?? "";
-      if (mime.startsWith("image/") && !body.includes(`foundation-file://${fid}`)) {
-        body += `${body ? "\n\n" : ""}![${asString(f?.name) ?? "Image"}](foundation-file://${fid})`;
+      const mime = asString(f?.media_type) ?? asString(f?.mime_type) ?? "";
+      if (
+        (mime.startsWith("image/") || mime.startsWith("video/")) &&
+        !body.includes(`foundation-file://${fid}`)
+      ) {
+        body += `${body ? "\n\n" : ""}![${asString(f?.name) ?? "Attachment"}](foundation-file://${fid})`;
       }
     }
     const prevText = composerText;
     const prevReply = replyTo;
     const prevAtt = queuedAttachments;
+    const payload: JSONObject = {
+      body,
+      origin: "human",
+      response_requested: true,
+    };
+    const replyId = asString(prevReply?.id);
+    if (replyId) {
+      payload.reply_to_id = replyId;
+    }
+    if (prevAtt.length > 0) {
+      payload.attachment_ids = prevAtt;
+    }
     setComposerText("");
     setReplyTo(null);
     setQueuedAttachments([]);
@@ -180,11 +195,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
       {
         kind: "roomSend",
         target: selectedRoomId,
-        body: {
-          body,
-          reply_to_id: asString(prevReply?.id) ?? null,
-          attachments: prevAtt,
-        },
+        body: payload,
       },
       { refreshQueries: [{ kind: "roomMessages", id: selectedRoomId }, { kind: "rooms" }] },
     );
@@ -196,32 +207,37 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   };
 
   const handleCreateRoom = async () => {
-    const members =
-      newRoomKind === "direct"
-        ? [newRoomPeer]
-        : newRoomKind === "group"
-          ? newRoomMembers
-          : agents.map((a) => asString(a.id) ?? "");
+    const body: JSONObject = { kind: newRoomKind };
+    if (newRoomKind === "direct") {
+      if (!newRoomPeer) return;
+      body.member_ids = [newRoomPeer];
+    } else if (newRoomKind === "project") {
+      if (!newRoomProject) return;
+      body.project_id = newRoomProject;
+    } else {
+      const members = newRoomMembers.filter(Boolean).sort();
+      if (members.length === 0) return;
+      if (newRoomName.trim()) {
+        body.name = newRoomName.trim();
+      }
+      body.member_ids = members;
+    }
     const res = await executeMutation(
       {
         kind: "roomCreate",
-        body: {
-          kind: newRoomKind,
-          name:
-            newRoomKind === "direct"
-              ? resolveEntityLabel(newRoomPeer)
-              : newRoomKind === "project"
-                ? resolveEntityLabel(newRoomProject)
-                : newRoomName.trim() || "Group Chat",
-          project_id: newRoomKind === "project" ? newRoomProject : null,
-          members: members.filter(Boolean),
-        },
+        body,
       },
       { refreshQueries: [{ kind: "rooms" }] },
     );
     if (res.ok) {
+      const createdId = asString(asObject(res.result)?.id);
+      if (createdId) {
+        setShowingAssistant(false);
+        setSelectedRoomId(createdId);
+      }
       setShowNewRoomModal(false);
       setNewRoomName("");
+      setNewRoomMembers([]);
     }
   };
 
@@ -319,7 +335,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
               </button>
               {showAlerts &&
                 handoffAlerts.map((alert) => {
-                  const senderId = asString(alert.from) ?? "";
+                  const senderId = asString(alert.sender_id) ?? asString(alert.from) ?? "";
                   const senderName = resolveEntityLabel(senderId);
                   return (
                     <div
@@ -486,9 +502,11 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
                 (replyId ? roomMessages.find((m) => asString(m.id) === replyId) : undefined);
               const isAiOrigin = asBool(msg.ai_origin) || asString(msg.origin) === "ai";
               const readBy = (asArray(msg.read_by) ?? [])
-                .map((x) => asString(x) ?? "")
+                .map((x) => asString(asObject(x)?.agent_id) ?? asString(x) ?? "")
                 .filter((id) => id && id !== senderId);
-              const attIds = (asArray(msg.attachments) ?? []).map((a) => asString(a) ?? "").filter(Boolean);
+              const attIds = (asArray(msg.attachments) ?? [])
+                .map((a) => asString(asObject(a)?.id) ?? asString(a) ?? "")
+                .filter(Boolean);
 
               return (
                 <div key={mid} className={`msg-bubble ${isMine ? "mine" : ""}`}>
@@ -828,7 +846,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
                             {
                               kind: "roomChange",
                               target: asString(activeRoom.id),
-                              body: { add_members: [asString(a.id) ?? ""] },
+                              body: { add_member_ids: [asString(a.id) ?? ""] },
                             },
                             { refreshQueries: [{ kind: "rooms" }] },
                           )

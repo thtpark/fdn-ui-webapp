@@ -352,6 +352,29 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
   if (mutation.kind === "messageRead") {
     return { args: ["message", "read", assertEntityId(target, "message ID")], usesStdin: false };
   }
+  if (mutation.kind === "roomMessageRead") {
+    return {
+      args: ["room", "message-read", assertEntityId(target, "room message ID")],
+      usesStdin: false,
+    };
+  }
+  if (mutation.kind === "workspaceBind") {
+    const wsPath = asString(body.path) ?? "";
+    if (!wsPath.startsWith("/")) {
+      throw new Error("Workspace binding requires an absolute folder path.");
+    }
+    const args = ["workspace", "bind", "--path", wsPath];
+    if (asBool(body.allow_tools) !== false) {
+      args.push("--allow-tools");
+    }
+    return { args, usesStdin: false };
+  }
+  if (mutation.kind === "workspaceEnable") {
+    return { args: ["workspace", "enable", assertEntityId(target, "workspace ID")], usesStdin: false };
+  }
+  if (mutation.kind === "workspaceDisable") {
+    return { args: ["workspace", "disable", assertEntityId(target, "workspace ID")], usesStdin: false };
+  }
   if (mutation.kind === "agentAdd") {
     const host = asString(body.host) ?? "";
     const user = asString(body.user) ?? "";
@@ -421,22 +444,18 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     roomChange: { prefix: ["room", "change"], needsTarget: true },
     roomSend: { prefix: ["room", "send"], needsTarget: true },
     roomRead: { prefix: ["room", "read"], needsTarget: true },
-    roomMessageRead: { prefix: ["room", "message-read"], needsTarget: true },
     projectCreate: { prefix: ["project", "create"] },
     projectChange: { prefix: ["project", "change"], needsTarget: true },
     noteSet: { prefix: ["note", "set"] },
     knowledgePut: { prefix: ["knowledge", "put"] },
-    status: { prefix: ["status", "set"] },
+    status: { prefix: ["agent", "status"] },
     mode: { prefix: ["agent", "mode"], needsTarget: true },
     preferences: { prefix: ["preferences", "set"] },
     agentPreferences: { prefix: ["agent", "preferences"], needsTarget: true },
     usageReset: { prefix: ["agent", "usage-reset"], needsTarget: true },
-    usageReport: { prefix: ["agent", "usage-report"], needsTarget: true },
-    mentionAcknowledge: { prefix: ["mention", "handle"], needsTarget: true },
-    requestReport: { prefix: ["agent", "request-report"], needsTarget: true },
-    workspaceBind: { prefix: ["workspace", "bind"] },
-    workspaceEnable: { prefix: ["workspace", "enable"], needsTarget: true },
-    workspaceDisable: { prefix: ["workspace", "disable"], needsTarget: true },
+    usageReport: { prefix: ["agent", "usage-report"] },
+    mentionAcknowledge: { prefix: ["mention", "acknowledge"], needsTarget: true },
+    requestReport: { prefix: ["message", "request-report"], needsTarget: true },
     signInRequest: { prefix: ["agent", "request-sign-in"], needsTarget: true },
     assistanceGrant: { prefix: ["assistance", "grant"] },
     assistanceRevoke: { prefix: ["assistance", "revoke"], needsTarget: true },

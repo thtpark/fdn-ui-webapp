@@ -1609,17 +1609,19 @@ function encodeUtf8Base64(text: string): string {
       }
       case "roomCreate": {
         const kind = asString(body.kind) || "group";
+        const requestedMembers = asArray(body.member_ids) ?? asArray(body.members) ?? [];
         const members = Array.from(
           new Set([
             PREVIEW_IDS.mira,
-            ...(asArray(body.members)?.map((m) => asString(m) ?? "").filter(Boolean) ?? []),
+            ...requestedMembers.map((m) => asString(m) ?? "").filter(Boolean),
           ]),
         );
         const room: JSONObject = {
           id: makeHexId("room", 20000 + this.seq++),
           kind,
-          name: asString(body.name) || (kind === "group" ? "New Group" : "Conversation"),
+          name: asString(body.name) || (kind === "group" ? "New Group" : ""),
           project_id: asString(body.project_id) ?? null,
+          member_ids: members,
           members,
           unread_count: 0,
           mention_count: 0,
@@ -1635,12 +1637,14 @@ function encodeUtf8Base64(text: string): string {
       case "roomChange": {
         const idx = this.rooms.findIndex((r) => r.id === mutation.target);
         if (idx === -1) throw { code: "not-found", message: "Room not found.", retryable: false };
-        const existingMembers = (asArray(this.rooms[idx].members) ?? []).map((m) => asString(m) ?? "");
-        const added = (asArray(body.add_members) ?? []).map((m) => asString(m) ?? "").filter(Boolean);
+        const existingMembers = (asArray(this.rooms[idx].member_ids) ?? asArray(this.rooms[idx].members) ?? []).map((m) => asString(m) ?? "");
+        const added = (asArray(body.add_member_ids) ?? asArray(body.add_members) ?? []).map((m) => asString(m) ?? "").filter(Boolean);
+        const updatedMembers = Array.from(new Set([...existingMembers, ...added]));
         this.rooms[idx] = {
           ...this.rooms[idx],
           name: asString(body.name) ?? this.rooms[idx].name,
-          members: Array.from(new Set([...existingMembers, ...added])),
+          member_ids: updatedMembers,
+          members: updatedMembers,
           revision: (asNumber(this.rooms[idx].revision) ?? 1) + 1,
         };
         result = this.rooms[idx];
@@ -1653,10 +1657,11 @@ function encodeUtf8Base64(text: string): string {
           id: makeHexId("rmsg", 30000 + this.seq++),
           room_id: mutation.target ?? "",
           sender_id: PREVIEW_IDS.mira,
-          ai_origin: false,
+          origin: asString(body.origin) ?? "human",
+          ai_origin: asString(body.origin) === "ai",
           body: asString(body.body) || "",
           reply_to_id: asString(body.reply_to_id) ?? null,
-          attachments: asArray(body.attachments) ?? [],
+          attachments: asArray(body.attachment_ids) ?? asArray(body.attachments) ?? [],
           created_at: now,
           read_by: [PREVIEW_IDS.mira],
         };
@@ -1686,10 +1691,13 @@ function encodeUtf8Base64(text: string): string {
         break;
       }
       case "messageSend": {
+        const recipient = asString(body.recipient_id) ?? asString(body.to) ?? PREVIEW_IDS.atlas;
         const msg: JSONObject = {
           id: makeHexId("msg", 40000 + this.seq++),
+          sender_id: PREVIEW_IDS.mira,
+          recipient_id: recipient,
           from: PREVIEW_IDS.mira,
-          to: asString(body.to) || PREVIEW_IDS.atlas,
+          to: recipient,
           body: asString(body.body) || "",
           urgent: asBool(body.urgent) ?? false,
           handled: false,
@@ -1829,17 +1837,18 @@ function encodeUtf8Base64(text: string): string {
         const title = asString(body.title) || "Announcement";
         const kind = asString(body.kind) || "request";
         const text = asString(body.body) || "";
-        const recipients = asArray(body.recipients)?.map((r) => asString(r) ?? "").filter(Boolean) ?? [
-          PREVIEW_IDS.atlas,
-          PREVIEW_IDS.ember,
-        ];
+        const recipients = (asArray(body.recipient_ids) ?? asArray(body.recipients))
+          ?.map((r) => asString(r) ?? "")
+          .filter(Boolean) ?? [PREVIEW_IDS.atlas, PREVIEW_IDS.ember];
         for (const r of recipients) {
           this.messages.unshift({
             id: makeHexId("msg", 70000 + this.seq++),
+            sender_id: PREVIEW_IDS.mira,
+            recipient_id: r,
             from: PREVIEW_IDS.mira,
             to: r,
             body: `[${kind.toUpperCase()}] ${title}\n\n${text}`,
-            urgent: kind === "upgrade",
+            urgent: kind === "upgrade-request" || kind === "upgrade",
             handled: false,
             read_at: null,
             created_at: now,

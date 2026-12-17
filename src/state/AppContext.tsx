@@ -9,6 +9,7 @@ import type {
   EditorRequest,
   HumanHelpRequest,
   JSONObject,
+  JSONValue,
   Mutation,
   ProposalRecord,
   ProtectedTerminalRequest,
@@ -101,7 +102,7 @@ export interface AppContextValue {
   executeMutation: (
     mutation: Mutation,
     opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-  ) => Promise<{ ok: boolean; error?: string; operationId?: string }>;
+  ) => Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }>;
   proposals: ProposalRecord[];
   refreshProposals: () => Promise<void>;
 
@@ -386,7 +387,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (
       mutation: Mutation,
       opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-    ): Promise<{ ok: boolean; error?: string; operationId?: string }> => {
+    ): Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }> => {
       setWriting(true);
       try {
         const res = await api.mutate({
@@ -405,7 +406,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           loadResource({ kind: "tasks", limit: 200 }),
           loadResource({ kind: "taskSummary" }),
         ]);
-        return { ok: true, operationId: res.proposal.id };
+        return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         setNotice(msg);

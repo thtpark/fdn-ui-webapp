@@ -1,0 +1,187 @@
+import React, { useEffect, useState } from "react";
+import { Megaphone, RefreshCw, X } from "lucide-react";
+import type { AnnouncementRequest } from "@shared/types";
+import { asArray, asNumber, asObject, asString } from "@shared/types";
+import { useApp } from "../state/AppContext";
+import { ErrorNotice, StateBadge } from "./Common";
+
+const UPGRADE_TEMPLATE = `Please prepare for a Foundation software upgrade:
+1. Verify clean local workspace state and current installed vs running versions.
+2. Do not bypass native receiver policies or auto-rotate keys.
+3. Reply in your private thread once readiness checks are complete.`;
+
+export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ request }) => {
+  const { closeAnnouncement, getResource, loadResource, executeMutation, manualAvailable, writing } =
+    useApp();
+  const [kind, setKind] = useState<"request" | "notice" | "upgrade">("request");
+  const [title, setTitle] = useState("");
+  const [body, setBody] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const audienceQuery = {
+    kind: "announcementAudience" as const,
+    scope: request.scope,
+    project: request.projectId,
+  };
+  const audienceState = getResource(audienceQuery);
+
+  useEffect(() => {
+    void loadResource(audienceQuery);
+  }, [request.scope, request.projectId]);
+
+  const audienceObj = asObject(audienceState.value);
+  const recipients = (asArray(audienceObj?.recipients) ?? []).map((r) => ({
+    id: asString(asObject(r)?.id) ?? "",
+    name: asString(asObject(r)?.name) ?? "",
+  }));
+  const epoch = asNumber(audienceObj?.epoch) ?? 1;
+
+  const handleKindChange = (next: "request" | "notice" | "upgrade") => {
+    setKind(next);
+    if (next === "upgrade" && !body.trim()) {
+      setTitle("Foundation Software Upgrade Preparation");
+      setBody(UPGRADE_TEMPLATE);
+    }
+  };
+
+  const handleSend = async () => {
+    setError(null);
+    if (!title.trim() || !body.trim()) {
+      setError("Title and message body are required.");
+      return;
+    }
+    const res = await executeMutation(
+      {
+        kind: "announcementSend",
+        body: {
+          scope: request.scope,
+          project_id: request.projectId ?? "",
+          kind,
+          title: title.trim(),
+          body: body.trim(),
+          epoch,
+          recipients: recipients.map((r) => r.id),
+        },
+      },
+      { refreshQueries: [{ kind: "inbox" }] },
+    );
+    if (res.ok) closeAnnouncement();
+    else setError(res.error ?? "Failed to send announcement.");
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={closeAnnouncement}>
+      <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div className="row">
+            <Megaphone size={18} />
+            <strong>
+              {request.scope === "project"
+                ? `Announce to project · ${request.projectName ?? request.projectId}`
+                : "Announce to all active agents"}
+            </strong>
+          </div>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={closeAnnouncement}>
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="modal-body">
+          {!manualAvailable && (
+            <ErrorNotice message="Sending announcements requires connected Manual mode." />
+          )}
+          {error && <ErrorNotice message={error} />}
+
+          <div className="card" style={{ padding: 12 }}>
+            <div className="row-between">
+              <span className="field-label">Reviewed Audience (Epoch {epoch})</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void loadResource(audienceQuery)}
+              >
+                <RefreshCw size={12} /> Refresh audience
+              </button>
+            </div>
+            <div className="row wrap" style={{ marginTop: 8 }}>
+              {recipients.length === 0 ? (
+                <span className="small muted">No active recipients resolved.</span>
+              ) : (
+                recipients.map((r) => <StateBadge key={r.id} text={r.name} />)
+              )}
+            </div>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">Announcement Kind</label>
+            <div className="segmented">
+              <button
+                type="button"
+                className={kind === "request" ? "active" : ""}
+                onClick={() => handleKindChange("request")}
+              >
+                Action request
+              </button>
+              <button
+                type="button"
+                className={kind === "notice" ? "active" : ""}
+                onClick={() => handleKindChange("notice")}
+              >
+                Informational notice
+              </button>
+              <button
+                type="button"
+                className={kind === "upgrade" ? "active" : ""}
+                onClick={() => handleKindChange("upgrade")}
+              >
+                Upgrade request
+              </button>
+            </div>
+            <span className="small muted">
+              {kind === "request"
+                ? "Uses autonomous direct-message/Adhoc controller with independent private result threads."
+                : kind === "notice"
+                  ? "Informational notice requesting no automatic response."
+                  : "Provides an actionable upgrade preparation template; does not forge an installation permit."}
+            </span>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">Title</label>
+            <input
+              className="input"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Announcement title"
+            />
+          </div>
+
+          <div className="field-group">
+            <label className="field-label">Body (Markdown)</label>
+            <textarea
+              className="textarea"
+              rows={6}
+              value={body}
+              onChange={(e) => setBody(e.target.value)}
+              placeholder="Write announcement details..."
+            />
+          </div>
+        </div>
+
+        <div className="modal-footer">
+          <button type="button" className="btn" onClick={closeAnnouncement}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!manualAvailable || writing || recipients.length === 0}
+            onClick={() => void handleSend()}
+          >
+            {writing ? "Sending..." : `Send to ${recipients.length} recipient(s)`}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

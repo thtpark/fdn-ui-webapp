@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title description">
+  <title id="title">Foundation floating diamond</title>
+  <desc id="description">An original faceted mineral-iris diamond floats above a soft shadow on a rounded dusk-plum application tile.</desc>
+  <defs>
+    <linearGradient id="background" x2="0.8" y2="1"><stop stop-color="#261f3d"/><stop offset="1" stop-color="#141022"/></linearGradient>
+    <linearGradient id="left" x2="1" y2="1"><stop stop-color="#7660bd"/><stop offset="1" stop-color="#523f8d"/></linearGradient>
+    <linearGradient id="right" x2="0" y2="1"><stop stop-color="#b7a6eb"/><stop offset="1" stop-color="#7c68c0"/></linearGradient>
+    <filter id="shadow"><feGaussianBlur stdDeviation="22"/></filter>
+  </defs>
+  <rect x="72" y="72" width="880" height="880" rx="196" fill="url(#background)"/>
+  <ellipse cx="512" cy="794" rx="222" ry="38" fill="#000" opacity="0.32" filter="url(#shadow)"/>
+  <path d="M512 195 210 430 512 710V472Z" fill="url(#left)"/>
+  <path d="m512 195 302 235-302 280V472Z" fill="url(#right)"/>
+  <path d="m512 195 302 235-302 42-302-42Z" fill="#ddd4f6"/>
+  <path d="m512 195 302 235-302 280-302-280Z" fill="none" stroke="#ebe5fa" stroke-opacity="0.40" stroke-width="3"/>
+</svg>

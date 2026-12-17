@@ -1,0 +1,52 @@
+appId: org.foundation.desktop
+productName: Foundation
+copyright: Apache License 2.0
+directories:
+  output: release
+  buildResources: assets
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - public/**/*
+  - package.json
+  - node_modules/**/*
+  - "!node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}"
+  - "!node_modules/*/{test,__tests__,tests,powered-test,example,examples}"
+  - "!node_modules/.bin"
+extraResources:
+  - from: node_modules/@novnc/novnc
+    to: noVNC
+    filter:
+      - "**/*"
+linux:
+  target:
+    - target: deb
+      arch:
+        - x64
+        - arm64
+    - target: AppImage
+      arch:
+        - x64
+        - arm64
+  category: Development
+  icon: assets/icons
+  maintainer: Foundation <foundation@localhost>
+  synopsis: Foundation Desktop App
+  description: Native Linux desktop client for Foundation (local agent-cli, realtime messages, tasks, files, Founder AI chat, diagnostics, and sharing).
+  desktop:
+    Name: Foundation
+    Comment: Foundation Desktop Workspace
+    Categories: Development;Utility;
+    StartupWMClass: foundation
+    Terminal: false
+deb:
+  depends:
+    - libgtk-3-0
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - xdg-utils
+    - libatspi2.0-0
+    - libuuid1
+    - libsecret-1-0

@@ -1,0 +1,433 @@
+export type JSONPrimitive = string | number | boolean | null;
+export type JSONObject = { [key: string]: JSONValue };
+export type JSONArray = JSONValue[];
+export type JSONValue = JSONPrimitive | JSONObject | JSONArray;
+
+export function asObject(v: JSONValue | undefined): JSONObject | undefined {
+  return v !== null && typeof v === "object" && !Array.isArray(v) ? (v as JSONObject) : undefined;
+}
+
+export function asArray(v: JSONValue | undefined): JSONArray | undefined {
+  return Array.isArray(v) ? v : undefined;
+}
+
+export function asString(v: JSONValue | undefined): string | undefined {
+  return typeof v === "string" ? v : undefined;
+}
+
+export function asNumber(v: JSONValue | undefined): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+export function asBool(v: JSONValue | undefined): boolean | undefined {
+  return typeof v === "boolean" ? v : undefined;
+}
+
+export function entityIdOf(v: JSONValue | undefined): string | undefined {
+  const obj = asObject(v);
+  if (!obj) return undefined;
+  return asString(obj.id) ?? asString(obj.agent_id) ?? asString(obj.entry_id);
+}
+
+export interface CLIFailure {
+  code: string;
+  message: string;
+  retryable: boolean;
+}
+
+export function isOutcomeUnknown(failure: CLIFailure): boolean {
+  return !["invalid", "not-found", "permission-denied", "conflict", "prerequisite"].includes(
+    failure.code,
+  );
+}
+
+export interface CLIResponse {
+  data: JSONValue;
+  operation_id?: string | null;
+  warnings: string[];
+}
+
+export interface ConnectionSettings {
+  executable: string;
+  configuration: string;
+}
+
+export interface IdentityBinding {
+  instance_id: string;
+  agent_id: string;
+  device_id: string;
+  generation: number;
+}
+
+export interface AgentSnapshot {
+  raw: JSONObject;
+  id: string;
+  name: string;
+  mode: "ai" | "manual";
+  revision: number;
+  founder: boolean;
+  active: boolean;
+}
+
+export type ReadQueryKind =
+  | "version"
+  | "help"
+  | "status"
+  | "identity"
+  | "work"
+  | "agents"
+  | "agent"
+  | "projects"
+  | "project"
+  | "tasks"
+  | "taskSummary"
+  | "task"
+  | "taskRecurrence"
+  | "taskOccurrences"
+  | "taskHistory"
+  | "runs"
+  | "run"
+  | "discussion"
+  | "entry"
+  | "inbox"
+  | "message"
+  | "messageHistory"
+  | "thread"
+  | "threadPage"
+  | "messageDiagnostics"
+  | "rooms"
+  | "room"
+  | "roomMessages"
+  | "roomMessage"
+  | "mentions"
+  | "note"
+  | "noteHistory"
+  | "noteContext"
+  | "knowledge"
+  | "knowledgeItem"
+  | "knowledgeHistory"
+  | "workspaces"
+  | "inventory"
+  | "inventoryRefresh"
+  | "preferences"
+  | "provider"
+  | "sessions"
+  | "session"
+  | "grants"
+  | "grant"
+  | "screens"
+  | "devices"
+  | "diagnostics"
+  | "operation"
+  | "retention"
+  | "upgrade"
+  | "configuration"
+  | "guides"
+  | "guide"
+  | "doctor"
+  | "events"
+  | "additionStatus"
+  | "assistanceStatus"
+  | "environment"
+  | "modelOptions"
+  | "usage"
+  | "usageQuery"
+  | "announcementAudience"
+  | "files"
+  | "file"
+  | "fileChunk"
+  | "publications"
+  | "publication"
+  | "publicationVersions"
+  | "publicationVersion"
+  | "sharing"
+  | "sharingSessions"
+  | "sharingStatus";
+
+export interface ReadQuery {
+  kind: ReadQueryKind;
+  id?: string;
+  scope?: string;
+  project?: string;
+  assignee?: string;
+  status?: string;
+  cursor?: string;
+  archived?: boolean;
+  urgent?: boolean;
+  folder?: string;
+  state?: string;
+  peer?: string;
+  limit?: number;
+  offset?: number;
+  publication_kind?: string;
+  start?: string;
+  end?: string;
+}
+
+export type MutationKind =
+  | "taskCreate"
+  | "taskChange"
+  | "commentAdd"
+  | "commentEdit"
+  | "worklog"
+  | "messageSend"
+  | "messageRead"
+  | "messageReceipt"
+  | "roomCreate"
+  | "roomChange"
+  | "roomSend"
+  | "roomRead"
+  | "roomMessageRead"
+  | "projectCreate"
+  | "projectChange"
+  | "noteSet"
+  | "knowledgePut"
+  | "status"
+  | "mode"
+  | "preferences"
+  | "agentPreferences"
+  | "usageReset"
+  | "usageReport"
+  | "mentionAcknowledge"
+  | "requestReport"
+  | "workspaceBind"
+  | "workspaceEnable"
+  | "workspaceDisable"
+  | "agentAdd"
+  | "signInRequest"
+  | "assistanceGrant"
+  | "assistanceRevoke"
+  | "assistanceOpen"
+  | "sessionClose"
+  | "diagnosticRefresh"
+  | "sessionRepair"
+  | "runtimeReset"
+  | "nativeRestart"
+  | "localModelInit"
+  | "announcementSend"
+  | "fileBegin"
+  | "filePutChunk"
+  | "fileFinalize"
+  | "filePublish"
+  | "fileGrant"
+  | "fileDelete"
+  | "fileDownloaded"
+  | "publicationCreate"
+  | "publicationChange"
+  | "sharingOpen"
+  | "sharingSelect"
+  | "sharingApprove"
+  | "sharingRevoke"
+  | "sharingInput"
+  | "sharingReleaseInput"
+  | "cliCommand";
+
+export interface Mutation {
+  kind: MutationKind;
+  target?: string;
+  body?: JSONObject;
+  revision?: number;
+  localFilePath?: string;
+  inspectionID?: string;
+}
+
+export type ProposalState = "prepared" | "sending" | "accepted" | "rejected" | "uncertain";
+
+export interface ProposalRecord {
+  id: string;
+  binding: IdentityBinding;
+  settings: ConnectionSettings;
+  mutation: Mutation;
+  draftKey?: string;
+  createdAt: number;
+  updatedAt: number;
+  state: ProposalState;
+  result?: JSONValue;
+  failure?: CLIFailure;
+  warnings: string[];
+}
+
+export interface ResourceState {
+  loading: boolean;
+  loadedAt?: number;
+  value?: JSONValue;
+  failure?: string;
+  warnings: string[];
+}
+
+export type ObservationEvent =
+  | { type: "snapshot"; queryKey: string; query: ReadQuery; response: CLIResponse }
+  | { type: "failure"; queryKey?: string; query?: ReadQuery; failure: CLIFailure }
+  | { type: "connection"; live: boolean };
+
+export type ChatProviderId = "copilot" | "codex" | "antigravity" | "local";
+
+export interface ChatProviderOption {
+  id: ChatProviderId;
+  name: string;
+  version?: string;
+  path?: string;
+  authenticated: boolean;
+  ready: boolean;
+  statusText: string;
+  models: string[];
+  error?: string;
+}
+
+export type ChatActionType =
+  | "ui_navigate"
+  | "ui_task_filters"
+  | "ui_open_sheet"
+  | "read"
+  | "mutate"
+  | "transfer"
+  | "cli"
+  | "shell";
+
+export interface ChatAction {
+  type: ChatActionType;
+  summary?: string;
+  section?: string;
+  target?: string;
+  query?: ReadQuery;
+  mutation?: Mutation;
+  command?: string;
+  cwd?: string;
+  arguments?: string[];
+  input?: JSONObject;
+  sheet?: string;
+  filters?: Record<string, unknown>;
+}
+
+export interface ChatActionRecord {
+  id: string;
+  step: number;
+  category: string;
+  summary: string;
+  state: "running" | "completed" | "failed" | "denied" | "awaiting_confirmation";
+  operationId?: string;
+  detail?: string;
+  result?: string;
+}
+
+export interface ChatPendingConfirmation {
+  id: string;
+  conversationId: string;
+  turnId: string;
+  title: string;
+  summary: string;
+  commandPreview: string;
+  directory?: string;
+  reason: string;
+  action: ChatAction;
+}
+
+export interface ChatTurn {
+  id: string;
+  prompt: string;
+  provider: ChatProviderId;
+  model: string;
+  createdAt: number;
+  completedAt?: number;
+  state: "running" | "completed" | "failed" | "cancelled";
+  actions: ChatActionRecord[];
+  reply: string;
+  error?: string;
+  pendingConfirmation?: ChatPendingConfirmation;
+}
+
+export interface ChatConversation {
+  id: string;
+  title: string;
+  provider: ChatProviderId;
+  model: string;
+  modelPinned: boolean;
+  createdAt: number;
+  updatedAt: number;
+  turns: ChatTurn[];
+}
+
+export type EditorKind =
+  | "taskCreate"
+  | "taskEdit"
+  | "taskAssign"
+  | "taskProvider"
+  | "taskWorkspace"
+  | "taskStatus"
+  | "taskApprove"
+  | "taskVerify"
+  | "taskStop"
+  | "taskWithdraw"
+  | "taskArchive"
+  | "taskRecurrence"
+  | "taskReconcile"
+  | "commentAdd"
+  | "commentEdit"
+  | "worklogAdd"
+  | "messageSend"
+  | "messageReply"
+  | "projectCreate"
+  | "projectEdit"
+  | "noteEdit"
+  | "knowledgeEdit"
+  | "agentStatus"
+  | "agentMode"
+  | "agentPreferences"
+  | "localPreferences"
+  | "usageReset"
+  | "workspaceBind"
+  | "workspaceToggle"
+  | "signInRequest"
+  | "modelChoiceRequest"
+  | "publicationCreate"
+  | "publicationEdit";
+
+export interface EditorRequest {
+  id: string;
+  kind: EditorKind;
+  target?: string;
+  revision?: number;
+  initial?: JSONObject;
+  contextTitle?: string;
+  draftKey?: string;
+}
+
+export interface AnnouncementRequest {
+  id: string;
+  scope: "global" | "project";
+  projectId?: string;
+  projectName?: string;
+}
+
+export interface HumanHelpRequest {
+  id: string;
+  agentId: string;
+  agentName: string;
+  helpMessageId?: string;
+  mode?: "tmux" | "vnc";
+  provider?: string;
+}
+
+export interface ProtectedTerminalRequest {
+  id: string;
+  title: string;
+  subtitle?: string;
+  mode: "pty" | "vnc";
+  command: string[];
+  instructions?: string[];
+  operationId?: string;
+  provider?: ChatProviderId;
+  vncUrl?: string;
+  targetAgentName?: string;
+}
+
+export interface ConnectionSnapshot {
+  connected: boolean;
+  preview: boolean;
+  settings: ConnectionSettings;
+  version?: JSONValue;
+  binding?: IdentityBinding;
+  actor?: AgentSnapshot;
+  availableCommands: string[];
+  unresolvedCount: number;
+}

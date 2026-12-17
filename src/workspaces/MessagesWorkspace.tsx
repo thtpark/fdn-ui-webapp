@@ -1,0 +1,825 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  AtSign,
+  Bot,
+  CheckCheck,
+  Copy,
+  Hash,
+  LifeBuoy,
+  Megaphone,
+  Paperclip,
+  Plus,
+  Reply,
+  Search,
+  Send,
+  User,
+  Users,
+  X,
+} from "lucide-react";
+import type { JSONObject } from "@shared/types";
+import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import { useApp } from "../state/AppContext";
+import { formatRelative, StateBadge } from "../components/Common";
+import { MarkdownContent } from "../components/MarkdownContent";
+import { ChatWorkspace } from "./ChatWorkspace";
+
+export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
+  initialAssistant = false,
+}) => {
+  const {
+    snapshot,
+    agents,
+    projects,
+    rooms,
+    files,
+    roomFilter,
+    setRoomFilter,
+    selectedRoomId,
+    setSelectedRoomId,
+    getResource,
+    loadResource,
+    executeMutation,
+    manualAvailable,
+    isFounder,
+    navigate,
+    openAnnouncement,
+    openHumanHelp,
+    resolveEntityLabel,
+  } = useApp();
+
+  const [showingAssistant, setShowingAssistant] = useState(initialAssistant);
+  const [search, setSearch] = useState("");
+  const [composerText, setComposerText] = useState("");
+  const [replyTo, setReplyTo] = useState<JSONObject | null>(null);
+  const [queuedAttachments, setQueuedAttachments] = useState<string[]>([]);
+  const [showFilePicker, setShowFilePicker] = useState(false);
+  const [showMentionMenu, setShowMentionMenu] = useState(false);
+  const [showNewRoomModal, setShowNewRoomModal] = useState(false);
+  const [showMembersModal, setShowMembersModal] = useState(false);
+  const [showAlerts, setShowAlerts] = useState(true);
+
+  // New conversation modal fields
+  const [newRoomKind, setNewRoomKind] = useState<"direct" | "group" | "project">("direct");
+  const [newRoomName, setNewRoomName] = useState("");
+  const [newRoomPeer, setNewRoomPeer] = useState("");
+  const [newRoomProject, setNewRoomProject] = useState("");
+  const [newRoomMembers, setNewRoomMembers] = useState<string[]>([]);
+
+  const endRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setShowingAssistant(initialAssistant);
+  }, [initialAssistant]);
+
+  useEffect(() => {
+    void loadResource({ kind: "rooms" });
+    void loadResource({ kind: "inbox", limit: 50 });
+  }, []);
+
+  const inboxItems =
+    (asArray(asObject(getResource({ kind: "inbox", limit: 50 }).value)?.items) as JSONObject[]) ??
+    [];
+  const handoffAlerts = useMemo(
+    () => inboxItems.filter((m) => asObject(m.help_scope) !== undefined),
+    [inboxItems],
+  );
+
+  const filteredRooms = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return rooms.filter((r) => {
+      if (roomFilter !== "all" && asString(r.kind) !== roomFilter) return false;
+      if (!q) return true;
+      return (asString(r.name) ?? "").toLowerCase().includes(q);
+    });
+  }, [rooms, roomFilter, search]);
+
+  useEffect(() => {
+    if (!showingAssistant && !selectedRoomId && filteredRooms.length > 0) {
+      setSelectedRoomId(asString(filteredRooms[0].id));
+    }
+  }, [showingAssistant, selectedRoomId, filteredRooms, setSelectedRoomId]);
+
+  const activeRoom = useMemo(
+    () => rooms.find((r) => asString(r.id) === selectedRoomId),
+    [rooms, selectedRoomId],
+  );
+
+  useEffect(() => {
+    if (selectedRoomId && !showingAssistant) {
+      void loadResource({ kind: "roomMessages", id: selectedRoomId });
+    }
+  }, [selectedRoomId, showingAssistant]);
+
+  const roomMessages = useMemo(
+    () =>
+      selectedRoomId
+        ? ((asArray(
+            asObject(getResource({ kind: "roomMessages", id: selectedRoomId }).value)?.items,
+          ) as JSONObject[]) ?? [])
+        : [],
+    [selectedRoomId, getResource],
+  );
+
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [roomMessages.length, selectedRoomId]);
+
+  const activeRoomMembers = useMemo(
+    () => (asArray(activeRoom?.members) ?? []).map((m) => asString(m) ?? "").filter(Boolean),
+    [activeRoom],
+  );
+
+  const peerAgentId = useMemo(() => {
+    if (asString(activeRoom?.kind) !== "direct") return undefined;
+    return activeRoomMembers.find((id) => id !== snapshot.actor?.id);
+  }, [activeRoom, activeRoomMembers, snapshot.actor?.id]);
+
+  const handleSend = async () => {
+    if (!selectedRoomId || (!composerText.trim() && queuedAttachments.length === 0)) return;
+    let body = composerText.trim();
+    for (const fid of queuedAttachments) {
+      const f = files.find((x) => asString(x.id) === fid);
+      const mime = asString(f?.mime_type) ?? "";
+      if (mime.startsWith("image/") && !body.includes(`foundation-file://${fid}`)) {
+        body += `${body ? "\n\n" : ""}![${asString(f?.name) ?? "Image"}](foundation-file://${fid})`;
+      }
+    }
+    const prevText = composerText;
+    const prevReply = replyTo;
+    const prevAtt = queuedAttachments;
+    setComposerText("");
+    setReplyTo(null);
+    setQueuedAttachments([]);
+    const res = await executeMutation(
+      {
+        kind: "roomSend",
+        target: selectedRoomId,
+        body: {
+          body,
+          reply_to_id: asString(prevReply?.id) ?? null,
+          attachments: prevAtt,
+        },
+      },
+      { refreshQueries: [{ kind: "roomMessages", id: selectedRoomId }, { kind: "rooms" }] },
+    );
+    if (!res.ok) {
+      setComposerText(prevText);
+      setReplyTo(prevReply);
+      setQueuedAttachments(prevAtt);
+    }
+  };
+
+  const handleCreateRoom = async () => {
+    const members =
+      newRoomKind === "direct"
+        ? [newRoomPeer]
+        : newRoomKind === "group"
+          ? newRoomMembers
+          : agents.map((a) => asString(a.id) ?? "");
+    const res = await executeMutation(
+      {
+        kind: "roomCreate",
+        body: {
+          kind: newRoomKind,
+          name:
+            newRoomKind === "direct"
+              ? resolveEntityLabel(newRoomPeer)
+              : newRoomKind === "project"
+                ? resolveEntityLabel(newRoomProject)
+                : newRoomName.trim() || "Group Chat",
+          project_id: newRoomKind === "project" ? newRoomProject : null,
+          members: members.filter(Boolean),
+        },
+      },
+      { refreshQueries: [{ kind: "rooms" }] },
+    );
+    if (res.ok) {
+      setShowNewRoomModal(false);
+      setNewRoomName("");
+    }
+  };
+
+  return (
+    <div className="split-pane">
+      {/* Left Rooms Sidebar */}
+      <div className="split-list" style={{ width: 310 }}>
+        <div className="split-list-header">
+          <div className="row-between">
+            <strong>Messages</strong>
+            <div className="row">
+              {isFounder && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  title="Announce to all active agents"
+                  onClick={() => openAnnouncement({ scope: "global" })}
+                >
+                  <Megaphone size={13} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={!manualAvailable}
+                onClick={() => {
+                  setNewRoomPeer(
+                    asString(agents.find((a) => asString(a.id) !== snapshot.actor?.id)?.id) ?? "",
+                  );
+                  setNewRoomProject(asString(projects[0]?.id) ?? "");
+                  setShowNewRoomModal(true);
+                }}
+              >
+                <Plus size={13} /> New
+              </button>
+            </div>
+          </div>
+
+          <div className="row">
+            <Search size={14} className="muted" />
+            <input
+              className="input"
+              placeholder="Search conversations..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+
+          <div className="segmented" style={{ width: "100%", justifyContent: "space-between" }}>
+            {(["all", "direct", "group", "project"] as const).map((f) => (
+              <button
+                key={f}
+                type="button"
+                className={roomFilter === f ? "active" : ""}
+                style={{ flex: 1, padding: "4px 6px" }}
+                onClick={() => setRoomFilter(f)}
+              >
+                {f === "all" ? "All" : f === "direct" ? "Direct" : f === "group" ? "Groups" : "Projects"}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="split-list-body">
+          {/* Pinned Founder AI Assistant */}
+          {isFounder && (
+            <button
+              type="button"
+              className={`list-row ${showingAssistant ? "active" : ""}`}
+              style={{ border: "1px solid var(--border)", marginBottom: 6 }}
+              onClick={() => setShowingAssistant(true)}
+            >
+              <div className="row-between">
+                <span className="row" style={{ fontWeight: 600 }}>
+                  <Bot size={15} style={{ color: "var(--accent)" }} /> AI assistant
+                </span>
+                <span className="badge badge-accent">Founder</span>
+              </div>
+              <span className="small muted">Private history on this computer</span>
+            </button>
+          )}
+
+          {/* Protected Agent Alerts & Handoffs */}
+          {handoffAlerts.length > 0 && (
+            <div style={{ marginBottom: 8 }}>
+              <button
+                type="button"
+                className="list-row"
+                style={{ background: "var(--orange-soft)", color: "var(--orange)" }}
+                onClick={() => setShowAlerts((s) => !s)}
+              >
+                <span className="row" style={{ fontWeight: 600, fontSize: 12.5 }}>
+                  <AlertTriangle size={14} /> Agent alerts &amp; handoffs ({handoffAlerts.length})
+                </span>
+              </button>
+              {showAlerts &&
+                handoffAlerts.map((alert) => {
+                  const senderId = asString(alert.from) ?? "";
+                  const senderName = resolveEntityLabel(senderId);
+                  return (
+                    <div
+                      key={asString(alert.id)}
+                      className="card"
+                      style={{ padding: 10, marginTop: 4, borderColor: "var(--orange)" }}
+                    >
+                      <div className="small">
+                        <strong>{senderName}:</strong> {asString(alert.body)}
+                      </div>
+                      <div className="row" style={{ marginTop: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() =>
+                            openHumanHelp({
+                              agentId: senderId,
+                              agentName: senderName,
+                              helpMessageId: asString(alert.id),
+                              provider: asString(asObject(alert.help_scope)?.provider),
+                            })
+                          }
+                        >
+                          <LifeBuoy size={12} /> Help {senderName}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+            </div>
+          )}
+
+          {/* Room List */}
+          {filteredRooms.map((room) => {
+            const id = asString(room.id) ?? "";
+            const kind = asString(room.kind) ?? "direct";
+            const unread = asNumber(room.unread_count) ?? 0;
+            const mentions = asNumber(room.mention_count) ?? 0;
+            return (
+              <button
+                key={id}
+                type="button"
+                className={`list-row ${!showingAssistant && selectedRoomId === id ? "active" : ""}`}
+                onClick={() => {
+                  setShowingAssistant(false);
+                  setSelectedRoomId(id);
+                }}
+              >
+                <div className="row-between">
+                  <span className="row" style={{ fontWeight: 600, minWidth: 0 }}>
+                    {kind === "project" ? (
+                      <Hash size={14} className="muted" />
+                    ) : kind === "group" ? (
+                      <Users size={14} className="muted" />
+                    ) : (
+                      <User size={14} className="muted" />
+                    )}
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {asString(room.name)}
+                    </span>
+                  </span>
+                  <div className="row" style={{ gap: 4 }}>
+                    {mentions > 0 && <span className="badge badge-orange">@</span>}
+                    {unread > 0 && <span className="nav-badge">{unread}</span>}
+                  </div>
+                </div>
+                <div className="row-between small muted">
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {asString(room.last_message_preview) ?? "No messages yet"}
+                  </span>
+                  <span style={{ flexShrink: 0 }}>{formatRelative(asNumber(room.last_message_at))}</span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Right Pane: AI Assistant OR Active Room */}
+      {showingAssistant && isFounder ? (
+        <div style={{ flex: 1, minWidth: 0, display: "flex" }}>
+          <ChatWorkspace />
+        </div>
+      ) : activeRoom ? (
+        <div className="split-detail">
+          {/* Room Header */}
+          <div
+            className="row-between wrap"
+            style={{ padding: "12px 18px", borderBottom: "1px solid var(--border)", background: "var(--bg-card)" }}
+          >
+            <div className="row">
+              <strong>{asString(activeRoom.name)}</strong>
+              <StateBadge text={asString(activeRoom.kind) ?? "room"} />
+              <span className="small muted">{activeRoomMembers.length} members</span>
+            </div>
+            <div className="row wrap">
+              {(asNumber(activeRoom.unread_count) ?? 0) > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    void executeMutation(
+                      { kind: "roomRead", target: asString(activeRoom.id) },
+                      { refreshQueries: [{ kind: "rooms" }, { kind: "roomMessages", id: asString(activeRoom.id) }] },
+                    )
+                  }
+                >
+                  <CheckCheck size={13} /> Mark all read
+                </button>
+              )}
+              {asString(activeRoom.project_id) && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => navigate("projects", { projectId: asString(activeRoom.project_id) })}
+                >
+                  Project
+                </button>
+              )}
+              {peerAgentId && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => navigate("agents", { agentId: peerAgentId })}
+                  >
+                    Agent
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() =>
+                      openHumanHelp({
+                        agentId: peerAgentId,
+                        agentName: resolveEntityLabel(peerAgentId),
+                      })
+                    }
+                  >
+                    <LifeBuoy size={13} /> Help {resolveEntityLabel(peerAgentId)}
+                  </button>
+                </>
+              )}
+              {asString(activeRoom.kind) !== "direct" && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setShowMembersModal(true)}
+                >
+                  <Users size={13} /> Members ({activeRoomMembers.length})
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Messages Timeline */}
+          <div className="chat-timeline">
+            {roomMessages.map((msg) => {
+              const mid = asString(msg.id) ?? "";
+              const senderId = asString(msg.sender_id) ?? "";
+              const isMine = senderId === snapshot.actor?.id;
+              const replyId = asString(msg.reply_to_id);
+              const quoted = replyId ? roomMessages.find((m) => asString(m.id) === replyId) : undefined;
+              const readBy = (asArray(msg.read_by) ?? [])
+                .map((x) => asString(x) ?? "")
+                .filter((id) => id && id !== senderId);
+              const attIds = (asArray(msg.attachments) ?? []).map((a) => asString(a) ?? "").filter(Boolean);
+
+              return (
+                <div key={mid} className={`msg-bubble ${isMine ? "mine" : ""}`}>
+                  <div className="row-between">
+                    <div className="row" style={{ gap: 6 }}>
+                      <strong style={{ fontSize: 13 }}>{resolveEntityLabel(senderId)}</strong>
+                      {asBool(msg.ai_origin) && <span className="badge badge-blue">AI</span>}
+                      <span className="small muted">{formatRelative(asNumber(msg.created_at))}</span>
+                    </div>
+                    <div className="row" style={{ gap: 4 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        title="Reply"
+                        onClick={() => setReplyTo(msg)}
+                      >
+                        <Reply size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        title="Copy text"
+                        onClick={() => void navigator.clipboard?.writeText(asString(msg.body) ?? "")}
+                      >
+                        <Copy size={12} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {quoted && (
+                    <div className="msg-quote">
+                      <strong>{resolveEntityLabel(asString(quoted.sender_id) ?? "")}:</strong>{" "}
+                      {(asString(quoted.body) ?? "").slice(0, 120)}
+                    </div>
+                  )}
+
+                  <MarkdownContent text={asString(msg.body) ?? ""} attachments={attIds} />
+
+                  {attIds.length > 0 && (
+                    <div className="row wrap" style={{ marginTop: 4 }}>
+                      {attIds.map((fid) => (
+                        <button
+                          key={fid}
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => navigate("files", { fileId: fid })}
+                        >
+                          <Paperclip size={12} /> {resolveEntityLabel(fid)}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {isMine && readBy.length > 0 && (
+                    <div className="small muted" style={{ alignSelf: "flex-end" }}>
+                      {asString(activeRoom.kind) === "direct"
+                        ? "Read"
+                        : `Read by ${readBy.map(resolveEntityLabel).join(", ")}`}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            <div ref={endRef} />
+          </div>
+
+          {/* Composer */}
+          <div className="composer-bar">
+            {replyTo && (
+              <div className="row-between msg-quote">
+                <span>
+                  Replying to <strong>{resolveEntityLabel(asString(replyTo.sender_id) ?? "")}</strong>:{" "}
+                  {(asString(replyTo.body) ?? "").slice(0, 80)}
+                </span>
+                <button type="button" className="btn btn-sm btn-ghost" onClick={() => setReplyTo(null)}>
+                  <X size={12} />
+                </button>
+              </div>
+            )}
+
+            {queuedAttachments.length > 0 && (
+              <div className="row wrap">
+                {queuedAttachments.map((fid) => (
+                  <span key={fid} className="badge badge-accent">
+                    {resolveEntityLabel(fid)}
+                    <button
+                      type="button"
+                      style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "inherit" }}
+                      onClick={() => setQueuedAttachments((prev) => prev.filter((x) => x !== fid))}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {showFilePicker && (
+              <div className="card" style={{ padding: 10 }}>
+                <div className="row-between" style={{ marginBottom: 6 }}>
+                  <strong className="small">Attach from Shared Files</strong>
+                  <button type="button" className="btn btn-sm btn-ghost" onClick={() => setShowFilePicker(false)}>
+                    <X size={12} />
+                  </button>
+                </div>
+                <div className="row wrap">
+                  {files.map((f) => {
+                    const fid = asString(f.id) ?? "";
+                    const checked = queuedAttachments.includes(fid);
+                    return (
+                      <button
+                        key={fid}
+                        type="button"
+                        className={`btn btn-sm ${checked ? "btn-primary" : ""}`}
+                        onClick={() =>
+                          setQueuedAttachments((prev) =>
+                            checked ? prev.filter((x) => x !== fid) : [...prev, fid],
+                          )
+                        }
+                      >
+                        {asString(f.name)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {showMentionMenu && (
+              <div className="row wrap">
+                {agents
+                  .filter((a) => asString(a.id) !== snapshot.actor?.id)
+                  .map((a) => {
+                    const name = asString(a.name) ?? "";
+                    return (
+                      <button
+                        key={asString(a.id)}
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => {
+                          setComposerText((t) => `${t}${t && !t.endsWith(" ") ? " " : ""}@{${name}} `);
+                          setShowMentionMenu(false);
+                        }}
+                      >
+                        @{name}
+                      </button>
+                    );
+                  })}
+              </div>
+            )}
+
+            <div className="row" style={{ alignItems: "flex-end" }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                title="Attach from Shared Files"
+                onClick={() => setShowFilePicker((s) => !s)}
+              >
+                <Paperclip size={14} />
+              </button>
+              {asString(activeRoom.kind) !== "direct" && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  title="Mention member"
+                  onClick={() => setShowMentionMenu((s) => !s)}
+                >
+                  <AtSign size={14} />
+                </button>
+              )}
+              <textarea
+                className="textarea"
+                style={{ minHeight: 42, maxHeight: 140, flex: 1 }}
+                rows={1}
+                disabled={!manualAvailable}
+                placeholder={
+                  manualAvailable
+                    ? "Write a message... (Enter to send, Shift+Enter for newline)"
+                    : "Sending requires Manual mode..."
+                }
+                value={composerText}
+                onChange={(e) => setComposerText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!manualAvailable || (!composerText.trim() && queuedAttachments.length === 0)}
+                onClick={() => void handleSend()}
+              >
+                <Send size={14} /> Send
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <div className="scroll-page" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
+          <span className="muted">Select a room or start a new conversation.</span>
+        </div>
+      )}
+
+      {/* New Conversation Modal */}
+      {showNewRoomModal && (
+        <div className="modal-backdrop" onClick={() => setShowNewRoomModal(false)}>
+          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <strong>New conversation</strong>
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setShowNewRoomModal(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="segmented">
+                {(["direct", "group", "project"] as const).map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    className={newRoomKind === k ? "active" : ""}
+                    onClick={() => setNewRoomKind(k)}
+                  >
+                    {k === "direct" ? "1:1 Direct" : k === "group" ? "Group Chat" : "Project Room"}
+                  </button>
+                ))}
+              </div>
+
+              {newRoomKind === "direct" && (
+                <div className="field-group">
+                  <label className="field-label">Select active agent (excludes self)</label>
+                  <select className="select" value={newRoomPeer} onChange={(e) => setNewRoomPeer(e.target.value)}>
+                    {agents
+                      .filter((a) => asString(a.id) !== snapshot.actor?.id)
+                      .map((a) => (
+                        <option key={asString(a.id)} value={asString(a.id)}>
+                          {asString(a.name)}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
+
+              {newRoomKind === "project" && (
+                <div className="field-group">
+                  <label className="field-label">Select project</label>
+                  <select className="select" value={newRoomProject} onChange={(e) => setNewRoomProject(e.target.value)}>
+                    {projects.map((p) => (
+                      <option key={asString(p.id)} value={asString(p.id)}>
+                        {asString(p.name)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {newRoomKind === "group" && (
+                <>
+                  <div className="field-group">
+                    <label className="field-label">Group name</label>
+                    <input
+                      className="input"
+                      value={newRoomName}
+                      onChange={(e) => setNewRoomName(e.target.value)}
+                      placeholder="e.g. Release Crew"
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label className="field-label">Members</label>
+                    {agents
+                      .filter((a) => asString(a.id) !== snapshot.actor?.id)
+                      .map((a) => {
+                        const id = asString(a.id) ?? "";
+                        const checked = newRoomMembers.includes(id);
+                        return (
+                          <label key={id} className="row small">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                setNewRoomMembers((prev) =>
+                                  e.target.checked ? [...prev, id] : prev.filter((x) => x !== id),
+                                )
+                              }
+                            />
+                            {asString(a.name)}
+                          </label>
+                        );
+                      })}
+                  </div>
+                </>
+              )}
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn" onClick={() => setShowNewRoomModal(false)}>
+                Cancel
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => void handleCreateRoom()}>
+                Open Chat
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Room Members Modal */}
+      {showMembersModal && activeRoom && (
+        <div className="modal-backdrop" onClick={() => setShowMembersModal(false)}>
+          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <strong>Room Members · {asString(activeRoom.name)}</strong>
+              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setShowMembersModal(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="row wrap">
+                {activeRoomMembers.map((id) => (
+                  <StateBadge key={id} text={resolveEntityLabel(id)} />
+                ))}
+              </div>
+              <div className="field-group">
+                <label className="field-label">Add active agents</label>
+                {agents
+                  .filter((a) => !activeRoomMembers.includes(asString(a.id) ?? ""))
+                  .map((a) => (
+                    <div key={asString(a.id)} className="row-between">
+                      <span>{asString(a.name)}</span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={!manualAvailable}
+                        onClick={() =>
+                          void executeMutation(
+                            {
+                              kind: "roomChange",
+                              target: asString(activeRoom.id),
+                              body: { add_members: [asString(a.id) ?? ""] },
+                            },
+                            { refreshQueries: [{ kind: "rooms" }] },
+                          )
+                        }
+                      >
+                        Add
+                      </button>
+                    </div>
+                  ))}
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button type="button" className="btn" onClick={() => setShowMembersModal(false)}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

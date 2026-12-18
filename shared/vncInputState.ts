@@ -444,6 +444,17 @@ export function resolveVncSessionAndLease(params: ResolveVncSessionParams): Reso
     };
   }
 
+  if (asString(session.purpose) === "sharing-input") {
+    return {
+      bindingConfirmed: false,
+      bindingSource: "unbound",
+      bindingMismatch:
+        "Bound record is a sharing-input lease rather than a VNC sharing session.",
+      session: null,
+      lease: null,
+    };
+  }
+
   const currentLeaseId = asString(session.input_lease_id) || undefined;
   let pickedLease: TimestampedSession | null = null;
   let resolvedLeaseId = currentLeaseId;
@@ -550,6 +561,10 @@ function leaseMatchesParentSession(
   const sessionRequester = asString(session.requester_id);
   const leaseRequester = asString(lease.requester_id);
   if (sessionRequester && leaseRequester && sessionRequester !== leaseRequester) return false;
+
+  const sessionScreen = asString(session.screen_id);
+  const leaseScreen = asString(lease.screen_id);
+  if (sessionScreen && leaseScreen && sessionScreen !== leaseScreen) return false;
 
   const sessionSelRev = asNumber(session.selection_revision) ?? 0;
   const leaseSelRev = asNumber(lease.selection_revision) ?? 0;
@@ -886,6 +901,15 @@ export function deriveVncInputState(input: DeriveVncInputStateInput): VncInputDe
       label,
       `Sharing session is ${sessionState}. Input control is inactive.`,
       `Sharing session is ${sessionState}; open a new session to request input.`,
+    );
+  }
+
+  if (sessionPurpose === "sharing-input") {
+    return disabledRequest(
+      "unavailable",
+      "View-only · Unavailable",
+      "Bound record is a sharing-input lease rather than a VNC sharing session.",
+      "Bind this viewer to a VNC sharing session rather than an input lease.",
     );
   }
 

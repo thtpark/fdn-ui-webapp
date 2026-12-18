@@ -810,5 +810,55 @@ describe("VNC input request & lease state machine", () => {
     expect(wrongTargetOp.bindingConfirmed).toBe(false);
     expect(wrongTargetOp.bindingMismatch).toMatch(/does not match/i);
     expect(wrongTargetOp.session).toBeNull();
+
+    // 6. Explicit session ID pointing to a sharing-input lease fails closed in both resolver and state machine
+    const leaseAsSessionReq = makeShareRequest({
+      command: ["session", "open", OLD_LEASE_ID],
+      sessionId: OLD_LEASE_ID,
+      operationId: undefined,
+    });
+    const resolvedLeaseAsSession = resolveVncSessionAndLease({
+      context: parseVncRequestContext(leaseAsSessionReq),
+      actorId: FOUNDER.id,
+      isFounder: true,
+      directSession: olderGrantedLease,
+      sessionsList: [olderGrantedSession, olderGrantedLease],
+      sharingSessionsList: [olderGrantedSession],
+    });
+    expect(resolvedLeaseAsSession.bindingConfirmed).toBe(false);
+    expect(resolvedLeaseAsSession.bindingMismatch).toMatch(/sharing-input lease/i);
+    expect(resolvedLeaseAsSession.session).toBeNull();
+
+    const derivedLeaseAsSession = deriveVncInputState({
+      request: leaseAsSessionReq,
+      actor: FOUNDER,
+      connected: true,
+      preview: false,
+      connectionState: "connected",
+      session: olderGrantedLease,
+      lease: null,
+      nowMs: 1_800_000_020_000,
+    });
+    expect(derivedLeaseAsSession.controlGranted).toBe(false);
+    expect(derivedLeaseAsSession.viewOnly).toBe(true);
+    expect(derivedLeaseAsSession.phase).toBe("unavailable");
+    expect(derivedLeaseAsSession.action?.kind).toBe("request");
+    expect(derivedLeaseAsSession.action?.enabled).toBe(false);
+    expect(derivedLeaseAsSession.action?.disabledReason).toMatch(/input lease/i);
+
+    // 7. Lease referencing a different screen_id than the bound sharing session never grants control
+    const mismatchedScreenDerived = deriveVncInputState({
+      request: makeShareRequest({ sessionId: OLD_SESSION_ID }),
+      actor: FOUNDER,
+      connected: true,
+      preview: false,
+      connectionState: "connected",
+      session: { ...olderGrantedSession, screen_id: "display-1" },
+      lease: { ...olderGrantedLease, screen_id: "display-2" },
+      nowMs: 1_800_000_020_000,
+    });
+    expect(mismatchedScreenDerived.controlGranted).toBe(false);
+    expect(mismatchedScreenDerived.viewOnly).toBe(true);
+    expect(mismatchedScreenDerived.phase).toBe("pending_ack");
   });
 });

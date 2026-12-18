@@ -146,6 +146,8 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
   const [lastRejection, setLastRejection] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const expiryRefreshedRef = useRef(false);
+  const activeRequestIdRef = useRef<string>(request.id);
+  activeRequestIdRef.current = request.id;
 
   const sameRequest = stateRequestId === request.id;
   const activeVncUrl = sameRequest ? vncUrl : (request.vncUrl ?? null);
@@ -157,6 +159,7 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
   // Reset per-request VNC state when a new modal request opens
   useEffect(() => {
     setStateRequestId(request.id);
+    setTerminalSessionId(null);
     setVncUrl(request.vncUrl ?? null);
     setExitedCode(null);
     setConnectionState("connecting");
@@ -684,6 +687,8 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
     if (!derived.offerInputControl || !derived.action || !derived.action.enabled) return;
     if (!resolved.bindingConfirmed || !resolved.session || !effectiveSessionId) return;
 
+    const capturedRequestId = request.id;
+    const isCurrentRequest = () => activeRequestIdRef.current === capturedRequestId;
     const actionKind = derived.action.kind;
     const refreshQueries: ReadQuery[] = [
       { kind: "session", id: effectiveSessionId },
@@ -710,6 +715,7 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
           },
           { refreshQueries },
         );
+        if (!isCurrentRequest()) return;
         if (!res.ok) {
           setLastRejection(res.error ?? "Input request was denied.");
           await Promise.all(refreshQueries.map((q) => loadResource(q)));
@@ -717,7 +723,7 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
           const updatedLeaseId = asString(asObject(res.result)?.input_lease_id);
           if (updatedLeaseId) {
             setTrackedLease({
-              requestId: request.id,
+              requestId: capturedRequestId,
               sessionId: effectiveSessionId,
               leaseId: updatedLeaseId,
             });
@@ -725,7 +731,9 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
           }
         }
       } finally {
-        setActionPending(null);
+        if (isCurrentRequest()) {
+          setActionPending(null);
+        }
       }
       return;
     }
@@ -744,12 +752,15 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
         },
         { refreshQueries },
       );
+      if (!isCurrentRequest()) return;
       if (!res.ok) {
         setLastRejection(res.error ?? "Could not release input lease.");
         await Promise.all(refreshQueries.map((q) => loadResource(q)));
       }
     } finally {
-      setActionPending(null);
+      if (isCurrentRequest()) {
+        setActionPending(null);
+      }
     }
   };
 

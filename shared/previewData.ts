@@ -6,8 +6,8 @@ import type {
   ObservationEvent,
   ReadQuery,
 } from "./types.js";
-import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
-import { queryKey } from "./commands.js";
+import { asArray, asBool, asNumber, asObject, asString, entityIdOf } from "./types.js";
+import { queryKey, validateTaskVerifyBody } from "./commands.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -185,6 +185,7 @@ export class PreviewCLIEngine {
         acceptance_criteria:
           "- Connection screen validates absolute `agent-cli` path\n- Preview mode launches cleanly with zero external network calls\n- Independent verifier signs off before Done",
         result: {
+          spec_generation: 2,
           summary: "Onboarding copy updated, preview banner verified, and unit tests green.",
           evidence: "Executed 24 assertions across connection and preview state transitions.",
         },
@@ -1567,10 +1568,133 @@ function encodeUtf8Base64(text: string): string {
       case "taskChange": {
         const idx = this.tasks.findIndex((t) => t.id === mutation.target);
         if (idx === -1) throw { code: "not-found", message: "Task not found.", retryable: false };
+        const current = this.tasks[idx];
+        const currentRev = asNumber(current.revision) ?? 1;
+        if (
+          asString(body.kind) === "verify" ||
+          "verified" in body ||
+          "verification_note" in body
+        ) {
+          const payload = validateTaskVerifyBody(body);
+          if (mutation.revision !== undefined && mutation.revision !== currentRev) {
+            throw { code: "conflict", message: "revision changed; reload and retry", retryable: false };
+          }
+          const actor = this.agents[0];
+          const actorId = asString(actor?.id) ?? PREVIEW_IDS.mira;
+          const project = this.projects.find((p) => asString(p.id) === asString(current.project_id));
+          const delegates = (asArray(project?.delegates) ?? []).map((d) => asString(d) ?? "");
+          const policy = asObject(current.policy);
+          const requiredActors = (asArray(policy?.required_actors) ?? []).map((a) => asString(a) ?? "");
+          const independentVerification = asBool(policy?.independent_verification) === true;
+          const assigneeId = asString(current.assignee_id) ?? "";
+          const isAuthorized =
+            asBool(actor?.active) !== false &&
+            asBool(actor?.banned) !== true &&
+            asBool(project?.archived) !== true &&
+            (asBool(actor?.founder) === true || delegates.includes(actorId)) &&
+            (requiredActors.length === 0 || requiredActors.includes(actorId)) &&
+            (!independentVerification || actorId !== assigneeId);
+          if (!isAuthorized) {
+            throw {
+              code: "permission-denied",
+              message: "actor does not satisfy current verification authority/policy",
+              retryable: false,
+            };
+          }
+          const currentSpecGen = asNumber(current.spec_generation) ?? 1;
+          const currentResultGen = asNumber(current.result_generation) ?? 0;
+          if (
+            payload.spec_generation !== currentSpecGen ||
+            payload.result_generation !== currentResultGen
+          ) {
+            throw {
+              code: "conflict",
+              message: "specification or result changed",
+              retryable: false,
+            };
+          }
+          const resultObj = asObject(current.result);
+          const resultSpecGen = asNumber(resultObj?.spec_generation);
+          if (
+            asString(current.status) !== "completed" ||
+            !resultObj ||
+            (resultSpecGen !== undefined && resultSpecGen !== currentSpecGen) ||
+            current.active_run
+          ) {
+            throw {
+              code: "prerequisite",
+              message: "only a current completed result can be verified",
+              retryable: false,
+            };
+          }
+          const projectEpoch = asNumber(project?.epoch) ?? 1;
+          if (payload.decision === "accept") {
+            const updated: JSONObject = {
+              ...current,
+              status: "done",
+              waiting: null,
+              verification: {
+                actor_id: actorId,
+                spec_generation: currentSpecGen,
+                result_generation: currentResultGen,
+                project_epoch: projectEpoch,
+                at: now,
+                operation_id: operationId,
+              },
+              revision: currentRev + 1,
+              updated_at: now,
+            };
+            this.tasks[idx] = updated;
+            result = updated;
+            break;
+          }
+          const mentionSuffix = assigneeId && assigneeId !== actorId ? ` @{${assigneeId}}` : "";
+          const reworkEntry: JSONObject = {
+            id: makeHexId("comment", 50000 + this.seq++),
+            task_id: mutation.target ?? "",
+            kind: "comment",
+            author_id: actorId,
+            body: `Verification of result ${currentResultGen}, rework: ${payload.reason}${mentionSuffix}`,
+            review: {
+              spec_generation: currentSpecGen,
+              result_generation: currentResultGen,
+              decision: "rework",
+            },
+            reply_to_id: null,
+            generation: 1,
+            revision: 1,
+            created_at: now,
+            updated_at: now,
+            edited_at: null,
+            attachments: [],
+          };
+          this.entries.push(reworkEntry);
+          const nextSpecGen = currentSpecGen + 1;
+          const updated: JSONObject = {
+            ...current,
+            status: "todo",
+            spec_generation: nextSpecGen,
+            discussion_generation: (asNumber(current.discussion_generation) ?? 0) + 1,
+            waiting: null,
+            verification: null,
+            readiness: {
+              actor_id: actorId,
+              spec_generation: nextSpecGen,
+              project_epoch: projectEpoch,
+              at: now,
+              operation_id: operationId,
+            },
+            revision: currentRev + 1,
+            updated_at: now,
+          };
+          this.tasks[idx] = updated;
+          result = updated;
+          break;
+        }
         const updated: JSONObject = {
-          ...this.tasks[idx],
+          ...current,
           ...body,
-          revision: (asNumber(this.tasks[idx].revision) ?? 1) + 1,
+          revision: currentRev + 1,
           updated_at: now,
         };
         this.tasks[idx] = updated;

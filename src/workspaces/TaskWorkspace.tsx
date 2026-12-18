@@ -236,6 +236,14 @@ export const TaskWorkspace: React.FC = () => {
     const status = asString(selectedTask.status) ?? "todo";
     const rev = asNumber(selectedTask.revision) ?? 1;
     const resultObj = asObject(selectedTask.result);
+    const verificationObj = asObject(selectedTask.verification);
+    const resultEvidenceLines = (() => {
+      const asStr = asString(resultObj?.evidence);
+      if (asStr) return [asStr];
+      return (asArray(resultObj?.evidence) ?? [])
+        .map((item) => asString(item) ?? "")
+        .filter(Boolean);
+    })();
     const pinnedPubs = (asArray(selectedTask.pinned_publications) as JSONObject[]) ?? [];
 
     return (
@@ -269,6 +277,7 @@ export const TaskWorkspace: React.FC = () => {
                     kind: "taskVerify",
                     target: tid,
                     revision: rev,
+                    initial: selectedTask,
                     contextTitle: asString(selectedTask.title),
                   })
                 }
@@ -416,10 +425,15 @@ export const TaskWorkspace: React.FC = () => {
 
               {resultObj && (
                 <div className="card" style={{ borderColor: "var(--accent)" }}>
-                  <div className="card-title">Submitted result</div>
+                  <div className="card-title">
+                    <span>Submitted result</span>
+                    <span className="small muted">
+                      Spec v{asNumber(resultObj.spec_generation) ?? asNumber(selectedTask.spec_generation) ?? 1} · Result v{asNumber(selectedTask.result_generation) ?? 0}
+                    </span>
+                  </div>
                   <p style={{ margin: "0 0 8px" }}>{asString(resultObj.summary)}</p>
-                  {asString(resultObj.evidence) && (
-                    <div className="code-block">{asString(resultObj.evidence)}</div>
+                  {resultEvidenceLines.length > 0 && (
+                    <div className="code-block">{resultEvidenceLines.join("\n")}</div>
                   )}
                 </div>
               )}
@@ -523,12 +537,24 @@ export const TaskWorkspace: React.FC = () => {
                     }
                     const authorId = asString(item.data.author_id) ?? "";
                     const isMine = authorId === snapshot.actor?.id;
+                    const reviewObj = asObject(item.data.review);
+                    const reviewDecision = asString(reviewObj?.decision);
+                    const reviewResultGen = asNumber(reviewObj?.result_generation);
                     return (
                       <div key={id} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)" }}>
                         <div className="row-between">
-                          <div className="row">
+                          <div className="row wrap">
                             <strong>{resolveEntityLabel(authorId)}</strong>
                             <StateBadge text={item.kind} />
+                            {reviewDecision && (
+                              <StateBadge
+                                text={
+                                  reviewResultGen
+                                    ? `${reviewDecision} · result v${reviewResultGen}`
+                                    : reviewDecision
+                                }
+                              />
+                            )}
                             <EntityTimestamp seconds={item.ts} />
                             {asNumber(item.data.edited_at) && <span className="small muted">(edited)</span>}
                           </div>
@@ -621,6 +647,17 @@ export const TaskWorkspace: React.FC = () => {
                   Spec v{asNumber(selectedTask.spec_generation) ?? 1} · Result v{asNumber(selectedTask.result_generation) ?? 0} · Rev {rev}
                 </span>
               </div>
+              {verificationObj && (
+                <div className="field-group">
+                  <span className="field-label">Verification</span>
+                  <span className="small">
+                    Accepted by {resolveEntityLabel(asString(verificationObj.actor_id) ?? "")}
+                  </span>
+                  <span className="small muted">
+                    Spec v{asNumber(verificationObj.spec_generation) ?? asNumber(selectedTask.spec_generation) ?? 1} · Result v{asNumber(verificationObj.result_generation) ?? asNumber(selectedTask.result_generation) ?? 0}
+                  </span>
+                </div>
+              )}
               <div className="field-group">
                 <span className="field-label">Created</span>
                 <EntityTimestamp seconds={asNumber(selectedTask.created_at)} />

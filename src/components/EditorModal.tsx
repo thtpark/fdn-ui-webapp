@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import { buildTaskVerifyPayload, type TaskVerifyDecision } from "@shared/commands";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
@@ -15,7 +16,7 @@ function editorTitle(req: EditorRequest): string {
     taskWorkspace: "Override local workspace",
     taskStatus: "Change task status",
     taskApprove: "Approve task specification",
-    taskVerify: "Verify completed result",
+    taskVerify: "Review & Verify",
     taskStop: "Request task stop",
     taskWithdraw: "Withdraw task decisions",
     taskArchive: "Archive task",
@@ -52,7 +53,6 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     agents,
     projects,
     snapshot,
-    manualAvailable,
     writing,
     getResource,
     loadResource,
@@ -83,7 +83,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [mode, setMode] = useState(asString(init.mode) ?? "manual");
   const [pubKind, setPubKind] = useState(asString(init.kind) ?? "diary");
   const [scope, setScope] = useState(asString(init.scope) ?? "company");
+  const [verifyDecision, setVerifyDecision] = useState<TaskVerifyDecision>(
+    asString(init.decision) === "rework" ? "rework" : "accept",
+  );
   const [reason, setReason] = useState("");
+  const reviewedSpecGeneration = asNumber(init.spec_generation);
+  const reviewedResultGeneration = asNumber(init.result_generation);
+  const reviewedResultObj = asObject(init.result);
+  const reviewedProjectId = asString(init.project_id);
   const [acknowledged, setAcknowledged] = useState(false);
   const [archived, setArchived] = useState(asBool(init.archived) ?? false);
   const [cadence, setCadence] = useState("weekly");
@@ -105,6 +112,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
       if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
       if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      if (d.verifyDecision === "accept" || d.verifyDecision === "rework") {
+        setVerifyDecision(d.verifyDecision);
+      }
       setRestoredDraft(true);
       setDirty(true);
     }).catch(() => {});
@@ -149,7 +159,12 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const markDirty = () => setDirty(true);
 
   const saveDraftNow = async () => {
-    await api.saveDraft(draftKey, { title, body, criteria, reason });
+    await api.saveDraft(
+      draftKey,
+      request.kind === "taskVerify"
+        ? { reason, verifyDecision }
+        : { title, body, criteria, reason },
+    );
   };
 
   const handleCancel = () => {
@@ -179,12 +194,16 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     "usageReset",
   ].includes(request.kind);
 
-  const needsReason = ["usageReset", "signInRequest", "taskStop", "taskArchive"].includes(
+  const needsReason = ["usageReset", "signInRequest", "taskStop", "taskArchive", "taskVerify"].includes(
     request.kind,
   );
 
   const modeAllowed =
-    request.kind === "agentMode" || request.kind === "knowledgeEdit" ? true : manualAvailable;
+    request.kind === "agentMode" || request.kind === "knowledgeEdit"
+      ? true
+      : snapshot.connected &&
+        snapshot.actor?.active === true &&
+        snapshot.actor?.mode === "manual";
 
   const buildMutation = (): { mutation: Mutation; refresh: ReadQuery[] } => {
     const t = request.target ?? "";
@@ -262,16 +281,34 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           },
           refresh: [{ kind: "task", id: t }],
         };
-      case "taskVerify":
+      case "taskVerify": {
+        const payload = buildTaskVerifyPayload({
+          decision: verifyDecision,
+          specGeneration: reviewedSpecGeneration,
+          resultGeneration: reviewedResultGeneration,
+          reason,
+        });
+        const refresh: ReadQuery[] = [
+          { kind: "task", id: t },
+          { kind: "discussion", id: t, limit: 50 },
+          { kind: "taskHistory", id: t },
+          { kind: "tasks", limit: 200 },
+          { kind: "taskSummary" },
+        ];
+        if (reviewedProjectId) {
+          refresh.push({ kind: "tasks", project: reviewedProjectId, limit: 200 });
+          refresh.push({ kind: "taskSummary", project: reviewedProjectId });
+        }
         return {
           mutation: {
             kind: "taskChange",
             target: t,
             revision: request.revision,
-            body: { status: "done", verified: true, verification_note: reason || body },
+            body: { ...payload },
           },
-          refresh: [{ kind: "task", id: t }, { kind: "taskSummary" }],
+          refresh,
         };
+      }
       case "taskStop":
         return {
           mutation: {
@@ -521,7 +558,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       setError("Please confirm the acknowledgement checkbox before publishing.");
       return;
     }
-    const { mutation, refresh } = buildMutation();
+    let built: { mutation: Mutation; refresh: ReadQuery[] };
+    try {
+      built = buildMutation();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    const { mutation, refresh } = built;
     const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
     if (res.ok) {
       closeEditor();
@@ -749,7 +793,88 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </div>
           )}
 
-          {!["taskAssign", "taskProvider", "taskStatus", "agentMode", "agentPreferences", "localPreferences", "usageReset", "signInRequest", "workspaceBind", "taskRecurrence"].includes(request.kind) && (
+          {request.kind === "taskVerify" && (
+            <>
+              <div className="card" style={{ padding: 12, background: "var(--bg-elevated)" }}>
+                <div className="small muted">
+                  Reviewing <strong>Spec v{reviewedSpecGeneration ?? "—"}</strong> ·{" "}
+                  <strong>Result v{reviewedResultGeneration ?? "—"}</strong>
+                  {request.revision !== undefined ? ` · Rev ${request.revision}` : ""}
+                </div>
+                {asString(reviewedResultObj?.summary) && (
+                  <p className="small" style={{ margin: "6px 0 0" }}>
+                    {asString(reviewedResultObj?.summary)}
+                  </p>
+                )}
+              </div>
+
+              <fieldset className="field-group" style={{ border: "none", padding: 0, margin: 0 }}>
+                <legend className="field-label" style={{ marginBottom: 6 }}>
+                  Verification decision
+                </legend>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <label
+                    className="row small"
+                    style={{
+                      padding: 10,
+                      borderRadius: 8,
+                      border: `1px solid ${verifyDecision === "accept" ? "var(--accent)" : "var(--border)"}`,
+                      background: "var(--bg-elevated)",
+                      alignItems: "flex-start",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="radio"
+                      name="verifyDecision"
+                      value="accept"
+                      checked={verifyDecision === "accept"}
+                      onChange={() => {
+                        setVerifyDecision("accept");
+                        markDirty();
+                      }}
+                    />
+                    <span>
+                      <strong>Accept result</strong>
+                      <div className="small muted">
+                        Marks this task done for Spec v{reviewedSpecGeneration ?? "—"} and Result v{reviewedResultGeneration ?? "—"}.
+                      </div>
+                    </span>
+                  </label>
+                  <label
+                    className="row small"
+                    style={{
+                      padding: 10,
+                      borderRadius: 8,
+                      border: `1px solid ${verifyDecision === "rework" ? "var(--orange)" : "var(--border)"}`,
+                      background: "var(--bg-elevated)",
+                      alignItems: "flex-start",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="radio"
+                      name="verifyDecision"
+                      value="rework"
+                      checked={verifyDecision === "rework"}
+                      onChange={() => {
+                        setVerifyDecision("rework");
+                        markDirty();
+                      }}
+                    />
+                    <span>
+                      <strong>Request rework</strong>
+                      <div className="small muted">
+                        Posts your rework feedback in discussion and reopens the task to todo.
+                      </div>
+                    </span>
+                  </label>
+                </div>
+              </fieldset>
+            </>
+          )}
+
+          {!["taskAssign", "taskProvider", "taskStatus", "taskVerify", "agentMode", "agentPreferences", "localPreferences", "usageReset", "signInRequest", "workspaceBind", "taskRecurrence"].includes(request.kind) && (
             <div className="field-group">
               <label className="field-label">
                 {request.kind === "agentStatus" ? "Status text" : "Markdown content"}
@@ -797,20 +922,43 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </label>
           )}
 
-          {(needsReason || ["agentMode", "taskVerify", "publicationEdit"].includes(request.kind)) && (
+          {(needsReason || ["agentMode", "publicationEdit"].includes(request.kind)) && (
             <div className="field-group">
-              <label className="field-label">
-                Non-secret reason {needsReason ? "(required)" : "(optional)"}
+              <label className="field-label" htmlFor="editor-reason-input">
+                {request.kind === "taskVerify"
+                  ? verifyDecision === "rework"
+                    ? "Rework feedback (required)"
+                    : "Verification reason (required)"
+                  : `Non-secret reason ${needsReason ? "(required)" : "(optional)"}`}
               </label>
-              <input
-                className="input"
-                value={reason}
-                onChange={(e) => {
-                  setReason(e.target.value);
-                  markDirty();
-                }}
-                placeholder="Explain why this change is being published..."
-              />
+              {request.kind === "taskVerify" ? (
+                <textarea
+                  id="editor-reason-input"
+                  className="textarea"
+                  rows={4}
+                  value={reason}
+                  onChange={(e) => {
+                    setReason(e.target.value);
+                    markDirty();
+                  }}
+                  placeholder={
+                    verifyDecision === "rework"
+                      ? "Explain what needs rework before acceptance..."
+                      : "Explain why this completed result satisfies the acceptance criteria..."
+                  }
+                />
+              ) : (
+                <input
+                  id="editor-reason-input"
+                  className="input"
+                  value={reason}
+                  onChange={(e) => {
+                    setReason(e.target.value);
+                    markDirty();
+                  }}
+                  placeholder="Explain why this change is being published..."
+                />
+              )}
             </div>
           )}
 
@@ -874,7 +1022,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             disabled={!modeAllowed || writing}
             onClick={() => void handleSubmit(false)}
           >
-            {writing ? "Publishing..." : "Publish"}
+            {writing
+              ? "Publishing..."
+              : request.kind === "taskVerify"
+                ? verifyDecision === "rework"
+                  ? "Request rework"
+                  : "Accept result"
+                : "Publish"}
           </button>
         </div>
       </div>

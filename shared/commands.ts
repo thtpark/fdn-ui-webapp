@@ -1,8 +1,90 @@
-import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
+import type {
+  ConnectionSettings,
+  JSONObject,
+  Mutation,
+  ReadQuery,
+  ReadQueryKind,
+} from "./types.js";
 import { asArray, asBool, asNumber, asString } from "./types.js";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
+const MAX_CHANGE_REASON_BYTES = 8192;
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
+
+export type TaskVerifyDecision = "accept" | "rework";
+
+export interface TaskVerifyPayload {
+  kind: "verify";
+  spec_generation: number;
+  result_generation: number;
+  decision: TaskVerifyDecision;
+  reason: string;
+}
+
+const TASK_VERIFY_ALLOWED_KEYS = new Set([
+  "kind",
+  "spec_generation",
+  "result_generation",
+  "decision",
+  "reason",
+]);
+
+function invalidCommandError(message: string): Error & { code: string; retryable: boolean } {
+  return Object.assign(new Error(message), { code: "invalid", retryable: false });
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+export function buildTaskVerifyPayload(input: {
+  decision: string;
+  specGeneration: number | undefined;
+  resultGeneration: number | undefined;
+  reason: string;
+}): TaskVerifyPayload {
+  if (input.decision !== "accept" && input.decision !== "rework") {
+    throw invalidCommandError("Verification decision must be accept or rework.");
+  }
+  if (!isPositiveInteger(input.specGeneration) || !isPositiveInteger(input.resultGeneration)) {
+    throw invalidCommandError(
+      "A current specification generation and completed result generation are required to verify this task.",
+    );
+  }
+  const reason = input.reason.trim();
+  if (!reason) {
+    throw invalidCommandError("A clear non-secret reason is required.");
+  }
+  if (reason.includes("\0") || new TextEncoder().encode(reason).length > MAX_CHANGE_REASON_BYTES) {
+    throw invalidCommandError("Verification reason is too long or contains a NUL byte.");
+  }
+  return {
+    kind: "verify",
+    spec_generation: input.specGeneration,
+    result_generation: input.resultGeneration,
+    decision: input.decision,
+    reason,
+  };
+}
+
+export function validateTaskVerifyBody(body: JSONObject): TaskVerifyPayload {
+  if (asString(body.kind) !== "verify") {
+    throw invalidCommandError("Task verification requires kind 'verify'.");
+  }
+  for (const key of Object.keys(body)) {
+    if (!TASK_VERIFY_ALLOWED_KEYS.has(key)) {
+      throw invalidCommandError(`Field '${key}' is not supported for task verification.`);
+    }
+  }
+  const decision = asString(body.decision) ?? "";
+  const reason = typeof body.reason === "string" ? body.reason : "";
+  return buildTaskVerifyPayload({
+    decision,
+    specGeneration: typeof body.spec_generation === "number" ? body.spec_generation : undefined,
+    resultGeneration: typeof body.result_generation === "number" ? body.result_generation : undefined,
+    reason,
+  });
+}
 
 export const PAGED_QUERY_KINDS = new Set<ReadQueryKind>([
   "tasks",
@@ -484,6 +566,13 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     sharingInput: { prefix: ["share", "input"], needsTarget: true },
     sharingReleaseInput: { prefix: ["share", "release-input"], needsTarget: true },
   };
+
+  if (
+    mutation.kind === "taskChange" &&
+    (asString(body.kind) === "verify" || "verified" in body || "verification_note" in body)
+  ) {
+    validateTaskVerifyBody(body);
+  }
 
   const spec = table[mutation.kind];
   if (!spec) {

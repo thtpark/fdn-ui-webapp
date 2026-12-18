@@ -85,4 +85,51 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(conflict.data.ok).toBe(false);
     expect(conflict.data.error.code).toBe("conflict");
   });
+
+  it("returns fresh actor snapshot when /api/mutate rejects writes in non-Manual mode", async () => {
+    const toAi = await post<{
+      ok: boolean;
+      snapshot: { connected: boolean; actor?: { mode: string } };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "mode",
+        target: PREVIEW_IDS.mira,
+        body: { mode: "ai", reason: "Verify non-manual rejection" },
+      },
+    });
+    expect(toAi.status).toBe(200);
+    expect(toAi.data.snapshot.actor?.mode).toBe("ai");
+
+    try {
+      const denied = await post<{
+        ok: boolean;
+        error: { code: string; message: string };
+        snapshot?: { connected: boolean; actor?: { mode: string } };
+      }>("/api/mutate", {
+        mutation: {
+          kind: "taskCreate",
+          body: { title: "Blocked while in AI mode", project_id: PREVIEW_IDS.project },
+        },
+      });
+      expect(denied.status).toBe(403);
+      expect(denied.data.ok).toBe(false);
+      expect(denied.data.error.code).toBe("permission-denied");
+      expect(denied.data.error.message).toMatch(/Manual mode/i);
+      expect(denied.data.snapshot?.connected).toBe(true);
+      expect(denied.data.snapshot?.actor?.mode).toBe("ai");
+    } finally {
+      const toManual = await post<{
+        ok: boolean;
+        snapshot: { connected: boolean; actor?: { mode: string } };
+      }>("/api/mutate", {
+        mutation: {
+          kind: "mode",
+          target: PREVIEW_IDS.mira,
+          body: { mode: "manual", reason: "Restore manual mode" },
+        },
+      });
+      expect(toManual.status).toBe(200);
+      expect(toManual.data.snapshot.actor?.mode).toBe("manual");
+    }
+  });
 });

@@ -8,7 +8,7 @@ export const AssistanceWorkspace: React.FC = () => {
   const {
     agents,
     isFounder,
-    manualAvailable,
+    canWrite,
     getResource,
     loadResource,
     executeMutation,
@@ -126,7 +126,7 @@ export const AssistanceWorkspace: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
-                  disabled={!manualAvailable || !selectedAgent}
+                  disabled={!canWrite || !selectedAgent}
                   onClick={() => void createGrant()}
                 >
                   <Shield size={13} /> Authorize grant
@@ -134,7 +134,7 @@ export const AssistanceWorkspace: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={!manualAvailable || !selectedAgent}
+                  disabled={!canWrite || !selectedAgent}
                   onClick={() =>
                     openEditor({
                       kind: "signInRequest",
@@ -236,7 +236,7 @@ export const AssistanceWorkspace: React.FC = () => {
                           <button
                             type="button"
                             className="btn btn-sm btn-danger"
-                            disabled={!manualAvailable}
+                            disabled={!canWrite}
                             onClick={() =>
                               void executeMutation(
                                 {

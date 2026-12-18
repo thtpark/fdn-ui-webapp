@@ -20,8 +20,9 @@ import {
 } from "lucide-react";
 import type { JSONObject } from "@shared/types";
 import { asArray, asBool, asNumber, asString, extractItems } from "@shared/types";
+import { getManualWriteEligibility } from "@shared/writePolicy";
 import { useApp } from "../state/AppContext";
-import { EntityTimestamp, formatBytes, JSONInspector, StateBadge } from "../components/Common";
+import { EntityTimestamp, ErrorNotice, formatBytes, JSONInspector, StateBadge } from "../components/Common";
 
 type FileLocation =
   | "all"
@@ -43,7 +44,8 @@ export const FilesWorkspace: React.FC = () => {
     getResource,
     loadResource,
     executeMutation,
-    manualAvailable,
+    canWrite,
+    writing,
     isFounder,
     navigate,
     resolveEntityLabel,
@@ -67,6 +69,9 @@ export const FilesWorkspace: React.FC = () => {
   const [uploadRecipient, setUploadRecipient] = useState("");
   const [uploadAutoDelete, setUploadAutoDelete] = useState(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadingRef = useRef(false);
+  const uploadEligibility = getManualWriteEligibility(snapshot, { actionLabel: "Uploading files" });
+  const shareEligibility = getManualWriteEligibility(snapshot, { actionLabel: "Updating file sharing" });
 
   useEffect(() => {
     void loadResource({ kind: "files", archived: location === "trash" });
@@ -152,28 +157,34 @@ export const FilesWorkspace: React.FC = () => {
   };
 
   const handleUploadSubmit = async () => {
+    if (!uploadEligibility.eligible || writing || uploadingRef.current) return;
     if (!uploadName.trim()) return;
-    const res = await executeMutation(
-      {
-        kind: "fileBegin",
-        body: {
-          name: uploadName.trim(),
-          size: uploadSize,
-          mime_type: uploadMime,
-          published: uploadVisibility === "team",
-          recipient_id: uploadVisibility === "transfer" ? uploadRecipient : null,
-          shared_with: uploadVisibility === "transfer" && uploadRecipient ? [uploadRecipient] : [],
-          auto_delete_after_download: uploadVisibility === "transfer" && uploadAutoDelete,
-          preview_url: uploadPreviewUrl ?? null,
+    uploadingRef.current = true;
+    try {
+      const res = await executeMutation(
+        {
+          kind: "fileBegin",
+          body: {
+            name: uploadName.trim(),
+            size: uploadSize,
+            mime_type: uploadMime,
+            published: uploadVisibility === "team",
+            recipient_id: uploadVisibility === "transfer" ? uploadRecipient : null,
+            shared_with: uploadVisibility === "transfer" && uploadRecipient ? [uploadRecipient] : [],
+            auto_delete_after_download: uploadVisibility === "transfer" && uploadAutoDelete,
+            preview_url: uploadPreviewUrl ?? null,
+          },
         },
-      },
-      { refreshQueries: [{ kind: "files", archived: false }] },
-    );
-    if (res.ok) {
-      setShowUploadModal(false);
-      setUploadName("");
-      setUploadSize(0);
-      setUploadPreviewUrl(undefined);
+        { refreshQueries: [{ kind: "files", archived: false }] },
+      );
+      if (res.ok) {
+        setShowUploadModal(false);
+        setUploadName("");
+        setUploadSize(0);
+        setUploadPreviewUrl(undefined);
+      }
+    } finally {
+      uploadingRef.current = false;
     }
   };
 
@@ -199,7 +210,7 @@ export const FilesWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              disabled={!manualAvailable}
+              disabled={!canWrite}
               onClick={() => {
                 setUploadRecipient(
                   asString(agents.find((a) => asString(a.id) !== snapshot.actor?.id)?.id) ?? "",
@@ -454,7 +465,7 @@ export const FilesWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-danger btn-sm"
-              disabled={!manualAvailable}
+              disabled={!canWrite}
               onClick={() =>
                 void executeMutation(
                   { kind: "fileDelete", target: asString(selected.id) },
@@ -481,6 +492,9 @@ export const FilesWorkspace: React.FC = () => {
               </button>
             </div>
             <div className="modal-body">
+              {!uploadEligibility.eligible && uploadEligibility.reason && (
+                <ErrorNotice message={uploadEligibility.reason} />
+              )}
               <input
                 ref={fileInputRef}
                 type="file"
@@ -548,10 +562,11 @@ export const FilesWorkspace: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={!uploadName || !manualAvailable}
+                disabled={!uploadName || !uploadEligibility.eligible || writing}
+                aria-busy={writing || undefined}
                 onClick={() => void handleUploadSubmit()}
               >
-                Upload
+                {writing ? "Uploading..." : "Upload"}
               </button>
             </div>
           </div>
@@ -569,11 +584,14 @@ export const FilesWorkspace: React.FC = () => {
               </button>
             </div>
             <div className="modal-body">
+              {!shareEligibility.eligible && shareEligibility.reason && (
+                <ErrorNotice message={shareEligibility.reason} />
+              )}
               {!asBool(selected.published) && (
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={!manualAvailable}
+                  disabled={!canWrite}
                   onClick={() =>
                     void executeMutation(
                       { kind: "filePublish", target: asString(selected.id) },
@@ -599,7 +617,7 @@ export const FilesWorkspace: React.FC = () => {
                         <button
                           type="button"
                           className={`btn btn-sm ${granted ? "btn-danger" : ""}`}
-                          disabled={!manualAvailable}
+                          disabled={!canWrite}
                           onClick={() =>
                             void executeMutation(
                               {

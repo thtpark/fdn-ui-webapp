@@ -27,7 +27,7 @@ import {
 } from "@shared/navigation";
 import { parseEntityId, type EntityReference } from "@shared/entityReference";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
-import { api, connectEventSocket } from "../api/client";
+import { api, ApiError, connectEventSocket } from "../api/client";
 
 declare global {
   interface Window {
@@ -102,7 +102,14 @@ export interface AppContextValue {
   executeMutation: (
     mutation: Mutation,
     opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-  ) => Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }>;
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    errorCode?: string;
+    retryable?: boolean;
+    operationId?: string;
+    result?: JSONValue;
+  }>;
   acknowledgeRoomRead: (roomId: string, upToMessageId?: string) => Promise<void>;
   proposals: ProposalRecord[];
   refreshProposals: () => Promise<void>;
@@ -361,11 +368,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (selectedProjectId) {
       list.push({ kind: "project", id: selectedProjectId });
     }
+    if (section === "files") {
+      list.push({ kind: "files", archived: true });
+    }
     if (selectedFileId) {
       list.push({ kind: "file", id: selectedFileId });
     }
     return list;
-  }, [selectedRoomId, selectedTaskId, selectedAgentId, selectedProjectId, selectedFileId]);
+  }, [section, selectedRoomId, selectedTaskId, selectedAgentId, selectedProjectId, selectedFileId]);
 
   const activeSubscriptionsRef = useRef<ReadQuery[]>(activeSubscriptions);
   activeSubscriptionsRef.current = activeSubscriptions;
@@ -455,7 +465,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (
       mutation: Mutation,
       opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-    ): Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }> => {
+    ): Promise<{
+      ok: boolean;
+      error?: string;
+      errorCode?: string;
+      retryable?: boolean;
+      operationId?: string;
+      result?: JSONValue;
+    }> => {
       setWriting(true);
       try {
         const res = await api.mutate({
@@ -477,9 +494,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        const errorCode = err instanceof ApiError ? err.code : undefined;
+        const retryable = err instanceof ApiError ? err.retryable : undefined;
         setNotice(msg);
         await refreshProposals();
-        return { ok: false, error: msg };
+        return { ok: false, error: msg, errorCode, retryable };
       } finally {
         setWriting(false);
       }
@@ -651,13 +670,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       },
       () => {
-        // Re-sync live observer subscriptions and visible room state after a WS reconnect
+        // Re-sync live observer subscriptions and visible room/file state after a WS reconnect
         void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
         const roomId = currentRouteRef.current.roomId;
         void loadResource({ kind: "rooms" });
         if (roomId) {
           void loadResource({ kind: "room", id: roomId });
           void loadResource({ kind: "roomMessages", id: roomId });
+        }
+        if (currentRouteRef.current.section === "files") {
+          void loadResource({ kind: "files" });
+          void loadResource({ kind: "files", archived: true });
+          const fileId = currentRouteRef.current.fileId;
+          if (fileId) {
+            void loadResource({ kind: "file", id: fileId });
+          }
         }
       },
     );
@@ -674,6 +701,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (roomId) {
         void loadResource({ kind: "room", id: roomId });
         void loadResource({ kind: "roomMessages", id: roomId });
+      }
+      if (currentRouteRef.current.section === "files") {
+        void loadResource({ kind: "files" });
+        void loadResource({ kind: "files", archived: true });
+        const fileId = currentRouteRef.current.fileId;
+        if (fileId) {
+          void loadResource({ kind: "file", id: fileId });
+        }
       }
     };
     document.addEventListener("visibilitychange", onVisibility);

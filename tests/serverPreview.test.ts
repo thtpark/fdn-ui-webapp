@@ -85,4 +85,161 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(conflict.data.ok).toBe(false);
     expect(conflict.data.error.code).toBe("conflict");
   });
+
+  it("enforces required reason, expected revision, idempotency, and create flow for projects", async () => {
+    // 1. New project succeeds without a reason and starts at rev 1
+    const created = await post<{
+      ok: boolean;
+      response: {
+        data: {
+          id: string;
+          name: string;
+          description: string;
+          archived: boolean;
+          revision: number;
+          epoch: number;
+        };
+      };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "projectCreate",
+        body: { name: "Regression Project", description: "Initial scope" },
+      },
+      operationId: "ui_proj_create_01",
+    });
+    expect(created.status).toBe(200);
+    expect(created.data.ok).toBe(true);
+    const projectId = created.data.response.data.id;
+    expect(created.data.response.data.name).toBe("Regression Project");
+    expect(created.data.response.data.description).toBe("Initial scope");
+    expect(created.data.response.data.archived).toBe(false);
+    expect(created.data.response.data.revision).toBe(1);
+
+    // 2. Blank reason is rejected before recording a proposal or changing project
+    const proposalsBefore = (await (await fetch(`${baseUrl}/api/proposals`)).json()) as {
+      items: Array<{ id: string }>;
+    };
+    const blankRes = await post<{ ok: boolean; error: { code: string; message: string } }>(
+      "/api/mutate",
+      {
+        mutation: {
+          kind: "projectChange",
+          target: projectId,
+          revision: 1,
+          body: {
+            name: "Should Not Save",
+            description: "Nope",
+            archived: true,
+            reason: "   ",
+          },
+        },
+        operationId: "ui_proj_blank_01",
+      },
+    );
+    expect(blankRes.status).toBe(400);
+    expect(blankRes.data.ok).toBe(false);
+    expect(blankRes.data.error.code).toBe("invalid");
+    const proposalsAfterBlank = (await (await fetch(`${baseUrl}/api/proposals`)).json()) as {
+      items: Array<{ id: string }>;
+    };
+    expect(proposalsAfterBlank.items.length).toBe(proposalsBefore.items.length);
+
+    // 3. Valid edit saves once with intended name, description, archive state and does not leak reason onto project record
+    const editMutation = {
+      kind: "projectChange",
+      target: projectId,
+      revision: 1,
+      body: {
+        name: "Regression Project v2",
+        description: "Updated scope and archived",
+        archived: true,
+        reason: "Archive after milestone completion",
+      },
+    };
+    const updated = await post<{
+      ok: boolean;
+      response: { data: Record<string, unknown>; warnings: string[] };
+    }>("/api/mutate", {
+      mutation: editMutation,
+      operationId: "ui_proj_edit_01",
+    });
+    expect(updated.status).toBe(200);
+    expect(updated.data.response.data.name).toBe("Regression Project v2");
+    expect(updated.data.response.data.description).toBe("Updated scope and archived");
+    expect(updated.data.response.data.archived).toBe(true);
+    expect(updated.data.response.data.revision).toBe(2);
+    expect(updated.data.response.data.epoch).toBe(2);
+    expect(updated.data.response.data.reason).toBeUndefined();
+
+    // 4. Exact replay returns same rev 2 receipt without bumping revision
+    const replay = await post<{
+      ok: boolean;
+      response: { data: { revision: number }; warnings: string[] };
+    }>("/api/mutate", {
+      mutation: editMutation,
+      operationId: "ui_proj_edit_01",
+    });
+    expect(replay.status).toBe(200);
+    expect(replay.data.response.data.revision).toBe(2);
+    expect(replay.data.response.warnings.some((w) => w.includes("Replayed"))).toBe(true);
+
+    // 5. Stale revision (1 against current 2) returns conflict and preserves rev 2 data
+    const stale = await post<{ ok: boolean; error: { code: string; message: string } }>(
+      "/api/mutate",
+      {
+        mutation: {
+          kind: "projectChange",
+          target: projectId,
+          revision: 1,
+          body: {
+            name: "Stale Overwrite",
+            description: "Should never land",
+            archived: false,
+            reason: "Stale edit attempt",
+          },
+        },
+        operationId: "ui_proj_stale_01",
+      },
+    );
+    expect(stale.status).toBe(400);
+    expect(stale.data.ok).toBe(false);
+    expect(stale.data.error.code).toBe("conflict");
+
+    const reloaded = await post<{
+      ok: boolean;
+      response: {
+        data: { name: string; description: string; archived: boolean; revision: number };
+      };
+    }>("/api/query", { kind: "project", id: projectId });
+    expect(reloaded.status).toBe(200);
+    expect(reloaded.data.response.data).toMatchObject({
+      name: "Regression Project v2",
+      description: "Updated scope and archived",
+      archived: true,
+      revision: 2,
+    });
+
+    // 6. Reserved built-in project name cannot be changed
+    const renameBuiltin = await post<{ ok: boolean; error: { code: string; message: string } }>(
+      "/api/mutate",
+      {
+        mutation: {
+          kind: "projectChange",
+          target: PREVIEW_IDS.foundationProject,
+          revision: 1,
+          body: {
+            name: "Renamed Foundation",
+            description: "Still core",
+            archived: false,
+            reason: "Attempt rename",
+          },
+        },
+        operationId: "ui_proj_builtin_rename_01",
+      },
+    );
+    expect(renameBuiltin.status).toBe(400);
+    expect(renameBuiltin.data.ok).toBe(false);
+    expect(renameBuiltin.data.error.code).toBe("invalid");
+    expect(renameBuiltin.data.error.message).toMatch(/reserved built-in/i);
+  });
 });

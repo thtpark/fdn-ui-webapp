@@ -1,6 +1,186 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
+import { PREVIEW_IDS, PreviewCLIEngine } from "../shared/previewData";
+import type { CLIFailure, JSONValue, Mutation, ProposalRecord, ReadQuery } from "../shared/types";
+
+interface MockBackend {
+  engine: PreviewCLIEngine;
+  drafts: Map<string, JSONValue>;
+  mutateCalls: Array<{ mutation: Mutation; operationId?: string; draftKey?: string }>;
+  proposals: ProposalRecord[];
+  mutateDelayMs: number;
+}
+
+function createConnectedMockBackend(): MockBackend {
+  const engine = new PreviewCLIEngine();
+  const drafts = new Map<string, JSONValue>();
+  const mutateCalls: Array<{ mutation: Mutation; operationId?: string; draftKey?: string }> = [];
+  const proposals: ProposalRecord[] = [];
+  const backend: MockBackend = {
+    engine,
+    drafts,
+    mutateCalls,
+    proposals,
+    mutateDelayMs: 0,
+  };
+
+  const binding = {
+    instance_id: "inst_test",
+    agent_id: PREVIEW_IDS.mira,
+    device_id: "dev_test",
+    generation: 1,
+  };
+  const snapshot = {
+    connected: true,
+    preview: false,
+    settings: { executable: "/usr/bin/agent-cli", configuration: "" },
+    binding,
+    actor: {
+      raw: { id: PREVIEW_IDS.mira, name: "Mira", mode: "manual", founder: true, active: true, revision: 1 },
+      id: PREVIEW_IDS.mira,
+      name: "Mira",
+      mode: "manual" as const,
+      revision: 1,
+      founder: true,
+      active: true,
+    },
+    availableCommands: ["project list", "project show", "project create", "project change"],
+    unresolvedCount: 0,
+  };
+
+  const jsonRes = (status: number, body: unknown) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  });
+
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://127.0.0.1");
+      const method = (init?.method ?? "GET").toUpperCase();
+      const rawBody = typeof init?.body === "string" && init.body ? JSON.parse(init.body) : {};
+
+      if (url.pathname === "/api/connection" && method === "GET") {
+        return jsonRes(200, { ok: true, snapshot });
+      }
+      if (url.pathname === "/api/subscriptions" && method === "POST") {
+        return jsonRes(200, { ok: true });
+      }
+      if (url.pathname === "/api/proposals" && method === "GET") {
+        return jsonRes(200, { ok: true, items: proposals });
+      }
+      if (url.pathname === "/api/saved-filters" && method === "GET") {
+        return jsonRes(200, { ok: true, items: [] });
+      }
+      if (url.pathname === "/api/chat/conversations" && method === "GET") {
+        return jsonRes(200, { ok: true, items: [] });
+      }
+      if (url.pathname === "/api/chat/providers" && method === "GET") {
+        return jsonRes(200, { ok: true, providers: [] });
+      }
+      if (url.pathname === "/api/drafts" && method === "GET") {
+        const key = url.searchParams.get("key") ?? "";
+        return jsonRes(200, { ok: true, draft: drafts.get(key) ?? null });
+      }
+      if (url.pathname === "/api/drafts" && method === "PUT") {
+        drafts.set(rawBody.key, rawBody.value);
+        return jsonRes(200, { ok: true });
+      }
+      if (url.pathname === "/api/drafts" && method === "DELETE") {
+        const key = url.searchParams.get("key") ?? "";
+        drafts.delete(key);
+        return jsonRes(200, { ok: true });
+      }
+      if (url.pathname === "/api/query" && method === "POST") {
+        try {
+          const response = engine.query(rawBody as ReadQuery);
+          return jsonRes(200, { ok: true, response });
+        } catch (err) {
+          const failure = err as Partial<CLIFailure>;
+          return jsonRes(400, {
+            ok: false,
+            error: {
+              code: failure.code ?? "internal",
+              message: failure.message ?? "Query failed",
+              retryable: failure.retryable ?? false,
+            },
+          });
+        }
+      }
+      if (url.pathname === "/api/mutate" && method === "POST") {
+        const req = rawBody as { mutation: Mutation; operationId?: string; draftKey?: string };
+        mutateCalls.push(req);
+        if (backend.mutateDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, backend.mutateDelayMs));
+        }
+        const opId = req.operationId ?? `ui_test_${mutateCalls.length}`;
+        try {
+          const response = engine.mutate(req.mutation, opId);
+          if (req.draftKey) {
+            drafts.delete(req.draftKey);
+          }
+          const proposal: ProposalRecord = {
+            id: opId,
+            binding,
+            settings: snapshot.settings,
+            mutation: req.mutation,
+            draftKey: req.draftKey,
+            createdAt: 1,
+            updatedAt: 1,
+            state: "accepted",
+            result: response.data,
+            warnings: response.warnings,
+          };
+          proposals.unshift(proposal);
+          return jsonRes(200, { ok: true, response, proposal, snapshot });
+        } catch (err) {
+          const failure: CLIFailure = {
+            code: (err as Partial<CLIFailure>)?.code ?? "internal",
+            message: (err as Partial<CLIFailure>)?.message ?? "Mutation failed",
+            retryable: (err as Partial<CLIFailure>)?.retryable ?? false,
+          };
+          const proposal: ProposalRecord = {
+            id: opId,
+            binding,
+            settings: snapshot.settings,
+            mutation: req.mutation,
+            draftKey: req.draftKey,
+            createdAt: 1,
+            updatedAt: 1,
+            state: "rejected",
+            failure,
+            warnings: [],
+          };
+          proposals.unshift(proposal);
+          return jsonRes(400, { ok: false, error: failure, proposal, snapshot });
+        }
+      }
+      return jsonRes(404, { ok: false, error: { code: "not-found", message: `Unhandled ${url.pathname}` } });
+    }),
+  );
+
+  vi.stubGlobal(
+    "WebSocket",
+    class {
+      close() {}
+    },
+  );
+
+  return backend;
+}
+
+async function openProjectsView() {
+  const manageBtn = await screen.findByRole("button", { name: /Manage projects/i });
+  fireEvent.click(manageBtn);
+  await screen.findByRole("button", { name: /Edit project/i });
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 describe("Foundation React UI", () => {
   it("renders Connection workspace with localhost-only boundary and Preview Mode button", async () => {
@@ -33,5 +213,195 @@ describe("Foundation React UI", () => {
     expect(screen.getByTestId("sidebar-messages")).toBeInTheDocument();
     expect(screen.getByTestId("sidebar-agents")).toBeInTheDocument();
     expect(screen.getByTestId("sidebar-library")).toBeInTheDocument();
+  });
+
+  it("blocks blank project edit reasons before sending any request", async () => {
+    const backend = createConnectedMockBackend();
+    render(<App />);
+    await openProjectsView();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit project" }));
+    const reasonInput = await screen.findByLabelText(/Non-secret reason/i);
+    expect(reasonInput).toHaveAttribute("required");
+
+    // Empty reason sends no request
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/reason is required/i);
+    expect(backend.mutateCalls).toHaveLength(0);
+
+    // Whitespace-only reason also sends no request
+    fireEvent.change(reasonInput, { target: { value: "   \t\n  " } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/reason is required/i);
+    expect(backend.mutateCalls).toHaveLength(0);
+  });
+
+  it("saves a valid project edit once with reason and survives reload with name, description, and archive state", async () => {
+    const backend = createConnectedMockBackend();
+    backend.mutateDelayMs = 20;
+    const { unmount } = render(<App />);
+    await openProjectsView();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit project" }));
+    const titleInput = await screen.findByLabelText(/Title \/ Name/i);
+    const descInput = screen.getByLabelText(/Description/i);
+    const archiveBox = screen.getByLabelText(/Archive this record/i);
+    const reasonInput = screen.getByLabelText(/Non-secret reason/i);
+
+    fireEvent.change(titleInput, { target: { value: "Desktop Release Archived" } });
+    fireEvent.change(descInput, { target: { value: "Shipped and archived cleanly." } });
+    fireEvent.click(archiveBox);
+    fireEvent.change(reasonInput, { target: { value: "  Retire completed launch project  " } });
+
+    const publishBtn = screen.getByRole("button", { name: "Publish" });
+    fireEvent.click(publishBtn);
+    fireEvent.click(publishBtn); // rapid double-click must not submit twice
+
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    });
+
+    expect(backend.mutateCalls).toHaveLength(1);
+    expect(backend.mutateCalls[0].mutation).toEqual({
+      kind: "projectChange",
+      target: PREVIEW_IDS.project,
+      revision: 3,
+      body: {
+        name: "Desktop Release Archived",
+        description: "Shipped and archived cleanly.",
+        archived: true,
+        reason: "Retire completed launch project",
+      },
+    });
+
+    // Verify immediate UI reflects updated name, description, archive badge, and incremented rev 4
+    expect(screen.getByRole("heading", { level: 1, name: "Desktop Release Archived" })).toBeInTheDocument();
+    expect(screen.getAllByText("Shipped and archived cleanly.").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Archived").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/Rev 4/)).toBeInTheDocument();
+
+    // Simulate full browser reload by unmounting and remounting App against the same backend
+    unmount();
+    render(<App />);
+    await openProjectsView();
+
+    expect(screen.getByRole("heading", { level: 1, name: "Desktop Release Archived" })).toBeInTheDocument();
+    expect(screen.getAllByText("Shipped and archived cleanly.").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("Archived").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/Rev 4/)).toBeInTheDocument();
+  });
+
+  it("keeps the draft (including archive state and reason) on stale conflict without overwriting newer server data", async () => {
+    const backend = createConnectedMockBackend();
+    render(<App />);
+    await openProjectsView();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit project" }));
+    const titleInput = await screen.findByLabelText(/Title \/ Name/i);
+    const descInput = screen.getByLabelText(/Description/i);
+    const archiveBox = screen.getByLabelText(/Archive this record/i);
+    const reasonInput = screen.getByLabelText(/Non-secret reason/i);
+
+    fireEvent.change(titleInput, { target: { value: "Stale Local Name" } });
+    fireEvent.change(descInput, { target: { value: "Stale local description" } });
+    fireEvent.click(archiveBox);
+    fireEvent.change(reasonInput, { target: { value: "Local draft reason" } });
+
+    // Simulate concurrent server update advancing revision 3 -> 4
+    backend.engine.mutate(
+      {
+        kind: "projectChange",
+        target: PREVIEW_IDS.project,
+        revision: 3,
+        body: {
+          name: "Concurrent Server Name",
+          description: "Newer server description",
+          archived: false,
+          reason: "Delegate concurrent edit",
+        },
+      },
+      "ui_concurrent_delegate_01",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+
+    // Conflict alert surfaces, modal stays open, and all draft fields remain intact
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/revision changed/i);
+    expect(alert).toHaveTextContent(/draft is saved/i);
+    expect((screen.getByLabelText(/Title \/ Name/i) as HTMLInputElement).value).toBe("Stale Local Name");
+    expect((screen.getByLabelText(/Description/i) as HTMLTextAreaElement).value).toBe("Stale local description");
+    expect((screen.getByLabelText(/Archive this record/i) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText(/Non-secret reason/i) as HTMLInputElement).value).toBe("Local draft reason");
+
+    // Server record was NOT overwritten
+    const serverProject = backend.engine.query({ kind: "project", id: PREVIEW_IDS.project }).data as Record<
+      string,
+      unknown
+    >;
+    expect(serverProject).toMatchObject({
+      name: "Concurrent Server Name",
+      description: "Newer server description",
+      archived: false,
+      revision: 4,
+    });
+
+    // Close modal preserving draft -> detail page shows newer server data (Rev 4)
+    fireEvent.click(screen.getByRole("button", { name: /Keep draft & close/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole("heading", { level: 1, name: "Concurrent Server Name" })).toBeInTheDocument();
+    expect(screen.getAllByText("Newer server description").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/Rev 4/)).toBeInTheDocument();
+
+    // Reopen Edit project -> expected revision is now 4, draft (including archived & reason) is restored,
+    // and current server project summary is shown for comparison
+    fireEvent.click(screen.getByRole("button", { name: "Edit project" }));
+    await screen.findByText(/Restored unpublished private draft/i);
+    expect(screen.getByText(/Expected revision: 4/)).toBeInTheDocument();
+    expect((screen.getByLabelText(/Title \/ Name/i) as HTMLInputElement).value).toBe("Stale Local Name");
+    expect((screen.getByLabelText(/Description/i) as HTMLTextAreaElement).value).toBe("Stale local description");
+    expect((screen.getByLabelText(/Archive this record/i) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText(/Non-secret reason/i) as HTMLInputElement).value).toBe("Local draft reason");
+    const serverSummary = screen.getByText(/Current server project \(Rev 4\)/i).closest("details");
+    expect(serverSummary).not.toBeNull();
+    expect(within(serverSummary as HTMLElement).getByText(/Concurrent Server Name/)).toBeInTheDocument();
+  });
+
+  it("keeps New project working without a reason field", async () => {
+    const backend = createConnectedMockBackend();
+    render(<App />);
+    await openProjectsView();
+
+    fireEvent.click(screen.getByRole("button", { name: /New project/i }));
+    const titleInput = await screen.findByLabelText(/Title \/ Name/i);
+    const descInput = screen.getByLabelText(/Description/i);
+    expect(screen.queryByLabelText(/Non-secret reason/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Archive this record/i)).not.toBeInTheDocument();
+
+    // Blank name sends no request
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Project name is required/i);
+    expect(backend.mutateCalls).toHaveLength(0);
+
+    fireEvent.change(titleInput, { target: { value: "  Fresh Initiative  " } });
+    fireEvent.change(descInput, { target: { value: "Brand new project scope." } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    });
+
+    expect(backend.mutateCalls).toHaveLength(1);
+    expect(backend.mutateCalls[0].mutation).toEqual({
+      kind: "projectCreate",
+      body: {
+        name: "Fresh Initiative",
+        description: "Brand new project scope.",
+      },
+    });
+    expect(screen.getByRole("heading", { level: 1, name: "Fresh Initiative" })).toBeInTheDocument();
+    expect(screen.getAllByText("Brand new project scope.").length).toBeGreaterThanOrEqual(1);
   });
 });

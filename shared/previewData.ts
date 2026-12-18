@@ -7,7 +7,7 @@ import type {
   ReadQuery,
 } from "./types.js";
 import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
-import { queryKey } from "./commands.js";
+import { queryKey, validateProjectChangeBody, validateProjectCreateBody } from "./commands.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -1721,15 +1721,20 @@ function encodeUtf8Base64(text: string): string {
         break;
       }
       case "projectCreate": {
+        const err = validateProjectCreateBody(body);
+        if (err) {
+          throw { code: "invalid", message: err, retryable: false };
+        }
         const proj: JSONObject = {
           id: makeHexId("project", 60000 + this.seq++),
-          name: asString(body.name) || "Untitled Project",
-          description: asString(body.description) || "",
+          name: asString(body.name) ?? "",
+          description: asString(body.description) ?? "",
           owner_id: PREVIEW_IDS.mira,
-          delegates: asArray(body.delegates) ?? [],
+          delegates: [PREVIEW_IDS.mira],
           revision: 1,
           epoch: 1,
           archived: false,
+          created_at: now,
           updated_at: now,
         };
         this.projects.push(proj);
@@ -1739,14 +1744,45 @@ function encodeUtf8Base64(text: string): string {
       case "projectChange": {
         const idx = this.projects.findIndex((p) => p.id === mutation.target);
         if (idx === -1) throw { code: "not-found", message: "Project not found.", retryable: false };
-        this.projects[idx] = {
-          ...this.projects[idx],
-          ...body,
-          revision: (asNumber(this.projects[idx].revision) ?? 1) + 1,
-          epoch: (asNumber(this.projects[idx].epoch) ?? 1) + 1,
+        const current = this.projects[idx];
+        const currentRev = asNumber(current.revision) ?? 1;
+        const expectedRev = mutation.revision ?? asNumber(body.expected_revision);
+        if (expectedRev !== undefined) {
+          if (expectedRev < 1) {
+            throw { code: "invalid", message: "expected_revision is required", retryable: false };
+          }
+          if (expectedRev !== currentRev) {
+            throw {
+              code: "conflict",
+              message: "revision changed; read current state before deciding again",
+              retryable: false,
+            };
+          }
+        }
+        const err = validateProjectChangeBody(body, mutation.target);
+        if (err) {
+          throw { code: "invalid", message: err, retryable: false };
+        }
+        const nextProject: JSONObject = {
+          ...current,
+          name:
+            body.name !== undefined
+              ? (asString(body.name) ?? asString(current.name) ?? "")
+              : current.name,
+          description:
+            body.description !== undefined
+              ? (asString(body.description) ?? "")
+              : (current.description ?? ""),
+          archived:
+            body.archived !== undefined
+              ? (asBool(body.archived) ?? false)
+              : (asBool(current.archived) ?? false),
+          revision: currentRev + 1,
+          epoch: (asNumber(current.epoch) ?? 1) + 1,
           updated_at: now,
         };
-        result = this.projects[idx];
+        this.projects[idx] = nextProject;
+        result = nextProject;
         break;
       }
       case "noteSet": {

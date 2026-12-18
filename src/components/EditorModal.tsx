@@ -5,7 +5,8 @@ import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from 
 import {
   buildRecurrenceChangeFromForm,
   COMMON_IANA_TIMEZONES,
-  extractRecurrenceRuleObject,
+  evaluateRecurrenceDraft,
+  extractTaskRecurrenceSnapshot,
   extractValidWeekdaysForDisplay,
   formatRecurrenceRuleSummary,
   ISO_WEEKDAYS,
@@ -14,6 +15,7 @@ import {
   type RecurrenceCadence,
   type RecurrenceFormState,
   type RecurrenceMissedPolicy,
+  type TaskRecurrenceSnapshot,
 } from "@shared/recurrence";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
@@ -24,6 +26,8 @@ interface RecurrenceConflictState {
   staleRevision?: number;
   serverRevision?: number;
   serverRule?: JSONObject;
+  snapshotUnavailable?: boolean;
+  snapshotError?: string;
   reloading: boolean;
 }
 
@@ -113,11 +117,18 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [reason, setReason] = useState("");
   const [acknowledged, setAcknowledged] = useState(false);
   const [archived, setArchived] = useState(asBool(init.archived) ?? false);
-  const [expectedRevision, setExpectedRevision] = useState<number | undefined>(request.revision);
+  const isRecurrenceEditor = request.kind === "taskRecurrence";
+  const [expectedRevision, setExpectedRevision] = useState<number | undefined>(
+    isRecurrenceEditor ? undefined : request.revision,
+  );
+  const [recurrenceSnapshot, setRecurrenceSnapshot] = useState<TaskRecurrenceSnapshot | null>(null);
+  const [recurrenceSnapshotLoading, setRecurrenceSnapshotLoading] = useState(isRecurrenceEditor);
+  const [recurrenceSnapshotError, setRecurrenceSnapshotError] = useState<string | null>(null);
   const [recurrenceForm, setRecurrenceForm] = useState<RecurrenceFormState>(() =>
-    recurrenceRuleToFormState(extractRecurrenceRuleObject(init)),
+    recurrenceRuleToFormState(undefined),
   );
   const [recurrenceConflict, setRecurrenceConflict] = useState<RecurrenceConflictState | null>(null);
+  const [staleDraftNotice, setStaleDraftNotice] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [confirmClearNote, setConfirmClearNote] = useState(false);
@@ -126,6 +137,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const submittingRef = useRef(false);
   const userEditedRef = useRef(false);
   const mountedRef = useRef(true);
+  const snapshotRequestSeqRef = useRef(0);
   const pendingOpRef = useRef<{ operationId: string; fingerprint: string } | null>(null);
 
   useEffect(() => {
@@ -135,8 +147,80 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     };
   }, []);
 
-  // Restore saved private draft
+  const loadOpenRecurrenceSnapshot = async () => {
+    const seq = ++snapshotRequestSeqRef.current;
+    const t = request.target ?? "";
+    if (!t) {
+      setRecurrenceSnapshot(null);
+      setExpectedRevision(undefined);
+      setRecurrenceSnapshotLoading(false);
+      setRecurrenceSnapshotError("Task ID is missing; cannot load a consistent schedule snapshot.");
+      return;
+    }
+    setRecurrenceSnapshotLoading(true);
+    setRecurrenceSnapshotError(null);
+    setError(null);
+    const [freshTaskRes, draftRes] = await Promise.all([
+      loadResource({ kind: "task", id: t }),
+      api.getDraft(draftKey).catch(() => ({ ok: true, draft: null })),
+    ]);
+    if (!mountedRef.current || seq !== snapshotRequestSeqRef.current) return;
+    if (freshTaskRes.failure !== undefined) {
+      setRecurrenceSnapshot(null);
+      setExpectedRevision(undefined);
+      setRecurrenceSnapshotError(
+        freshTaskRes.failure || "Could not load the current task snapshot from the server.",
+      );
+      setRecurrenceSnapshotLoading(false);
+      return;
+    }
+    const snap = extractTaskRecurrenceSnapshot(freshTaskRes.value, t);
+    if (!snap) {
+      setRecurrenceSnapshot(null);
+      setExpectedRevision(undefined);
+      setRecurrenceSnapshotError(
+        "Current task schedule snapshot is unavailable or missing a valid revision.",
+      );
+      setRecurrenceSnapshotLoading(false);
+      return;
+    }
+    const baseForm = recurrenceRuleToFormState(snap.rule);
+    const draftEval = evaluateRecurrenceDraft(draftRes.draft, snap.revision, snap.taskId);
+    setRecurrenceSnapshot(snap);
+    setExpectedRevision(snap.revision);
+    setRecurrenceSnapshotError(null);
+    setRecurrenceSnapshotLoading(false);
+    if (draftEval.status === "restore") {
+      setRecurrenceForm({ ...baseForm, ...draftEval.form });
+      setReason(draftEval.reason ?? "");
+      setRestoredDraft(true);
+      setStaleDraftNotice(null);
+      setDirty(true);
+    } else if (draftEval.status === "stale") {
+      setRecurrenceForm(baseForm);
+      setReason("");
+      setRestoredDraft(false);
+      setStaleDraftNotice(draftEval.message);
+      setDirty(false);
+    } else {
+      setRecurrenceForm(baseForm);
+      setReason("");
+      setRestoredDraft(false);
+      setStaleDraftNotice(null);
+      setDirty(false);
+    }
+    userEditedRef.current = false;
+  };
+
+  // Load single atomic task snapshot + revision-checked draft for taskRecurrence
   useEffect(() => {
+    if (!isRecurrenceEditor) return;
+    void loadOpenRecurrenceSnapshot();
+  }, [isRecurrenceEditor, request.target, draftKey]);
+
+  // Restore saved private draft (non-recurrence editors)
+  useEffect(() => {
+    if (isRecurrenceEditor) return;
     let active = true;
     void api.getDraft(draftKey).then((res) => {
       if (!active || !res.draft || userEditedRef.current) return;
@@ -146,41 +230,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
       if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
       if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
-      if (request.kind === "taskRecurrence") {
-        const draftForm = asObject(d.recurrenceForm);
-        if (draftForm) {
-          const cad = asString(draftForm.cadence);
-          const missed = asString(draftForm.missedPolicy);
-          setRecurrenceForm((prev) => ({
-            ...prev,
-            cadence:
-              cad === "hourly" || cad === "daily" || cad === "weekly" || cad === "monthly"
-                ? cad
-                : prev.cadence,
-            interval: asString(draftForm.interval) ?? prev.interval,
-            timezone: asString(draftForm.timezone) ?? prev.timezone,
-            localTime: asString(draftForm.localTime) ?? prev.localTime,
-            hourlyMinute: asString(draftForm.hourlyMinute) ?? prev.hourlyMinute,
-            weekdaysText: asString(draftForm.weekdaysText) ?? prev.weekdaysText,
-            monthDay: asString(draftForm.monthDay) ?? prev.monthDay,
-            firstEligibleAt: asString(draftForm.firstEligibleAt) ?? prev.firstEligibleAt,
-            untilAt: asString(draftForm.untilAt) ?? prev.untilAt,
-            effectiveFromAt: asNumber(draftForm.effectiveFromAt) ?? prev.effectiveFromAt,
-            missedPolicy: missed === "catch-up" ? "catch-up" : missed === "skip" ? "skip" : prev.missedPolicy,
-            maxCatchUp: asString(draftForm.maxCatchUp) ?? prev.maxCatchUp,
-            inheritReadiness: asBool(draftForm.inheritReadiness) ?? prev.inheritReadiness,
-            requirePriorTerminal: asBool(draftForm.requirePriorTerminal) ?? prev.requirePriorTerminal,
-            paused: asBool(draftForm.paused) ?? prev.paused,
-          }));
-        }
-      }
       setRestoredDraft(true);
       setDirty(true);
     }).catch(() => {});
     return () => {
       active = false;
     };
-  }, [draftKey, request.kind]);
+  }, [draftKey, isRecurrenceEditor]);
 
   // Load authenticated model options when editing provider/model
   const modelTargetId =
@@ -230,6 +286,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
   const saveDraftNow = async () => {
     if (request.kind === "taskRecurrence") {
+      if (!recurrenceSnapshot) return;
       const savedForm: JSONObject = {
         cadence: recurrenceForm.cadence,
         interval: recurrenceForm.interval,
@@ -249,7 +306,12 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       if (recurrenceForm.effectiveFromAt !== undefined) {
         savedForm.effectiveFromAt = recurrenceForm.effectiveFromAt;
       }
-      await api.saveDraft(draftKey, { recurrenceForm: savedForm, reason });
+      await api.saveDraft(draftKey, {
+        originalRevision: recurrenceSnapshot.revision,
+        originalTaskId: recurrenceSnapshot.taskId,
+        recurrenceForm: savedForm,
+        reason,
+      });
       return;
     }
     await api.saveDraft(draftKey, { title, body, criteria, reason });
@@ -408,6 +470,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           refresh: [{ kind: "task", id: t }, { kind: "tasks", limit: 200 }],
         };
       case "taskRecurrence": {
+        if (!recurrenceSnapshot) {
+          throw new Error("Current task schedule snapshot is unavailable.");
+        }
         const built = buildRecurrenceChangeFromForm(recurrenceForm, reason);
         if (!built.ok) {
           throw new Error(built.error);
@@ -416,7 +481,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           mutation: {
             kind: "taskChange",
             target: t,
-            revision: expectedRevision,
+            revision: recurrenceSnapshot.revision,
             body: built.body as unknown as JSONObject,
           },
           refresh: [
@@ -633,28 +698,50 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const handleReloadLatestRecurrence = async () => {
     const t = request.target ?? "";
     if (!t) return;
+    const seq = ++snapshotRequestSeqRef.current;
     setRecurrenceConflict((prev) => (prev ? { ...prev, reloading: true } : prev));
-    const [freshTaskRes, freshRecRes] = await Promise.all([
-      loadResource({ kind: "task", id: t }),
-      loadResource({ kind: "taskRecurrence", id: t }),
-    ]);
-    if (!mountedRef.current) return;
-    const freshTask = asObject(freshTaskRes.value);
-    const freshRec = asObject(freshRecRes.value);
-    const latestRevision = asNumber(freshTask?.revision);
-    const latestRule = extractRecurrenceRuleObject(freshRec) ?? extractRecurrenceRuleObject(freshTask);
-    if (latestRevision === undefined && !latestRule) {
-      const loadFailure = freshTaskRes.failure ?? freshRecRes.failure ?? "Could not reload the latest schedule from the server.";
-      setRecurrenceConflict((prev) => (prev ? { ...prev, reloading: false } : prev));
-      setError(loadFailure);
+    const freshTaskRes = await loadResource({ kind: "task", id: t });
+    if (!mountedRef.current || seq !== snapshotRequestSeqRef.current) return;
+    if (freshTaskRes.failure !== undefined) {
+      const loadFailure =
+        freshTaskRes.failure || "Could not reload the latest task snapshot from the server.";
+      setRecurrenceConflict((prev) =>
+        prev
+          ? {
+              ...prev,
+              reloading: false,
+              snapshotUnavailable: true,
+              snapshotError: loadFailure,
+            }
+          : prev,
+      );
       return;
     }
-    setRecurrenceForm(recurrenceRuleToFormState(latestRule));
-    if (latestRevision !== undefined) {
-      setExpectedRevision(latestRevision);
+    const snap = extractTaskRecurrenceSnapshot(freshTaskRes.value, t);
+    if (!snap) {
+      const loadFailure =
+        "Could not reload a consistent task snapshot from the server (missing valid task revision or schedule).";
+      setRecurrenceConflict((prev) =>
+        prev
+          ? {
+              ...prev,
+              reloading: false,
+              snapshotUnavailable: true,
+              snapshotError: loadFailure,
+            }
+          : prev,
+      );
+      return;
     }
+    setRecurrenceSnapshot(snap);
+    setExpectedRevision(snap.revision);
+    setRecurrenceForm(recurrenceRuleToFormState(snap.rule));
+    setReason("");
     setRecurrenceConflict(null);
+    setRecurrenceSnapshotError(null);
     setError(null);
+    setRestoredDraft(false);
+    setStaleDraftNotice(null);
     pendingOpRef.current = null;
     userEditedRef.current = false;
     setDirty(false);
@@ -668,12 +755,24 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       return;
     }
     if (request.kind === "taskRecurrence") {
+      if (recurrenceSnapshotLoading || !recurrenceSnapshot) {
+        setError(
+          "Current task schedule snapshot is unavailable. Reload the latest schedule before publishing.",
+        );
+        return;
+      }
       if (recurrenceConflict) {
         setError("Reload the latest schedule before publishing so you do not overwrite a newer rule.");
         return;
       }
-      if (expectedRevision === undefined || !Number.isInteger(expectedRevision) || expectedRevision < 1) {
-        setError("Expected task revision is unavailable. Close and reopen the schedule editor.");
+      const snapshotRevision = recurrenceSnapshot.revision;
+      if (
+        expectedRevision === undefined ||
+        expectedRevision !== snapshotRevision ||
+        !Number.isInteger(snapshotRevision) ||
+        snapshotRevision < 1
+      ) {
+        setError("Expected task revision is unavailable. Reload the latest schedule before publishing.");
         return;
       }
       const built = buildRecurrenceChangeFromForm(recurrenceForm, reason);
@@ -685,7 +784,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       const mutation: Mutation = {
         kind: "taskChange",
         target: t,
-        revision: expectedRevision,
+        revision: snapshotRevision,
         body: built.body as unknown as JSONObject,
       };
       const refresh: ReadQuery[] = [
@@ -714,23 +813,42 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         if (isConflict) {
           pendingOpRef.current = null;
           setError(errMsg);
+          const seq = ++snapshotRequestSeqRef.current;
           setRecurrenceConflict({
             message: errMsg,
-            staleRevision: expectedRevision,
+            staleRevision: snapshotRevision,
             reloading: true,
           });
-          const [freshTaskRes, freshRecRes] = await Promise.all([
-            loadResource({ kind: "task", id: t }),
-            loadResource({ kind: "taskRecurrence", id: t }),
-          ]);
-          if (!mountedRef.current) return;
-          const freshTask = asObject(freshTaskRes.value);
-          const freshRec = asObject(freshRecRes.value);
+          const freshTaskRes = await loadResource({ kind: "task", id: t });
+          if (!mountedRef.current || seq !== snapshotRequestSeqRef.current) return;
+          if (freshTaskRes.failure !== undefined) {
+            setRecurrenceConflict({
+              message: errMsg,
+              staleRevision: snapshotRevision,
+              snapshotUnavailable: true,
+              snapshotError:
+                freshTaskRes.failure || "Could not load the latest task snapshot from the server.",
+              reloading: false,
+            });
+            return;
+          }
+          const latestSnap = extractTaskRecurrenceSnapshot(freshTaskRes.value, t);
+          if (!latestSnap) {
+            setRecurrenceConflict({
+              message: errMsg,
+              staleRevision: snapshotRevision,
+              snapshotUnavailable: true,
+              snapshotError: "Latest task snapshot is unavailable or missing a valid revision.",
+              reloading: false,
+            });
+            return;
+          }
           setRecurrenceConflict({
             message: errMsg,
-            staleRevision: expectedRevision,
-            serverRevision: asNumber(freshTask?.revision),
-            serverRule: extractRecurrenceRuleObject(freshRec) ?? extractRecurrenceRuleObject(freshTask),
+            staleRevision: snapshotRevision,
+            serverRevision: latestSnap.revision,
+            serverRule: latestSnap.rule,
+            snapshotUnavailable: false,
             reloading: false,
           });
           return;
@@ -772,6 +890,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       submittingRef.current = false;
     }
   };
+
+  const recurrenceControlsDisabled =
+    isRecurrenceEditor && (recurrenceSnapshotLoading || recurrenceSnapshot === null);
+  const recurrencePublishBlocked =
+    isRecurrenceEditor &&
+    (recurrenceControlsDisabled ||
+      expectedRevision === undefined ||
+      recurrenceConflict !== null);
 
   return (
     <div className="modal-backdrop" onClick={handleCancel}>
@@ -977,7 +1103,60 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {request.kind === "taskRecurrence" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              {asBool(init.reconcile_required) && (
+              {recurrenceSnapshotLoading && (
+                <div className="card" data-testid="recurrence-snapshot-loading">
+                  <div className="small muted">Loading latest task schedule snapshot...</div>
+                </div>
+              )}
+              {!recurrenceSnapshotLoading && recurrenceSnapshot === null && (
+                <div
+                  className="card"
+                  role="alert"
+                  data-testid="recurrence-snapshot-error"
+                  style={{ borderColor: "var(--orange)" }}
+                >
+                  <strong>Current schedule snapshot unavailable</strong>
+                  <p className="small muted" style={{ margin: "6px 0" }}>
+                    {recurrenceSnapshotError ??
+                      "Could not load a consistent task revision and recurring schedule from the server. Publishing is disabled until a valid snapshot is loaded."}
+                  </p>
+                  <div className="row wrap">
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() => void loadOpenRecurrenceSnapshot()}
+                    >
+                      Reload latest schedule
+                    </button>
+                  </div>
+                </div>
+              )}
+              {staleDraftNotice && (
+                <div
+                  className="card"
+                  role="status"
+                  data-testid="recurrence-stale-draft-notice"
+                  style={{ borderColor: "var(--orange)" }}
+                >
+                  <strong>Saved draft ignored</strong>
+                  <p className="small muted" style={{ margin: "6px 0" }}>
+                    {staleDraftNotice}
+                  </p>
+                  <div className="row wrap">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        void api.deleteDraft(draftKey).catch(() => {});
+                        setStaleDraftNotice(null);
+                      }}
+                    >
+                      Discard stale draft
+                    </button>
+                  </div>
+                </div>
+              )}
+              {recurrenceSnapshot?.reconcileRequired && (
                 <ErrorNotice message="This restored recurring template requires schedule reconciliation before replacing its rule." />
               )}
               {recurrenceConflict && (
@@ -998,7 +1177,12 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                   </p>
                   {recurrenceConflict.reloading ? (
                     <div className="small muted">Loading latest server schedule...</div>
-                  ) : recurrenceConflict.serverRule ? (
+                  ) : recurrenceConflict.snapshotUnavailable ? (
+                    <div className="small muted" style={{ marginBottom: 8 }}>
+                      {recurrenceConflict.snapshotError ??
+                        "Could not load a consistent task snapshot from the server. Retry reload before publishing."}
+                    </div>
+                  ) : recurrenceConflict.serverRevision !== undefined ? (
                     <div className="small" style={{ marginBottom: 8 }}>
                       <strong>Current server rule:</strong>{" "}
                       <span>{formatRecurrenceRuleSummary(recurrenceConflict.serverRule)}</span>
@@ -1016,6 +1200,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                   </div>
                 </div>
               )}
+
+              <fieldset
+                disabled={recurrenceControlsDisabled}
+                style={{ border: 0, padding: 0, margin: 0, display: "flex", flexDirection: "column", gap: 12 }}
+              >
 
               <div className="row" style={{ gap: 12 }}>
                 <div className="field-group" style={{ flex: 1 }}>
@@ -1260,6 +1449,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                   Paused
                 </label>
               </div>
+              </fieldset>
             </div>
           )}
 
@@ -1319,6 +1509,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
               <input
                 id="editor-reason"
                 className="input"
+                disabled={recurrenceControlsDisabled}
                 value={reason}
                 onChange={(e) => {
                   setReason(e.target.value);
@@ -1380,17 +1571,24 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           <button type="button" className="btn" onClick={handleCancel}>
             Cancel
           </button>
-          <button type="button" className="btn" onClick={() => void handleKeepDraftAndClose()}>
+          <button
+            type="button"
+            className="btn"
+            disabled={recurrenceControlsDisabled}
+            onClick={() => void handleKeepDraftAndClose()}
+          >
             Keep draft &amp; close
           </button>
           <button
             type="button"
             className="btn btn-primary"
-            disabled={!modeAllowed || writing || (request.kind === "taskRecurrence" && recurrenceConflict !== null)}
+            disabled={!modeAllowed || writing || recurrencePublishBlocked}
             title={
               request.kind === "taskRecurrence" && recurrenceConflict !== null
                 ? "Reload latest schedule before publishing"
-                : undefined
+                : recurrenceControlsDisabled
+                  ? "Current task schedule snapshot is unavailable"
+                  : undefined
             }
             onClick={() => void handleSubmit(false)}
           >

@@ -305,7 +305,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setResources((prev) => ({ ...prev, [key]: next }));
       return next;
     } catch (err) {
-      const failure = err instanceof Error ? err.message : String(err);
+      const failure = (err instanceof Error ? err.message : String(err)) || "Request failed.";
       let nextState: ResourceState = { loading: false, failure, warnings: [] };
       setResources((prev) => {
         nextState = {

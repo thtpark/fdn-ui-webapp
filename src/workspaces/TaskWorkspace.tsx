@@ -16,6 +16,7 @@ import {
 import type { JSONObject, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
+import { extractTaskRecurrenceSnapshot } from "@shared/recurrence";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, formatRelative, JSONInspector, StateBadge } from "../components/Common";
 import { EntityLinkButton } from "../components/EntityLink";
@@ -433,20 +434,23 @@ export const TaskWorkspace: React.FC = () => {
                       className="btn btn-sm"
                       disabled={!manualAvailable}
                       onClick={() => {
-                        const existingRule =
-                          asObject(recurrenceObj?.rule) ?? asObject(selectedTask.recurrence);
-                        const initialRecurrence: JSONObject = {};
-                        if (existingRule) initialRecurrence.recurrence = existingRule;
-                        if (recurrenceObj) initialRecurrence.recurrence_status = recurrenceObj;
-                        if (asBool(recurrenceObj?.reconcile_required)) {
-                          initialRecurrence.reconcile_required = true;
-                        }
+                        const detailRes = getResource({ kind: "task", id: tid });
+                        const detailSnapshot =
+                          detailRes.failure === undefined
+                            ? extractTaskRecurrenceSnapshot(detailRes.value, tid)
+                            : null;
                         openEditor({
                           kind: "taskRecurrence",
                           target: tid,
-                          revision: rev,
+                          revision: detailSnapshot?.revision,
                           contextTitle: asString(selectedTask.title),
-                          initial: initialRecurrence,
+                          initial: detailSnapshot
+                            ? {
+                                id: detailSnapshot.taskId,
+                                revision: detailSnapshot.revision,
+                                ...(detailSnapshot.rule ? { recurrence: detailSnapshot.rule } : {}),
+                              }
+                            : undefined,
                         });
                       }}
                     >

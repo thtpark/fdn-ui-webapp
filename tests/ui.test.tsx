@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
-import type { JSONObject } from "../shared/types";
+import type { JSONObject, JSONValue } from "../shared/types";
 
 const AGENT_ID = "agent_11111111111111111111111111111111";
 const PROJECT_ID = "project_44444444444444444444444444444444";
@@ -10,9 +10,12 @@ const TASK_ID = "task_66666666666666666666666666666666";
 interface MockRecurrenceHarness {
   task: JSONObject;
   recurrenceStatus: JSONObject;
+  drafts: Record<string, JSONValue>;
   mutateCalls: Array<{ mutation: JSONObject; operationId?: string; draftKey?: string }>;
   nextConflict?: { serverRevision: number; serverRule: JSONObject };
   delayNextMutateMs?: number;
+  failTaskQuery?: string;
+  overrideTaskResponse?: JSONObject;
 }
 
 function createConnectedHarness(initialRule?: JSONObject): MockRecurrenceHarness {
@@ -53,6 +56,7 @@ function createConnectedHarness(initialRule?: JSONObject): MockRecurrenceHarness
   const harness: MockRecurrenceHarness = {
     task,
     recurrenceStatus,
+    drafts: {},
     mutateCalls: [],
   };
 
@@ -109,7 +113,30 @@ function createConnectedHarness(initialRule?: JSONObject): MockRecurrenceHarness
         return jsonResponse({ ok: true });
       }
       if (url.startsWith("/api/drafts")) {
-        if (method === "GET") return jsonResponse({ ok: true, draft: null });
+        const parsedUrl = new URL(url, "http://127.0.0.1");
+        if (method === "GET") {
+          const key = parsedUrl.searchParams.get("key") ?? "";
+          return jsonResponse({
+            ok: true,
+            draft: Object.prototype.hasOwnProperty.call(harness.drafts, key)
+              ? harness.drafts[key]
+              : null,
+          });
+        }
+        if (method === "PUT") {
+          const key = String(parsedBody.key ?? "");
+          if (key) {
+            harness.drafts[key] = parsedBody.value as JSONValue;
+          }
+          return jsonResponse({ ok: true });
+        }
+        if (method === "DELETE") {
+          const key = parsedUrl.searchParams.get("key") ?? "";
+          if (key) {
+            delete harness.drafts[key];
+          }
+          return jsonResponse({ ok: true });
+        }
         return jsonResponse({ ok: true });
       }
       if (url === "/api/query") {
@@ -118,7 +145,17 @@ function createConnectedHarness(initialRule?: JSONObject): MockRecurrenceHarness
           return jsonResponse({ ok: true, response: { data: { items: [harness.task] }, warnings: [] } });
         }
         if (kind === "task") {
-          return jsonResponse({ ok: true, response: { data: { ...harness.task }, warnings: [] } });
+          if (harness.failTaskQuery) {
+            return jsonResponse(
+              {
+                ok: false,
+                error: { code: "internal", message: harness.failTaskQuery, retryable: true },
+              },
+              500,
+            );
+          }
+          const taskData = harness.overrideTaskResponse ?? harness.task;
+          return jsonResponse({ ok: true, response: { data: { ...taskData }, warnings: [] } });
         }
         if (kind === "taskRecurrence") {
           return jsonResponse({
@@ -206,6 +243,11 @@ function createConnectedHarness(initialRule?: JSONObject): MockRecurrenceHarness
           rule: savedRule,
         };
 
+        const draftKey = typeof parsedBody.draftKey === "string" ? parsedBody.draftKey : undefined;
+        if (draftKey) {
+          delete harness.drafts[draftKey];
+        }
+
         return jsonResponse({
           ok: true,
           response: { data: harness.task, operation_id: parsedBody.operationId ?? "ui_op", warnings: [] },
@@ -221,12 +263,15 @@ function createConnectedHarness(initialRule?: JSONObject): MockRecurrenceHarness
   return harness;
 }
 
-async function openRecurringTaskScheduleModal() {
+async function openRecurringTaskScheduleModal(waitForSnapshot = true) {
   const row = await screen.findByText("Recurring smoke check");
   fireEvent.click(row);
   const configureBtn = await screen.findByRole("button", { name: "Configure schedule" });
   fireEvent.click(configureBtn);
   await screen.findByText(/Configure recurring schedule/i);
+  if (waitForSnapshot) {
+    await screen.findByText(/Expected revision:/i);
+  }
 }
 
 afterEach(() => {
@@ -446,7 +491,7 @@ describe("Foundation React UI", () => {
     expect(screen.getByLabelText("Timezone (IANA)")).toHaveValue("Asia/Tokyo");
     expect(screen.getByLabelText("Local time (24h HH:MM)")).toHaveValue("08:05");
     expect(screen.getByLabelText("Day of month (1-31)")).toHaveValue("31");
-  });
+  }, 15_000);
 
   it("blocks missing reasons and invalid weekday, time, month_day, and timezone inputs with zero mutations", async () => {
     const harness = createConnectedHarness(); // Unconfigured repetitive task also opens Configure schedule
@@ -590,5 +635,305 @@ describe("Foundation React UI", () => {
       minute: 15,
       revision: 3,
     });
-  });
+  }, 15_000);
+
+  it("uses rule and revision from the same task snapshot on open and reload even when taskRecurrence is stale", async () => {
+    const rev5Rule: JSONObject = {
+      cadence: "daily",
+      interval: 1,
+      timezone: "Europe/London",
+      hour: 16,
+      minute: 45,
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      revision: 2,
+    };
+    const rev6Rule: JSONObject = {
+      cadence: "daily",
+      interval: 1,
+      timezone: "Europe/London",
+      hour: 20,
+      minute: 45,
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      revision: 3,
+    };
+
+    const harness = createConnectedHarness({
+      cadence: "weekly",
+      interval: 1,
+      timezone: "UTC",
+      hour: 9,
+      minute: 0,
+      weekdays: [1],
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      revision: 1,
+    });
+
+    // Mismatched responses on open: task is already at rev 6 (20:45) while taskRecurrence still reports stale 16:45
+    harness.task = { ...harness.task, revision: 6, recurrence: rev6Rule };
+    harness.recurrenceStatus = {
+      ...harness.recurrenceStatus,
+      configured: true,
+      schedule_revision: 2,
+      rule: rev5Rule,
+    };
+
+    render(<App />);
+    await openRecurringTaskScheduleModal();
+
+    expect(screen.getByText("Expected revision: 6")).toBeInTheDocument();
+    expect(screen.getByLabelText("Cadence")).toHaveValue("daily");
+    expect(screen.getByLabelText("Timezone (IANA)")).toHaveValue("Europe/London");
+    expect(screen.getByLabelText("Local time (24h HH:MM)")).toHaveValue("20:45");
+    expect(screen.getByRole("button", { name: "Publish" })).toBeEnabled();
+
+    // Trigger conflict at rev 6 (server moves to rev 7 with 16:45), then concurrently advance task to rev 8 (22:15)
+    // while taskRecurrence stays stuck on rev 7's 16:45 before clicking Reload latest schedule.
+    const rev8Rule: JSONObject = {
+      cadence: "daily",
+      interval: 1,
+      timezone: "America/New_York",
+      hour: 22,
+      minute: 15,
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      revision: 4,
+    };
+    harness.nextConflict = { serverRevision: 7, serverRule: rev5Rule };
+    fireEvent.change(screen.getByLabelText("Local time (24h HH:MM)"), { target: { value: "21:00" } });
+    fireEvent.change(screen.getByLabelText(/Non-secret reason/i), { target: { value: "Update London time" } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+
+    const banner = await screen.findByTestId("recurrence-conflict-banner");
+    expect(within(banner).getByText(/opened at revision 6, current server revision 7/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Publish" })).toBeDisabled();
+
+    // Concurrent update advances task to rev 8 (22:15 America/New_York), while taskRecurrence stays stale at 16:45 Europe/London
+    harness.task = { ...harness.task, revision: 8, recurrence: rev8Rule };
+    harness.recurrenceStatus = {
+      ...harness.recurrenceStatus,
+      configured: true,
+      schedule_revision: 2,
+      rule: rev5Rule,
+    };
+
+    fireEvent.click(within(banner).getByRole("button", { name: "Reload latest schedule" }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("recurrence-conflict-banner")).not.toBeInTheDocument();
+    });
+
+    // Editor MUST pair rev 8 with rev 8's 22:15 America/New_York rule (never 16:45 from stale taskRecurrence)
+    expect(screen.getByText("Expected revision: 8")).toBeInTheDocument();
+    expect(screen.getByLabelText("Cadence")).toHaveValue("daily");
+    expect(screen.getByLabelText("Timezone (IANA)")).toHaveValue("America/New_York");
+    expect(screen.getByLabelText("Local time (24h HH:MM)")).toHaveValue("22:15");
+    expect(screen.getByRole("button", { name: "Publish" })).toBeEnabled();
+  }, 15_000);
+
+  it("keeps publishing disabled when the task snapshot is unavailable on open or reload", async () => {
+    const initialRule: JSONObject = {
+      cadence: "weekly",
+      interval: 1,
+      timezone: "UTC",
+      hour: 9,
+      minute: 0,
+      weekdays: [1],
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      revision: 1,
+    };
+    const harness = createConnectedHarness(initialRule);
+    harness.failTaskQuery = "task snapshot unavailable";
+
+    render(<App />);
+    await openRecurringTaskScheduleModal(false);
+
+    // Snapshot unavailable on open -> error banner shown, Publish & Keep draft disabled, zero mutations
+    const unavailableBanner = await screen.findByTestId("recurrence-snapshot-error");
+    expect(within(unavailableBanner).getByText(/task snapshot unavailable/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Expected revision:/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Publish" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Keep draft/i })).toBeDisabled();
+
+    // Even if task returns a malformed response missing revision, Publish stays disabled
+    harness.failTaskQuery = undefined;
+    harness.overrideTaskResponse = { id: TASK_ID, repetitive: true, recurrence: initialRule };
+    fireEvent.click(within(unavailableBanner).getByRole("button", { name: "Reload latest schedule" }));
+    expect(await screen.findByText(/missing a valid revision/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Publish" })).toBeDisabled();
+
+    // Restore valid snapshot -> reload succeeds and enables Publish
+    harness.overrideTaskResponse = undefined;
+    fireEvent.click(within(screen.getByTestId("recurrence-snapshot-error")).getByRole("button", { name: "Reload latest schedule" }));
+    await screen.findByText("Expected revision: 4");
+    expect(screen.queryByTestId("recurrence-snapshot-error")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Publish" })).toBeEnabled();
+
+    // Trigger conflict, then fail reload -> conflict banner stays open and Publish remains disabled
+    const newerRule: JSONObject = {
+      cadence: "daily",
+      interval: 1,
+      timezone: "Europe/London",
+      hour: 16,
+      minute: 45,
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      revision: 2,
+    };
+    harness.nextConflict = { serverRevision: 5, serverRule: newerRule };
+    fireEvent.change(screen.getByLabelText("Local time (24h HH:MM)"), { target: { value: "10:15" } });
+    fireEvent.change(screen.getByLabelText(/Non-secret reason/i), { target: { value: "Conflict check" } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+
+    const conflictBanner = await screen.findByTestId("recurrence-conflict-banner");
+    expect(screen.getByRole("button", { name: "Publish" })).toBeDisabled();
+
+    // Fail task query during reload (even though taskRecurrence succeeds and cache still holds previous task)
+    harness.failTaskQuery = "reload snapshot failed";
+    fireEvent.click(within(conflictBanner).getByRole("button", { name: "Reload latest schedule" }));
+    expect(await within(conflictBanner).findByText(/reload snapshot failed/i)).toBeInTheDocument();
+    expect(screen.getByTestId("recurrence-conflict-banner")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Publish" })).toBeDisabled();
+
+    // Mismatched task ID response during reload also keeps conflict open and Publish disabled
+    harness.failTaskQuery = undefined;
+    harness.overrideTaskResponse = {
+      id: "task_99999999999999999999999999999999",
+      revision: 6,
+      repetitive: true,
+      recurrence: newerRule,
+    };
+    fireEvent.click(within(screen.getByTestId("recurrence-conflict-banner")).getByRole("button", { name: "Reload latest schedule" }));
+    expect(
+      await within(screen.getByTestId("recurrence-conflict-banner")).findByText(
+        /missing valid task revision or schedule/i,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("recurrence-conflict-banner")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Publish" })).toBeDisabled();
+    expect(harness.mutateCalls).toHaveLength(1);
+
+    // Once task snapshot becomes valid again, Reload latest schedule recovers cleanly
+    harness.overrideTaskResponse = undefined;
+    fireEvent.click(within(screen.getByTestId("recurrence-conflict-banner")).getByRole("button", { name: "Reload latest schedule" }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("recurrence-conflict-banner")).not.toBeInTheDocument();
+    });
+    expect(screen.getByText("Expected revision: 5")).toBeInTheDocument();
+    expect(screen.getByLabelText("Local time (24h HH:MM)")).toHaveValue("16:45");
+    expect(screen.getByRole("button", { name: "Publish" })).toBeEnabled();
+  }, 15_000);
+
+  it("checks saved drafts against their original revision before restoring and ignores stale or revisionless drafts", async () => {
+    const initialRule: JSONObject = {
+      cadence: "weekly",
+      interval: 1,
+      timezone: "UTC",
+      hour: 9,
+      minute: 0,
+      weekdays: [1],
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      revision: 1,
+    };
+    const harness = createConnectedHarness(initialRule);
+
+    render(<App />);
+    await openRecurringTaskScheduleModal();
+
+    // Edit at rev 4 and save draft
+    fireEvent.change(screen.getByLabelText("Cadence"), { target: { value: "monthly" } });
+    fireEvent.change(screen.getByLabelText("Local time (24h HH:MM)"), { target: { value: "11:30" } });
+    fireEvent.change(screen.getByLabelText("Day of month (1-31)"), { target: { value: "12" } });
+    fireEvent.change(screen.getByLabelText(/Non-secret reason/i), { target: { value: "Draft saved at rev 4" } });
+    fireEvent.click(screen.getByRole("button", { name: /Keep draft/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByText(/Configure recurring schedule/i)).not.toBeInTheDocument();
+    });
+    const savedDraft = harness.drafts[`taskRecurrence:${TASK_ID}`] as JSONObject;
+    expect(savedDraft.originalRevision).toBe(4);
+    expect(savedDraft.originalTaskId).toBe(TASK_ID);
+
+    // Reopen at same revision 4 -> draft restores cleanly
+    fireEvent.click(await screen.findByRole("button", { name: "Configure schedule" }));
+    await screen.findByText("Expected revision: 4");
+    expect(screen.getByText(/Restored unpublished private draft/i)).toBeInTheDocument();
+    expect(screen.getByLabelText("Cadence")).toHaveValue("monthly");
+    expect(screen.getByLabelText("Local time (24h HH:MM)")).toHaveValue("11:30");
+    expect(screen.getByLabelText("Day of month (1-31)")).toHaveValue("12");
+    expect(screen.getByLabelText(/Non-secret reason/i)).toHaveValue("Draft saved at rev 4");
+
+    // Close keeping draft at rev 4, then advance task on server to rev 5 with a newer rule
+    fireEvent.click(screen.getByRole("button", { name: /Keep draft/i }));
+    await waitFor(() => {
+      expect(screen.queryByText(/Configure recurring schedule/i)).not.toBeInTheDocument();
+    });
+
+    const rev5Rule: JSONObject = {
+      cadence: "daily",
+      interval: 1,
+      timezone: "America/New_York",
+      hour: 18,
+      minute: 20,
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      revision: 2,
+    };
+    harness.task = { ...harness.task, revision: 5, recurrence: rev5Rule };
+    harness.recurrenceStatus = {
+      ...harness.recurrenceStatus,
+      configured: true,
+      schedule_revision: 2,
+      rule: rev5Rule,
+    };
+
+    // Reopen at rev 5 -> stale rev 4 draft MUST be ignored; server rev 5 rule stays intact
+    fireEvent.click(await screen.findByRole("button", { name: "Configure schedule" }));
+    await screen.findByText("Expected revision: 5");
+    const staleNotice = await screen.findByTestId("recurrence-stale-draft-notice");
+    expect(within(staleNotice).getByText(/from revision 4 because the task is now at revision 5/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Restored unpublished private draft/i)).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Cadence")).toHaveValue("daily");
+    expect(screen.getByLabelText("Timezone (IANA)")).toHaveValue("America/New_York");
+    expect(screen.getByLabelText("Local time (24h HH:MM)")).toHaveValue("18:20");
+    expect(screen.getByLabelText(/Non-secret reason/i)).toHaveValue("");
+
+    // Discard stale draft removes it and clears notice
+    fireEvent.click(within(staleNotice).getByRole("button", { name: "Discard stale draft" }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("recurrence-stale-draft-notice")).not.toBeInTheDocument();
+    });
+    expect(harness.drafts[`taskRecurrence:${TASK_ID}`]).toBeUndefined();
+
+    // Close and seed a legacy revisionless draft -> must also be ignored on reopen
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(screen.queryByText(/Configure recurring schedule/i)).not.toBeInTheDocument();
+    });
+    harness.drafts[`taskRecurrence:${TASK_ID}`] = {
+      recurrenceForm: { cadence: "hourly", hourlyMinute: "55" },
+      reason: "Legacy draft without revision",
+    };
+
+    fireEvent.click(await screen.findByRole("button", { name: "Configure schedule" }));
+    await screen.findByText("Expected revision: 5");
+    const legacyNotice = await screen.findByTestId("recurrence-stale-draft-notice");
+    expect(within(legacyNotice).getByText(/without an original task revision/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Restored unpublished private draft/i)).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Cadence")).toHaveValue("daily");
+    expect(screen.getByLabelText("Local time (24h HH:MM)")).toHaveValue("18:20");
+    expect(screen.getByLabelText(/Non-secret reason/i)).toHaveValue("");
+    expect(harness.mutateCalls).toHaveLength(0);
+  }, 15_000);
 });

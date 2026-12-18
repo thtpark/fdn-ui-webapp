@@ -364,6 +364,159 @@ export function parseUtcTimestampInput(
   return { ok: true, value: seconds };
 }
 
+export interface TaskRecurrenceSnapshot {
+  taskId: string;
+  revision: number;
+  rule?: JSONObject;
+  reconcileRequired: boolean;
+}
+
+export type RecurrenceDraftEvaluation =
+  | { status: "none" }
+  | {
+      status: "restore";
+      originalRevision: number;
+      form: Partial<RecurrenceFormState>;
+      reason?: string;
+    }
+  | {
+      status: "stale";
+      draftRevision?: number;
+      currentRevision: number;
+      message: string;
+    };
+
+export function extractTaskRecurrenceSnapshot(
+  source: JSONValue | undefined,
+  expectedTaskId?: string,
+): TaskRecurrenceSnapshot | null {
+  const obj = asObject(source);
+  if (!obj) return null;
+
+  const taskId = asString(obj.id);
+  if (!taskId) return null;
+  if (expectedTaskId && taskId !== expectedTaskId) return null;
+
+  const revision = asNumber(obj.revision);
+  if (revision === undefined || !Number.isInteger(revision) || revision < 1) {
+    return null;
+  }
+
+  let rule: JSONObject | undefined;
+  if (obj.recurrence !== undefined && obj.recurrence !== null) {
+    const ruleObj = asObject(obj.recurrence);
+    if (!ruleObj) return null;
+    const cadence = asString(ruleObj.cadence);
+    if (cadence !== "hourly" && cadence !== "daily" && cadence !== "weekly" && cadence !== "monthly") {
+      return null;
+    }
+    rule = ruleObj;
+  }
+
+  return {
+    taskId,
+    revision,
+    rule,
+    reconcileRequired: asBool(rule?.reconcile_required) ?? false,
+  };
+}
+
+export function parseRecurrenceDraftForm(
+  raw: JSONValue | undefined,
+): Partial<RecurrenceFormState> | undefined {
+  const draftForm = asObject(raw);
+  if (!draftForm) return undefined;
+  const parsed: Partial<RecurrenceFormState> = {};
+  const cad = asString(draftForm.cadence);
+  if (cad === "hourly" || cad === "daily" || cad === "weekly" || cad === "monthly") {
+    parsed.cadence = cad;
+  }
+  const interval = asString(draftForm.interval);
+  if (interval !== undefined) parsed.interval = interval;
+  const timezone = asString(draftForm.timezone);
+  if (timezone !== undefined) parsed.timezone = timezone;
+  const localTime = asString(draftForm.localTime);
+  if (localTime !== undefined) parsed.localTime = localTime;
+  const hourlyMinute = asString(draftForm.hourlyMinute);
+  if (hourlyMinute !== undefined) parsed.hourlyMinute = hourlyMinute;
+  const weekdaysText = asString(draftForm.weekdaysText);
+  if (weekdaysText !== undefined) parsed.weekdaysText = weekdaysText;
+  const monthDay = asString(draftForm.monthDay);
+  if (monthDay !== undefined) parsed.monthDay = monthDay;
+  const firstEligibleAt = asString(draftForm.firstEligibleAt);
+  if (firstEligibleAt !== undefined) parsed.firstEligibleAt = firstEligibleAt;
+  const untilAt = asString(draftForm.untilAt);
+  if (untilAt !== undefined) parsed.untilAt = untilAt;
+  const effectiveFromAt = asNumber(draftForm.effectiveFromAt);
+  if (effectiveFromAt !== undefined && Number.isInteger(effectiveFromAt) && effectiveFromAt > 0) {
+    parsed.effectiveFromAt = effectiveFromAt;
+  }
+  const missed = asString(draftForm.missedPolicy);
+  if (missed === "catch-up" || missed === "skip") {
+    parsed.missedPolicy = missed;
+  }
+  const maxCatchUp = asString(draftForm.maxCatchUp);
+  if (maxCatchUp !== undefined) parsed.maxCatchUp = maxCatchUp;
+  const inheritReadiness = asBool(draftForm.inheritReadiness);
+  if (inheritReadiness !== undefined) parsed.inheritReadiness = inheritReadiness;
+  const requirePriorTerminal = asBool(draftForm.requirePriorTerminal);
+  if (requirePriorTerminal !== undefined) parsed.requirePriorTerminal = requirePriorTerminal;
+  const paused = asBool(draftForm.paused);
+  if (paused !== undefined) parsed.paused = paused;
+  return Object.keys(parsed).length > 0 ? parsed : undefined;
+}
+
+export function evaluateRecurrenceDraft(
+  rawDraft: JSONValue | null | undefined,
+  currentRevision: number,
+  currentTaskId?: string,
+): RecurrenceDraftEvaluation {
+  const d = asObject(rawDraft ?? undefined);
+  if (!d) return { status: "none" };
+
+  const form = parseRecurrenceDraftForm(d.recurrenceForm);
+  const reason = asString(d.reason);
+  const hasDraftPayload = form !== undefined || (reason !== undefined && reason.length > 0);
+  if (!hasDraftPayload) return { status: "none" };
+
+  const draftTaskId = asString(d.originalTaskId);
+  if (draftTaskId !== undefined && currentTaskId && draftTaskId !== currentTaskId) {
+    return {
+      status: "stale",
+      currentRevision,
+      message: `Ignored saved schedule draft from a different task so the current schedule (revision ${currentRevision}) is not overwritten.`,
+    };
+  }
+
+  const rawRev = asNumber(d.originalRevision);
+  const draftRevision =
+    rawRev !== undefined && Number.isInteger(rawRev) && rawRev >= 1 ? rawRev : undefined;
+
+  if (draftRevision === undefined) {
+    return {
+      status: "stale",
+      currentRevision,
+      message: `Ignored saved schedule draft without an original task revision so the current schedule (revision ${currentRevision}) is not overwritten.`,
+    };
+  }
+
+  if (draftRevision !== currentRevision) {
+    return {
+      status: "stale",
+      draftRevision,
+      currentRevision,
+      message: `Ignored saved schedule draft from revision ${draftRevision} because the task is now at revision ${currentRevision}.`,
+    };
+  }
+
+  return {
+    status: "restore",
+    originalRevision: draftRevision,
+    form: form ?? {},
+    reason,
+  };
+}
+
 export function extractRecurrenceRuleObject(source: JSONValue | undefined): JSONObject | undefined {
   const obj = asObject(source);
   if (!obj) return undefined;

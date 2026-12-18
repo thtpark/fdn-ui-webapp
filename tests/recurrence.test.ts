@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { buildGlobalArgs, buildMutationArguments } from "../shared/commands";
 import {
   buildRecurrenceChangeFromForm,
+  evaluateRecurrenceDraft,
+  extractTaskRecurrenceSnapshot,
   formatRecurrenceRuleSummary,
   isRecurrenceTaskChangePayload,
   parseRecurrenceMinuteInput,
@@ -355,5 +357,134 @@ describe("Typed recurring schedule contract and validation", () => {
         revision: 5,
       }),
     ).toContain("Weekly (every 2 weeks on Mon, Thu at 14:30 America/New_York)");
+  });
+
+  it("extracts rule and revision from a single task snapshot and rejects invalid or mismatched snapshots", () => {
+    const taskId = "task_66666666666666666666666666666666";
+    const rule: JSONObject = {
+      cadence: "daily",
+      interval: 1,
+      timezone: "Europe/London",
+      hour: 20,
+      minute: 45,
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      revision: 3,
+      reconcile_required: true,
+    };
+
+    // Valid configured task snapshot
+    expect(
+      extractTaskRecurrenceSnapshot({ id: taskId, revision: 6, repetitive: true, recurrence: rule }, taskId),
+    ).toEqual({
+      taskId,
+      revision: 6,
+      rule,
+      reconcileRequired: true,
+    });
+
+    // Valid unconfigured repetitive task snapshot
+    expect(extractTaskRecurrenceSnapshot({ id: taskId, revision: 2, repetitive: true }, taskId)).toEqual({
+      taskId,
+      revision: 2,
+      rule: undefined,
+      reconcileRequired: false,
+    });
+
+    // Rejects RecurrenceStatus object (no task id/revision)
+    expect(
+      extractTaskRecurrenceSnapshot(
+        { task_id: taskId, configured: true, schedule_revision: 3, rule },
+        taskId,
+      ),
+    ).toBeNull();
+
+    // Rejects missing/invalid revision, mismatched task ID, and malformed recurrence
+    expect(extractTaskRecurrenceSnapshot({ id: taskId, recurrence: rule }, taskId)).toBeNull();
+    expect(extractTaskRecurrenceSnapshot({ id: taskId, revision: 0, recurrence: rule }, taskId)).toBeNull();
+    expect(extractTaskRecurrenceSnapshot({ id: taskId, revision: 1.5, recurrence: rule }, taskId)).toBeNull();
+    expect(
+      extractTaskRecurrenceSnapshot(
+        { id: "task_99999999999999999999999999999999", revision: 6, recurrence: rule },
+        taskId,
+      ),
+    ).toBeNull();
+    expect(
+      extractTaskRecurrenceSnapshot({ id: taskId, revision: 6, recurrence: "invalid" }, taskId),
+    ).toBeNull();
+    expect(
+      extractTaskRecurrenceSnapshot({ id: taskId, revision: 6, recurrence: { cadence: "yearly" } }, taskId),
+    ).toBeNull();
+  });
+
+  it("checks saved recurrence drafts against their original revision before restoring", () => {
+    const taskId = "task_66666666666666666666666666666666";
+
+    expect(evaluateRecurrenceDraft(null, 4, taskId)).toEqual({ status: "none" });
+    expect(evaluateRecurrenceDraft({}, 4, taskId)).toEqual({ status: "none" });
+
+    // Matching revision restores cleanly
+    expect(
+      evaluateRecurrenceDraft(
+        {
+          originalRevision: 4,
+          originalTaskId: taskId,
+          recurrenceForm: { cadence: "monthly", monthDay: "12", localTime: "11:30" },
+          reason: "Draft at rev 4",
+        },
+        4,
+        taskId,
+      ),
+    ).toEqual({
+      status: "restore",
+      originalRevision: 4,
+      form: { cadence: "monthly", monthDay: "12", localTime: "11:30" },
+      reason: "Draft at rev 4",
+    });
+
+    // Older revision is marked stale and never restored
+    const staleRev = evaluateRecurrenceDraft(
+      {
+        originalRevision: 4,
+        originalTaskId: taskId,
+        recurrenceForm: { cadence: "monthly", monthDay: "12" },
+        reason: "Stale draft",
+      },
+      5,
+      taskId,
+    );
+    expect(staleRev.status).toBe("stale");
+    if (staleRev.status === "stale") {
+      expect(staleRev.draftRevision).toBe(4);
+      expect(staleRev.currentRevision).toBe(5);
+    }
+
+    // Legacy draft without originalRevision is rejected as stale
+    const missingRev = evaluateRecurrenceDraft(
+      {
+        recurrenceForm: { cadence: "hourly", hourlyMinute: "55" },
+        reason: "Legacy draft",
+      },
+      5,
+      taskId,
+    );
+    expect(missingRev.status).toBe("stale");
+    if (missingRev.status === "stale") {
+      expect(missingRev.draftRevision).toBeUndefined();
+      expect(missingRev.currentRevision).toBe(5);
+    }
+
+    // Mismatched task ID is rejected as stale
+    const wrongTask = evaluateRecurrenceDraft(
+      {
+        originalRevision: 5,
+        originalTaskId: "task_99999999999999999999999999999999",
+        recurrenceForm: { cadence: "daily" },
+      },
+      5,
+      taskId,
+    );
+    expect(wrongTask.status).toBe("stale");
   });
 });

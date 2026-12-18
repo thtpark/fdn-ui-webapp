@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
+import {
+  buildGlobalArgs,
+  buildMutationArguments,
+  buildReadArguments,
+  buildTaskVerifyPayload,
+  queryKey,
+  validateTaskVerifyBody,
+} from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
 import { checkWritePolicy } from "../shared/writePolicy";
@@ -198,5 +205,133 @@ describe("CLI commands, policies, and entity references", () => {
     expect(entities).toHaveLength(2);
     expect(entities[0].ref.kind).toBe("agent");
     expect(entities[1].ref.kind).toBe("task");
+  });
+
+  it("builds and strictly validates typed task verify payloads for accept and rework", () => {
+    const acceptPayload = buildTaskVerifyPayload({
+      decision: "accept",
+      specGeneration: 2,
+      resultGeneration: 1,
+      reason: "  Checks passed independently.  ",
+    });
+    expect(acceptPayload).toEqual({
+      kind: "verify",
+      spec_generation: 2,
+      result_generation: 1,
+      decision: "accept",
+      reason: "Checks passed independently.",
+    });
+    expect(Object.keys(acceptPayload).sort()).toEqual([
+      "decision",
+      "kind",
+      "reason",
+      "result_generation",
+      "spec_generation",
+    ]);
+
+    const reworkPayload = buildTaskVerifyPayload({
+      decision: "rework",
+      specGeneration: 3,
+      resultGeneration: 2,
+      reason: "Please cover stale conflict handling.",
+    });
+    expect(reworkPayload).toEqual({
+      kind: "verify",
+      spec_generation: 3,
+      result_generation: 2,
+      decision: "rework",
+      reason: "Please cover stale conflict handling.",
+    });
+
+    expect(
+      buildMutationArguments({
+        kind: "taskChange",
+        target: "task_55555555555555555555555555555555",
+        revision: 5,
+        body: { ...acceptPayload },
+      }),
+    ).toEqual({
+      args: ["task", "change", "task_55555555555555555555555555555555", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(
+      buildMutationArguments({
+        kind: "taskChange",
+        target: "task_55555555555555555555555555555555",
+        revision: 5,
+        body: { ...reworkPayload },
+      }),
+    ).toEqual({
+      args: ["task", "change", "task_55555555555555555555555555555555", "--input", "-"],
+      usesStdin: true,
+    });
+
+    // Rejects unsupported legacy fields and unknown keys
+    expect(() =>
+      buildMutationArguments({
+        kind: "taskChange",
+        target: "task_55555555555555555555555555555555",
+        revision: 5,
+        body: { status: "done", verified: true, verification_note: "looks good" },
+      }),
+    ).toThrow(/kind 'verify'|not supported/i);
+
+    expect(() =>
+      validateTaskVerifyBody({
+        kind: "verify",
+        spec_generation: 2,
+        result_generation: 1,
+        decision: "accept",
+        reason: "ok",
+        verified: true,
+      }),
+    ).toThrow(/not supported/i);
+
+    // Rejects missing/zero generations, invalid decision, blank or NUL reason
+    expect(() =>
+      validateTaskVerifyBody({
+        kind: "verify",
+        spec_generation: 0,
+        result_generation: 1,
+        decision: "accept",
+        reason: "ok",
+      }),
+    ).toThrow(/generation/i);
+    expect(() =>
+      validateTaskVerifyBody({
+        kind: "verify",
+        spec_generation: 2,
+        result_generation: 0,
+        decision: "rework",
+        reason: "needs fix",
+      }),
+    ).toThrow(/generation/i);
+    expect(() =>
+      validateTaskVerifyBody({
+        kind: "verify",
+        spec_generation: 2,
+        result_generation: 1,
+        decision: "approve",
+        reason: "ok",
+      }),
+    ).toThrow(/accept or rework/i);
+    expect(() =>
+      validateTaskVerifyBody({
+        kind: "verify",
+        spec_generation: 2,
+        result_generation: 1,
+        decision: "rework",
+        reason: "   ",
+      }),
+    ).toThrow(/reason is required/i);
+    expect(() =>
+      validateTaskVerifyBody({
+        kind: "verify",
+        spec_generation: 2,
+        result_generation: 1,
+        decision: "accept",
+        reason: "bad\0reason",
+      }),
+    ).toThrow(/NUL byte|too long/i);
   });
 });

@@ -27,7 +27,7 @@ import {
 } from "@shared/navigation";
 import { parseEntityId, type EntityReference } from "@shared/entityReference";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
-import { api, connectEventSocket } from "../api/client";
+import { api, ApiError, connectEventSocket } from "../api/client";
 
 declare global {
   interface Window {
@@ -102,7 +102,13 @@ export interface AppContextValue {
   executeMutation: (
     mutation: Mutation,
     opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-  ) => Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }>;
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    errorCode?: string;
+    operationId?: string;
+    result?: JSONValue;
+  }>;
   acknowledgeRoomRead: (roomId: string, upToMessageId?: string) => Promise<void>;
   proposals: ProposalRecord[];
   refreshProposals: () => Promise<void>;
@@ -383,6 +389,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       { kind: "work" },
       { kind: "inbox", limit: 50 },
     ];
+    const taskId = currentRouteRef.current.taskId;
+    if (taskId) {
+      coreQueries.push(
+        { kind: "task", id: taskId },
+        { kind: "taskHistory", id: taskId },
+        { kind: "runs", id: taskId },
+      );
+    }
     await Promise.all(coreQueries.map((q) => loadResource(q)));
     void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
     await refreshProposals();
@@ -455,7 +469,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (
       mutation: Mutation,
       opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-    ): Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }> => {
+    ): Promise<{
+      ok: boolean;
+      error?: string;
+      errorCode?: string;
+      operationId?: string;
+      result?: JSONValue;
+    }> => {
       setWriting(true);
       try {
         const res = await api.mutate({
@@ -477,9 +497,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        const errorCode = err instanceof ApiError ? err.code : undefined;
         setNotice(msg);
         await refreshProposals();
-        return { ok: false, error: msg };
+        return { ok: false, error: msg, errorCode };
       } finally {
         setWriting(false);
       }

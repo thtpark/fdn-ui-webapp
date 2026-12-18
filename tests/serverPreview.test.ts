@@ -85,4 +85,118 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(conflict.data.ok).toBe(false);
     expect(conflict.data.error.code).toBe("conflict");
   });
+
+  it("enforces typed readiness approval, preserves non-completed status, and rejects stale/invalid approvals", async () => {
+    const initial = await post<{
+      ok: boolean;
+      response: { data: { id: string; status: string; revision: number; spec_generation: number; readiness?: unknown } };
+    }>("/api/query", { kind: "task", id: PREVIEW_IDS.taskBrief });
+    expect(initial.status).toBe(200);
+    const rev1 = initial.data.response.data.revision;
+    const spec1 = initial.data.response.data.spec_generation;
+    expect(initial.data.response.data.status).toBe("todo");
+    expect(initial.data.response.data.readiness).toBeUndefined();
+
+    // Reject legacy status/approved payload
+    const legacy = await post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+      mutation: {
+        kind: "taskChange",
+        target: PREVIEW_IDS.taskBrief,
+        revision: rev1,
+        body: { kind: "approve", spec_generation: spec1, reason: "ok", status: "todo", approved: true },
+      },
+      operationId: "ui_test_approve_legacy",
+    });
+    expect(legacy.status).toBe(400);
+    expect(legacy.data.error.code).toBe("invalid");
+
+    // Reject empty reason
+    const emptyReason = await post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+      mutation: {
+        kind: "taskChange",
+        target: PREVIEW_IDS.taskBrief,
+        revision: rev1,
+        body: { kind: "approve", spec_generation: spec1, reason: "   " },
+      },
+      operationId: "ui_test_approve_blank_reason",
+    });
+    expect(emptyReason.status).toBe(400);
+    expect(emptyReason.data.error.code).toBe("invalid");
+
+    // Reject mismatched spec_generation
+    const staleSpec = await post<{ ok: boolean; error: { code: string; message: string } }>(
+      "/api/mutate",
+      {
+        mutation: {
+          kind: "taskChange",
+          target: PREVIEW_IDS.taskBrief,
+          revision: rev1,
+          body: { kind: "approve", spec_generation: spec1 + 5, reason: "Stale spec check" },
+        },
+        operationId: "ui_test_approve_stale_spec",
+      },
+    );
+    expect(staleSpec.status).toBe(400);
+    expect(staleSpec.data.error.code).toBe("conflict");
+
+    // Valid typed readiness approval succeeds and keeps status as todo (not completed/done)
+    const approved = await post<{
+      ok: boolean;
+      response: {
+        data: {
+          status: string;
+          revision: number;
+          spec_generation: number;
+          readiness?: { actor_id: string; spec_generation: number; operation_id: string };
+          result?: unknown;
+        };
+      };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "taskChange",
+        target: PREVIEW_IDS.taskBrief,
+        revision: rev1,
+        body: { kind: "approve", spec_generation: spec1, reason: "Clear packaging criteria" },
+      },
+      operationId: "ui_test_approve_valid",
+    });
+    expect(approved.status).toBe(200);
+    expect(approved.data.response.data.status).toBe("todo");
+    expect(approved.data.response.data.result).toBeUndefined();
+    expect(approved.data.response.data.readiness).toMatchObject({
+      actor_id: PREVIEW_IDS.mira,
+      spec_generation: spec1,
+      operation_id: "ui_test_approve_valid",
+    });
+
+    // Editing spec invalidates readiness and bumps spec_generation, rejecting stale approval
+    const rev2 = approved.data.response.data.revision;
+    const edited = await post<{
+      ok: boolean;
+      response: { data: { revision: number; spec_generation: number; readiness?: unknown } };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "taskChange",
+        target: PREVIEW_IDS.taskBrief,
+        revision: rev2,
+        body: { kind: "edit", description: "Updated scope after review.", reason: "Clarify scope" },
+      },
+      operationId: "ui_test_edit_after_approve",
+    });
+    expect(edited.status).toBe(200);
+    expect(edited.data.response.data.spec_generation).toBe(spec1 + 1);
+    expect(edited.data.response.data.readiness).toBeUndefined();
+
+    const staleAfterEdit = await post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+      mutation: {
+        kind: "taskChange",
+        target: PREVIEW_IDS.taskBrief,
+        revision: rev2,
+        body: { kind: "approve", spec_generation: spec1, reason: "Approving old spec" },
+      },
+      operationId: "ui_test_approve_after_edit_stale",
+    });
+    expect(staleAfterEdit.status).toBe(400);
+    expect(staleAfterEdit.data.error.code).toBe("conflict");
+  });
 });

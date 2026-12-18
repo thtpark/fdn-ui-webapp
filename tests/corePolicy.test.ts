@@ -3,7 +3,13 @@ import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey }
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
 import { checkWritePolicy } from "../shared/writePolicy";
-import type { AgentSnapshot } from "../shared/types";
+import {
+  buildTaskApproveBody,
+  evaluateTaskReadinessApproval,
+  isStaleSpecConflict,
+  validateTaskApproveReason,
+} from "../shared/taskApproval";
+import type { AgentSnapshot, JSONObject } from "../shared/types";
 
 describe("CLI commands, policies, and entity references", () => {
   it("builds exact read and mutation CLI arguments", () => {
@@ -198,5 +204,175 @@ describe("CLI commands, policies, and entity references", () => {
     expect(entities).toHaveLength(2);
     expect(entities[0].ref.kind).toBe("agent");
     expect(entities[1].ref.kind).toBe("task");
+  });
+
+  it("builds typed readiness approval payloads and enforces reviewer eligibility", () => {
+    const body = buildTaskApproveBody(2, "  Clear scope and verifiable criteria.  ");
+    expect(body).toEqual({
+      kind: "approve",
+      spec_generation: 2,
+      reason: "Clear scope and verifiable criteria.",
+    });
+    expect("status" in body).toBe(false);
+    expect("approved" in body).toBe(false);
+
+    expect(() => buildTaskApproveBody(0, "valid")).toThrow();
+    expect(() => buildTaskApproveBody(1, "   ")).toThrow();
+    expect(validateTaskApproveReason("has\0nul").ok).toBe(false);
+    expect(validateTaskApproveReason("x".repeat(8193)).ok).toBe(false);
+    expect(isStaleSpecConflict("conflict", "specification changed")).toBe(true);
+    expect(isStaleSpecConflict(undefined, "revision changed; read current state")).toBe(true);
+    expect(isStaleSpecConflict("permission-denied", "denied")).toBe(false);
+
+    expect(
+      buildMutationArguments({
+        kind: "taskChange",
+        target: "task_55555555555555555555555555555555",
+        revision: 4,
+        body,
+      }),
+    ).toEqual({
+      args: ["task", "change", "task_55555555555555555555555555555555", "--input", "-"],
+      usesStdin: true,
+    });
+
+    const founder: AgentSnapshot = {
+      raw: { id: "agent_founder", active: true, founder: true },
+      id: "agent_founder",
+      name: "Founder",
+      mode: "manual",
+      revision: 1,
+      founder: true,
+      active: true,
+    };
+    const delegate: AgentSnapshot = {
+      raw: { id: "agent_delegate", active: true, founder: false },
+      id: "agent_delegate",
+      name: "Delegate",
+      mode: "manual",
+      revision: 1,
+      founder: false,
+      active: true,
+    };
+    const worker: AgentSnapshot = {
+      raw: { id: "agent_worker", active: true, founder: false },
+      id: "agent_worker",
+      name: "Worker",
+      mode: "manual",
+      revision: 1,
+      founder: false,
+      active: true,
+    };
+    const project: JSONObject = {
+      id: "project_demo",
+      name: "Demo",
+      delegates: ["agent_delegate"],
+      epoch: 2,
+      archived: false,
+    };
+    const baseTask: JSONObject = {
+      id: "task_1",
+      project_id: "project_demo",
+      title: "Ready spec",
+      description: "Implement readiness approval.",
+      acceptance_criteria: "Verify reload and stale rejection.",
+      status: "todo",
+      assignee_id: "agent_worker",
+      created_by: "agent_delegate",
+      revision: 3,
+      spec_generation: 2,
+      policy: {
+        required_actors: [],
+        independent_readiness: false,
+        independent_verification: false,
+      },
+    };
+
+    expect(evaluateTaskReadinessApproval(founder, project, baseTask)).toMatchObject({
+      authorized: true,
+      eligibleToDisplay: true,
+      canApproveNow: true,
+      alreadyApproved: false,
+    });
+    expect(evaluateTaskReadinessApproval(delegate, project, baseTask)).toMatchObject({
+      authorized: true,
+      eligibleToDisplay: true,
+      canApproveNow: true,
+    });
+    expect(evaluateTaskReadinessApproval(worker, project, baseTask)).toMatchObject({
+      authorized: false,
+      eligibleToDisplay: false,
+      canApproveNow: false,
+    });
+
+    // Independent readiness blocks assignee even if they are Founder/delegate
+    const independentTask: JSONObject = {
+      ...baseTask,
+      assignee_id: "agent_delegate",
+      policy: { required_actors: [], independent_readiness: true, independent_verification: true },
+    };
+    expect(evaluateTaskReadinessApproval(delegate, project, independentTask)).toMatchObject({
+      authorized: false,
+      eligibleToDisplay: false,
+    });
+    expect(evaluateTaskReadinessApproval(founder, project, independentTask)).toMatchObject({
+      authorized: true,
+      eligibleToDisplay: true,
+      canApproveNow: true,
+    });
+
+    // Required actors narrows eligibility
+    const namedPolicyTask: JSONObject = {
+      ...baseTask,
+      policy: {
+        required_actors: ["agent_founder"],
+        independent_readiness: false,
+        independent_verification: false,
+      },
+    };
+    expect(evaluateTaskReadinessApproval(delegate, project, namedPolicyTask).authorized).toBe(false);
+    expect(evaluateTaskReadinessApproval(founder, project, namedPolicyTask).authorized).toBe(true);
+
+    // Own Adhoc task can be approved by creator/assignee
+    const adhocProject: JSONObject = { id: "project_adhoc", delegates: [], epoch: 1, archived: false };
+    const ownAdhocTask: JSONObject = {
+      ...baseTask,
+      project_id: "project_adhoc",
+      created_by: "agent_worker",
+      assignee_id: "agent_worker",
+    };
+    expect(evaluateTaskReadinessApproval(worker, adhocProject, ownAdhocTask).canApproveNow).toBe(true);
+
+    // Missing prerequisites keep Approve visible to authorized reviewer but disabled
+    const unassignedTask: JSONObject = { ...baseTask, assignee_id: "" };
+    expect(evaluateTaskReadinessApproval(delegate, project, unassignedTask)).toMatchObject({
+      authorized: true,
+      eligibleToDisplay: true,
+      canApproveNow: false,
+    });
+
+    // Current readiness marks alreadyApproved and hides redundant Approve; epoch mismatch marks stale
+    const approvedTask: JSONObject = {
+      ...baseTask,
+      readiness: { actor_id: "agent_delegate", spec_generation: 2, project_epoch: 2, at: 1700000000 },
+    };
+    expect(evaluateTaskReadinessApproval(founder, project, approvedTask)).toMatchObject({
+      authorized: true,
+      eligibleToDisplay: false,
+      alreadyApproved: true,
+      readiness: { status: "approved", specGeneration: 2 },
+    });
+    const staleEpochProject: JSONObject = { ...project, epoch: 3 };
+    expect(evaluateTaskReadinessApproval(founder, staleEpochProject, approvedTask)).toMatchObject({
+      authorized: true,
+      eligibleToDisplay: true,
+      canApproveNow: true,
+      alreadyApproved: false,
+      readiness: { status: "stale" },
+    });
+
+    // Completed and done tasks do not expose readiness Approve
+    expect(evaluateTaskReadinessApproval(founder, project, { ...baseTask, status: "completed" }).eligibleToDisplay).toBe(false);
+    expect(evaluateTaskReadinessApproval(founder, project, { ...baseTask, status: "done" }).eligibleToDisplay).toBe(false);
   });
 });

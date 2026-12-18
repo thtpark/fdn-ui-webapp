@@ -1,12 +1,23 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
-import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
+import type { EditorRequest, JSONObject, Mutation, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import {
+  buildKnowledgePutPayload,
+  isKnowledgeKind,
+  parseKnowledgeId,
+  type KnowledgeKind,
+} from "@shared/knowledge";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
 
 function editorTitle(req: EditorRequest): string {
+  if (req.kind === "knowledgeEdit") {
+    const isExisting = Boolean(req.target || (asNumber(req.initial?.revision) ?? 0) > 0);
+    const base = isExisting ? "Edit private knowledge" : "New private knowledge";
+    return req.contextTitle ? `${base} · ${req.contextTitle}` : base;
+  }
   const titles: Record<EditorRequest["kind"], string> = {
     taskCreate: "New task",
     taskEdit: "Edit task details",
@@ -60,8 +71,23 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
   const init = request.initial ?? {};
   const draftKey = request.draftKey ?? `${request.kind}:${request.target ?? "new"}`;
+  const isKnowledgeEdit = request.kind === "knowledgeEdit";
+  const parsedKnowledgeTarget = isKnowledgeEdit ? parseKnowledgeId(request.target) : null;
+  const isEditingExistingKnowledge =
+    isKnowledgeEdit && Boolean(request.target || (asNumber(init.revision) ?? 0) > 0);
+  const initialKnowledgeKind: KnowledgeKind = isKnowledgeKind(init.kind)
+    ? init.kind
+    : parsedKnowledgeTarget?.kind ?? "memory";
+  const initialKnowledgeName = asString(init.name) ?? parsedKnowledgeTarget?.name ?? "";
+  const initialKnowledgeRevision = isEditingExistingKnowledge
+    ? (request.revision ?? asNumber(init.revision) ?? 0)
+    : 0;
+  const initialArchived = asBool(init.archived) ?? false;
+  const initialKnowledgeSelected = initialArchived ? false : (asBool(init.selected) ?? false);
 
-  const [title, setTitle] = useState(asString(init.title) ?? asString(init.name) ?? "");
+  const [title, setTitle] = useState(
+    isKnowledgeEdit ? initialKnowledgeName : (asString(init.title) ?? asString(init.name) ?? ""),
+  );
   const [body, setBody] = useState(
     asString(init.description) ?? asString(init.body) ?? asString(init.content) ?? asString(init.text) ?? "",
   );
@@ -82,10 +108,17 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   );
   const [mode, setMode] = useState(asString(init.mode) ?? "manual");
   const [pubKind, setPubKind] = useState(asString(init.kind) ?? "diary");
+  const [knowledgeKind, setKnowledgeKind] = useState<KnowledgeKind>(initialKnowledgeKind);
+  const [knowledgeExpectedRevision, setKnowledgeExpectedRevision] = useState<number>(
+    initialKnowledgeRevision,
+  );
+  const [knowledgeSelected, setKnowledgeSelected] = useState<boolean>(initialKnowledgeSelected);
+  const [knowledgeConflictLatest, setKnowledgeConflictLatest] = useState<JSONObject | null>(null);
+  const [restoredDraftRevision, setRestoredDraftRevision] = useState<number | null>(null);
   const [scope, setScope] = useState(asString(init.scope) ?? "company");
   const [reason, setReason] = useState("");
   const [acknowledged, setAcknowledged] = useState(false);
-  const [archived, setArchived] = useState(asBool(init.archived) ?? false);
+  const [archived, setArchived] = useState(initialArchived);
   const [cadence, setCadence] = useState("weekly");
   const [localTime, setLocalTime] = useState("09:00");
   const [dirty, setDirty] = useState(false);
@@ -93,25 +126,52 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [confirmClearNote, setConfirmClearNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
+  const userEditedRef = useRef(false);
 
   // Restore saved private draft
   useEffect(() => {
     let active = true;
     void api.getDraft(draftKey).then((res) => {
-      if (!active || !res.draft) return;
+      if (!active || userEditedRef.current || !res.draft) return;
       const d = asObject(res.draft);
       if (!d) return;
-      if (asString(d.title) !== undefined) setTitle(asString(d.title) ?? "");
-      if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
-      if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
-      if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      if (isKnowledgeEdit) {
+        const draftKind = asString(d.kind);
+        if (!isEditingExistingKnowledge && isKnowledgeKind(draftKind)) {
+          setKnowledgeKind(draftKind);
+        }
+        if (!isEditingExistingKnowledge && asString(d.title) !== undefined) {
+          setTitle(asString(d.title) ?? "");
+        }
+        if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
+        const draftArchived = asBool(d.archived);
+        const draftSelected = asBool(d.selected);
+        if (draftArchived !== undefined) {
+          setArchived(draftArchived);
+          if (draftArchived) {
+            setKnowledgeSelected(false);
+          }
+        }
+        if (draftSelected !== undefined) {
+          setKnowledgeSelected((draftArchived ?? initialArchived) ? false : draftSelected);
+        }
+        const savedRev = asNumber(d.expected_revision);
+        if (savedRev !== undefined && savedRev !== initialKnowledgeRevision) {
+          setRestoredDraftRevision(savedRev);
+        }
+      } else {
+        if (asString(d.title) !== undefined) setTitle(asString(d.title) ?? "");
+        if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
+        if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
+        if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      }
       setRestoredDraft(true);
       setDirty(true);
     }).catch(() => {});
     return () => {
       active = false;
     };
-  }, [draftKey]);
+  }, [draftKey, isKnowledgeEdit, isEditingExistingKnowledge, initialKnowledgeRevision, initialArchived]);
 
   // Load authenticated model options when editing provider/model
   const modelTargetId =
@@ -146,10 +206,20 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     return models;
   })();
 
-  const markDirty = () => setDirty(true);
+  const markDirty = () => {
+    userEditedRef.current = true;
+    setDirty(true);
+  };
 
   const saveDraftNow = async () => {
-    await api.saveDraft(draftKey, { title, body, criteria, reason });
+    const draft: JSONObject = { title, body, criteria, reason };
+    if (isKnowledgeEdit) {
+      draft.kind = knowledgeKind;
+      draft.archived = archived;
+      draft.selected = knowledgeSelected;
+      draft.expected_revision = knowledgeExpectedRevision;
+    }
+    await api.saveDraft(draftKey, draft);
   };
 
   const handleCancel = () => {
@@ -374,20 +444,28 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             { kind: "note", scope: asString(init.scope) ?? scope, id: asString(init.target_id) ?? t },
           ],
         };
-      case "knowledgeEdit":
+      case "knowledgeEdit": {
+        const payload = buildKnowledgePutPayload({
+          kind: knowledgeKind,
+          name: title,
+          content: body,
+          expectedRevision: knowledgeExpectedRevision,
+          archived,
+          selected: knowledgeSelected,
+        });
+        const itemId = `${payload.kind}:${payload.name}`;
         return {
           mutation: {
             kind: "knowledgePut",
-            body: {
-              id: t || "",
-              name: title.trim(),
-              kind: asString(init.kind) ?? "memory",
-              content: body,
-              archived,
-            },
+            body: payload,
           },
-          refresh: [{ kind: "knowledge" }],
+          refresh: [
+            { kind: "knowledge" },
+            { kind: "knowledge", archived: true },
+            { kind: "knowledgeItem", id: itemId },
+          ],
         };
+      }
       case "agentStatus":
         return {
           mutation: { kind: "status", body: { text: body.trim() } },
@@ -509,6 +587,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
   const handleSubmit = async (bypassEmptyNote = false) => {
     setError(null);
+    setKnowledgeConflictLatest(null);
     if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
       setConfirmClearNote(true);
       return;
@@ -521,13 +600,83 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       setError("Please confirm the acknowledgement checkbox before publishing.");
       return;
     }
-    const { mutation, refresh } = buildMutation();
-    const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
+    let built: { mutation: Mutation; refresh: ReadQuery[] };
+    try {
+      built = buildMutation();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    const res = await executeMutation(built.mutation, { draftKey, refreshQueries: built.refresh });
     if (res.ok) {
       closeEditor();
-    } else {
-      setError(res.error ?? "Failed to publish change.");
+      return;
     }
+    setError(res.error ?? "Failed to publish change.");
+    if (isKnowledgeEdit) {
+      await saveDraftNow().catch(() => {});
+      setDirty(true);
+      const isConflict =
+        res.errorCode === "conflict" ||
+        (res.error ?? "").toLowerCase().includes("revision changed");
+      if (isConflict) {
+        const trimmedName = title.trim();
+        const itemId = `${knowledgeKind}:${trimmedName}`;
+        const [, , latestState] = await Promise.all([
+          loadResource({ kind: "knowledge" }),
+          loadResource({ kind: "knowledge", archived: true }),
+          trimmedName
+            ? loadResource({ kind: "knowledgeItem", id: itemId })
+            : Promise.resolve(undefined),
+        ]);
+        const latestObj = asObject(latestState?.value);
+        if (latestObj) {
+          setKnowledgeConflictLatest(latestObj);
+        }
+      }
+    }
+  };
+
+  const displayRevision = isKnowledgeEdit ? knowledgeExpectedRevision : request.revision;
+  const conflictLatestRevision = asNumber(knowledgeConflictLatest?.revision);
+
+  const handleUseLatestKnowledgeRevision = () => {
+    if (conflictLatestRevision === undefined) return;
+    setKnowledgeExpectedRevision(conflictLatestRevision);
+    setKnowledgeConflictLatest(null);
+    setError(null);
+  };
+
+  const handleLoadLatestKnowledgeCopy = async () => {
+    if (!knowledgeConflictLatest || conflictLatestRevision === undefined) return;
+    const latestArchived = asBool(knowledgeConflictLatest.archived) ?? false;
+    const latestSelected = latestArchived
+      ? false
+      : (asBool(knowledgeConflictLatest.selected) ?? false);
+    setBody(asString(knowledgeConflictLatest.content) ?? "");
+    setArchived(latestArchived);
+    setKnowledgeSelected(latestSelected);
+    setKnowledgeExpectedRevision(conflictLatestRevision);
+    setKnowledgeConflictLatest(null);
+    setRestoredDraft(false);
+    setRestoredDraftRevision(null);
+    setDirty(false);
+    setError(null);
+    await api.deleteDraft(draftKey).catch(() => {});
+  };
+
+  const handleDiscardRestoredKnowledgeDraft = async () => {
+    setKnowledgeKind(initialKnowledgeKind);
+    setTitle(initialKnowledgeName);
+    setBody(asString(init.content) ?? "");
+    setArchived(initialArchived);
+    setKnowledgeSelected(initialKnowledgeSelected);
+    setKnowledgeExpectedRevision(initialKnowledgeRevision);
+    setRestoredDraft(false);
+    setRestoredDraftRevision(null);
+    setDirty(false);
+    setError(null);
+    await api.deleteDraft(draftKey).catch(() => {});
   };
 
   return (
@@ -536,8 +685,8 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         <div className="modal-header">
           <div>
             <strong>{editorTitle(request)}</strong>
-            {request.revision !== undefined && (
-              <div className="small muted">Expected revision: {request.revision}</div>
+            {displayRevision !== undefined && (
+              <div className="small muted">Expected revision: {displayRevision}</div>
             )}
           </div>
           <button type="button" className="btn btn-sm btn-ghost" onClick={handleCancel}>
@@ -547,29 +696,117 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
         <div className="modal-body">
           {restoredDraft && (
-            <div className="small" style={{ color: "var(--accent)" }}>
-              Restored unpublished private draft for this identity.
+            <div className="row-between small" style={{ color: "var(--accent)", gap: 8, flexWrap: "wrap" }}>
+              <span>
+                {restoredDraftRevision !== null
+                  ? `Restored unpublished private draft (saved from revision ${restoredDraftRevision}; current entry is revision ${knowledgeExpectedRevision}). Review before saving.`
+                  : "Restored unpublished private draft for this identity."}
+              </span>
+              {isKnowledgeEdit && restoredDraftRevision !== null && isEditingExistingKnowledge && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => void handleDiscardRestoredKnowledgeDraft()}
+                >
+                  Discard draft &amp; load rev {knowledgeExpectedRevision}
+                </button>
+              )}
             </div>
           )}
           {!modeAllowed && (
             <ErrorNotice message="Publishing requires connected Manual mode. Switch to Manual mode in Agent details first." />
           )}
           {error && <ErrorNotice message={error} />}
+          {isKnowledgeEdit && knowledgeConflictLatest && conflictLatestRevision !== undefined && (
+            <div
+              className="card"
+              data-testid="knowledge-conflict-banner"
+              style={{ borderColor: "var(--orange)" }}
+            >
+              <strong>Revision conflict — draft preserved</strong>
+              <p className="small muted">
+                {isEditingExistingKnowledge
+                  ? `This entry is now at revision ${conflictLatestRevision}. Your unsaved changes are preserved in the editor and local draft storage.`
+                  : `An entry named ${knowledgeKind}:${title.trim()} already exists at revision ${conflictLatestRevision}. Choose a different kind or name, or edit the existing entry. Your draft is preserved.`}
+              </p>
+              {isEditingExistingKnowledge && (
+                <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={handleUseLatestKnowledgeRevision}
+                  >
+                    Use revision {conflictLatestRevision} &amp; keep draft
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void handleLoadLatestKnowledgeCopy()}
+                  >
+                    Load latest copy
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {isKnowledgeEdit && (
+            <div className="field-group">
+              <label className="field-label" htmlFor="knowledge-kind">
+                Kind
+              </label>
+              <select
+                id="knowledge-kind"
+                className="select"
+                value={knowledgeKind}
+                disabled={isEditingExistingKnowledge}
+                onChange={(e) => {
+                  if (isKnowledgeKind(e.target.value)) {
+                    setKnowledgeKind(e.target.value);
+                    markDirty();
+                  }
+                }}
+              >
+                <option value="memory">Memory</option>
+                <option value="skill">Skill</option>
+                <option value="knowledge">Knowledge</option>
+              </select>
+            </div>
+          )}
 
           {["taskCreate", "taskEdit", "projectCreate", "projectEdit", "knowledgeEdit", "publicationCreate", "publicationEdit", "workspaceBind"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">
-                {request.kind === "workspaceBind" ? "Local workspace absolute path" : "Title / Name"}
+              <label className="field-label" htmlFor={isKnowledgeEdit ? "knowledge-name" : undefined}>
+                {request.kind === "workspaceBind"
+                  ? "Local workspace absolute path"
+                  : isKnowledgeEdit
+                    ? "Name"
+                    : "Title / Name"}
               </label>
               <input
+                id={isKnowledgeEdit ? "knowledge-name" : undefined}
                 className="input"
                 value={title}
+                disabled={isEditingExistingKnowledge}
                 onChange={(e) => {
                   setTitle(e.target.value);
                   markDirty();
                 }}
-                placeholder={request.kind === "workspaceBind" ? "/home/user/workspace/project" : "Enter title"}
+                placeholder={
+                  request.kind === "workspaceBind"
+                    ? "/home/user/workspace/project"
+                    : isKnowledgeEdit
+                      ? "e.g. review-checklist"
+                      : "Enter title"
+                }
               />
+              {isKnowledgeEdit && (
+                <div className="small muted">
+                  {isEditingExistingKnowledge
+                    ? "Kind and name identify this private entry and cannot be changed in place."
+                    : "Safe identifier: start with a letter or number; use letters, numbers, '.', '_', or '-'."}
+                </div>
+              )}
             </div>
           )}
 
@@ -783,13 +1020,32 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </div>
           )}
 
+          {isKnowledgeEdit && (
+            <label className="row small">
+              <input
+                type="checkbox"
+                checked={knowledgeSelected}
+                disabled={archived}
+                onChange={(e) => {
+                  setKnowledgeSelected(e.target.checked);
+                  markDirty();
+                }}
+              />
+              Include in selected prompt context{archived ? " (unavailable while archived)" : ""}
+            </label>
+          )}
+
           {["projectEdit", "publicationEdit", "knowledgeEdit"].includes(request.kind) && (
             <label className="row small">
               <input
                 type="checkbox"
                 checked={archived}
                 onChange={(e) => {
-                  setArchived(e.target.checked);
+                  const nextArchived = e.target.checked;
+                  setArchived(nextArchived);
+                  if (isKnowledgeEdit && nextArchived) {
+                    setKnowledgeSelected(false);
+                  }
                   markDirty();
                 }}
               />

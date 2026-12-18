@@ -8,6 +8,7 @@ import type {
 } from "./types.js";
 import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
 import { queryKey } from "./commands.js";
+import { validateKnowledgeChangeInput } from "./knowledge.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -52,6 +53,7 @@ export class PreviewCLIEngine {
   private notes: Record<string, JSONObject> = {};
   private noteHistories: Record<string, JSONObject[]> = {};
   private knowledge: JSONObject[] = [];
+  private knowledgeHistory: Record<string, JSONObject[]> = {};
   private usageEvents: JSONObject[] = [];
   private usageResets: Record<string, { revision: number; resetIndex: number; resetAt: number; reason: string }> = {};
   private grants: JSONObject[] = [];
@@ -668,8 +670,8 @@ function encodeUtf8Base64(text: string): string {
         updated_at: now - 3000,
       },
       {
-        id: "note:ubuntu-packaging",
-        kind: "note",
+        id: "knowledge:ubuntu-packaging",
+        kind: "knowledge",
         name: "ubuntu-packaging",
         content: "Electron Builder generates both .deb and AppImage artifacts for Ubuntu x64 and arm64.",
         revision: 1,
@@ -678,6 +680,9 @@ function encodeUtf8Base64(text: string): string {
         updated_at: now - 6000,
       },
     ];
+    this.knowledgeHistory = Object.fromEntries(
+      this.knowledge.map((item) => [asString(item.id) ?? "", [{ ...item }]]),
+    );
 
     this.usageEvents = [
       {
@@ -1340,7 +1345,7 @@ function encodeUtf8Base64(text: string): string {
         return ok(found);
       }
       case "knowledgeHistory":
-        return ok({ items: [] });
+        return ok({ items: this.knowledgeHistory[q.id ?? ""] ?? [] });
       case "files": {
         const list = this.files.filter((f) => (q.archived ? true : !asBool(f.deleted)));
         return ok({ items: list, next_cursor: null });
@@ -1771,22 +1776,37 @@ function encodeUtf8Base64(text: string): string {
         break;
       }
       case "knowledgePut": {
-        const name = asString(body.name) || "note";
-        const kind = asString(body.kind) || "memory";
-        const id = asString(body.id) || `${kind}:${name}`;
+        const validated = validateKnowledgeChangeInput(body);
+        if (mutation.revision !== undefined && mutation.revision !== validated.expected_revision) {
+          throw {
+            code: "conflict",
+            message: "Private knowledge mutation revision disagrees with expected_revision.",
+            retryable: false,
+          };
+        }
+        const id = `${validated.kind}:${validated.name}`;
         const idx = this.knowledge.findIndex((k) => k.id === id);
+        const currentRevision = idx >= 0 ? (asNumber(this.knowledge[idx].revision) ?? 0) : 0;
+        if (currentRevision !== validated.expected_revision) {
+          throw {
+            code: "conflict",
+            message: "private knowledge revision changed",
+            retryable: false,
+          };
+        }
         const item: JSONObject = {
           id,
-          kind,
-          name,
-          content: asString(body.content) ?? "",
-          revision: idx >= 0 ? (asNumber(this.knowledge[idx].revision) ?? 1) + 1 : 1,
-          selected: asBool(body.selected) ?? false,
-          archived: asBool(body.archived) ?? false,
+          kind: validated.kind,
+          name: validated.name,
+          content: validated.content,
+          revision: currentRevision + 1,
+          archived: validated.archived,
+          selected: validated.selected,
           updated_at: now,
         };
         if (idx >= 0) this.knowledge[idx] = item;
         else this.knowledge.unshift(item);
+        this.knowledgeHistory[id] = [{ ...item }, ...(this.knowledgeHistory[id] ?? [])].slice(0, 3);
         result = item;
         break;
       }

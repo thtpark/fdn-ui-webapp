@@ -19,6 +19,7 @@ import {
   requiresProtectedTerminal,
   validateSettings,
 } from "../shared/commands.js";
+import { validateKnowledgeChangeInput } from "../shared/knowledge.js";
 import { PreviewCLIEngine } from "../shared/previewData.js";
 
 export interface AgentCLIAdapter {
@@ -446,12 +447,17 @@ export class LocalCLIAdapter implements AgentCLIAdapter {
       } satisfies CLIFailure);
     }
     const { args, usesStdin } = buildMutationArguments(m);
-    const stdinBody = m.kind === "cliCommand" ? m.body?.input ?? {} : m.body ?? {};
+    const stdinBody =
+      m.kind === "cliCommand"
+        ? m.body?.input ?? {}
+        : m.kind === "knowledgePut"
+          ? validateKnowledgeChangeInput(m.body ?? {})
+          : m.body ?? {};
     const run = async (): Promise<CLIResponse> => {
       const response = await this.spawnOnce(args, {
         stdin: usesStdin ? JSON.stringify(stdinBody) : undefined,
         operationId,
-        revision: m.revision,
+        revision: m.kind === "knowledgePut" ? undefined : m.revision,
       });
       if (response.operation_id && response.operation_id !== operationId) {
         throw {

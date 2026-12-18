@@ -85,4 +85,204 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(conflict.data.ok).toBe(false);
     expect(conflict.data.error.code).toBe("conflict");
   });
+
+  it("enforces strict private knowledge schema, revisions, flags, and draft preservation", async () => {
+    // Reject unsupported id field
+    const badId = await post<{ ok: boolean; error: { code: string; message: string } }>(
+      "/api/mutate",
+      {
+        mutation: {
+          kind: "knowledgePut",
+          body: {
+            id: "skill:synth-guide",
+            kind: "skill",
+            name: "synth-guide",
+            content: "Invalid payload with id",
+            expected_revision: 0,
+            archived: false,
+            selected: true,
+          },
+        },
+      },
+    );
+    expect(badId.status).toBe(400);
+    expect(badId.data.ok).toBe(false);
+    expect(badId.data.error.code).toBe("invalid");
+
+    // Reject archived + selected simultaneously
+    const badFlags = await post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+      mutation: {
+        kind: "knowledgePut",
+        body: {
+          kind: "skill",
+          name: "synth-guide",
+          content: "Invalid flags",
+          expected_revision: 0,
+          archived: true,
+          selected: true,
+        },
+      },
+    });
+    expect(badFlags.status).toBe(400);
+    expect(badFlags.data.error.code).toBe("invalid");
+
+    // Create at expected_revision 0 with selected=true, archived=false
+    const created = await post<{
+      ok: boolean;
+      response: {
+        data: {
+          id: string;
+          kind: string;
+          name: string;
+          content: string;
+          revision: number;
+          archived: boolean;
+          selected: boolean;
+        };
+      };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "knowledgePut",
+        body: {
+          kind: "skill",
+          name: "synth-guide",
+          content: "Synthetic v1",
+          expected_revision: 0,
+          archived: false,
+          selected: true,
+        },
+      },
+    });
+    expect(created.status).toBe(200);
+    expect(created.data.response.data).toMatchObject({
+      id: "skill:synth-guide",
+      kind: "skill",
+      name: "synth-guide",
+      content: "Synthetic v1",
+      revision: 1,
+      archived: false,
+      selected: true,
+    });
+
+    // Edit at returned revision 1 preserving selected=true
+    const edited = await post<{
+      ok: boolean;
+      response: { data: { revision: number; content: string; archived: boolean; selected: boolean } };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "knowledgePut",
+        body: {
+          kind: "skill",
+          name: "synth-guide",
+          content: "Synthetic v2",
+          expected_revision: 1,
+          archived: false,
+          selected: true,
+        },
+      },
+    });
+    expect(edited.status).toBe(200);
+    expect(edited.data.response.data).toMatchObject({
+      revision: 2,
+      content: "Synthetic v2",
+      archived: false,
+      selected: true,
+    });
+
+    // Save a draft and attempt a stale edit at revision 1 -> conflict must preserve draft
+    const draftKey = "knowledgeEdit:skill:synth-guide";
+    const putDraftRes = await fetch(`${baseUrl}/api/drafts`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        key: draftKey,
+        value: {
+          title: "synth-guide",
+          kind: "skill",
+          body: "Unsaved stale draft",
+          archived: false,
+          selected: true,
+          expected_revision: 1,
+        },
+      }),
+    });
+    expect(putDraftRes.status).toBe(200);
+
+    const stale = await post<{ ok: boolean; error: { code: string; message: string } }>(
+      "/api/mutate",
+      {
+        draftKey,
+        mutation: {
+          kind: "knowledgePut",
+          body: {
+            kind: "skill",
+            name: "synth-guide",
+            content: "Unsaved stale draft",
+            expected_revision: 1,
+            archived: false,
+            selected: true,
+          },
+        },
+      },
+    );
+    expect(stale.status).toBe(400);
+    expect(stale.data.ok).toBe(false);
+    expect(stale.data.error.code).toBe("conflict");
+
+    const draftAfterStale = (await (
+      await fetch(`${baseUrl}/api/drafts?key=${encodeURIComponent(draftKey)}`)
+    ).json()) as { ok: boolean; draft: Record<string, unknown> | null };
+    expect(draftAfterStale.draft).toMatchObject({
+      body: "Unsaved stale draft",
+      archived: false,
+      selected: true,
+      expected_revision: 1,
+    });
+
+    // Archive at revision 2 -> disappears from active list, appears in archived list, deletes draft
+    const archivedRes = await post<{
+      ok: boolean;
+      response: { data: { revision: number; archived: boolean; selected: boolean } };
+    }>("/api/mutate", {
+      draftKey,
+      mutation: {
+        kind: "knowledgePut",
+        body: {
+          kind: "skill",
+          name: "synth-guide",
+          content: "Archived v3",
+          expected_revision: 2,
+          archived: true,
+          selected: false,
+        },
+      },
+    });
+    expect(archivedRes.status).toBe(200);
+    expect(archivedRes.data.response.data).toMatchObject({
+      revision: 3,
+      archived: true,
+      selected: false,
+    });
+
+    const draftAfterSave = (await (
+      await fetch(`${baseUrl}/api/drafts?key=${encodeURIComponent(draftKey)}`)
+    ).json()) as { ok: boolean; draft: unknown };
+    expect(draftAfterSave.draft).toBeNull();
+
+    const activeList = await post<{ ok: boolean; response: { data: { items: Array<{ id: string }> } } }>(
+      "/api/query",
+      { kind: "knowledge", archived: false },
+    );
+    expect(activeList.data.response.data.items.some((i) => i.id === "skill:synth-guide")).toBe(false);
+
+    const allList = await post<{
+      ok: boolean;
+      response: { data: { items: Array<{ id: string; revision: number; archived: boolean; selected: boolean }> } };
+    }>("/api/query", { kind: "knowledge", archived: true });
+    expect(allList.data.response.data.items.find((i) => i.id === "skill:synth-guide")).toMatchObject({
+      revision: 3,
+      archived: true,
+      selected: false,
+    });
+  });
 });

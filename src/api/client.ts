@@ -13,6 +13,44 @@ import type {
 } from "@shared/types";
 import type { SavedTaskFilter } from "@shared/navigation";
 
+export class ApiError extends Error {
+  public readonly code: string;
+  public readonly status: number;
+
+  constructor(message: string, code = "internal", status = 500) {
+    super(message);
+    this.name = "ApiError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export interface PreparedFileExportResponse {
+  ok: boolean;
+  export_id: string;
+  file_id: string;
+  name: string;
+  media_type: string;
+  size: number;
+  sha256: string;
+  chunks: number;
+}
+
+export interface CommittedFileExportResponse {
+  ok: boolean;
+  file_id: string;
+  name: string;
+  media_type: string;
+  size: number;
+  sha256: string;
+  chunks: number;
+  verified: boolean;
+  saved_path?: string;
+  receipt: JSONValue;
+  proposal: ProposalRecord;
+  snapshot: ConnectionSnapshot;
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -24,7 +62,7 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const data = (await res.json()) as T & { ok?: boolean; error?: { code: string; message: string } };
   if (!res.ok) {
     const msg = data?.error?.message ?? `HTTP ${res.status}`;
-    throw new Error(msg);
+    throw new ApiError(msg, data?.error?.code ?? "internal", res.status);
   }
   return data;
 }
@@ -182,6 +220,56 @@ export const api = {
     return apiFetch("/api/terminal/close", {
       method: "POST",
       body: JSON.stringify({ id }),
+    });
+  },
+
+  prepareFileExport(
+    fileId: string,
+    opts?: { signal?: AbortSignal },
+  ): Promise<PreparedFileExportResponse> {
+    return apiFetch(`/api/files/${encodeURIComponent(fileId)}/export/prepare`, {
+      method: "POST",
+      body: JSON.stringify({}),
+      signal: opts?.signal,
+    });
+  },
+
+  fetchExportBytes(exportId: string, opts?: { signal?: AbortSignal }): Promise<Response> {
+    return fetch(`/api/files/export/${encodeURIComponent(exportId)}/bytes`, {
+      method: "GET",
+      signal: opts?.signal,
+      cache: "no-store",
+    });
+  },
+
+  commitFileExport(
+    exportId: string,
+    opts?: { operationId?: string },
+  ): Promise<CommittedFileExportResponse> {
+    return apiFetch(`/api/files/export/${encodeURIComponent(exportId)}/commit`, {
+      method: "POST",
+      body: JSON.stringify({ operationId: opts?.operationId }),
+    });
+  },
+
+  cancelFileExport(exportId: string): Promise<{ ok: boolean; cancelled: boolean }> {
+    return apiFetch(`/api/files/export/${encodeURIComponent(exportId)}/cancel`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+  },
+
+  exportFileToPath(
+    fileId: string,
+    params: { destinationPath: string; operationId?: string; signal?: AbortSignal },
+  ): Promise<CommittedFileExportResponse> {
+    return apiFetch(`/api/files/${encodeURIComponent(fileId)}/export`, {
+      method: "POST",
+      body: JSON.stringify({
+        destinationPath: params.destinationPath,
+        operationId: params.operationId,
+      }),
+      signal: params.signal,
     });
   },
 };

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -199,8 +200,34 @@ ipcMain.handle(
       defaultPath: options?.defaultPath,
     });
     if (result.canceled || !result.filePath) return null;
-    if (options?.contentBase64) {
-      fs.writeFileSync(result.filePath, Buffer.from(options.contentBase64, "base64"));
+    if (options?.contentBase64 !== undefined) {
+      const target = path.resolve(result.filePath);
+      const dir = path.dirname(target);
+      const tmp = path.join(dir, `.fdn-export-${crypto.randomBytes(8).toString("hex")}.tmp`);
+      const bytes = Buffer.from(options.contentBase64, "base64");
+      let fd: number | null = null;
+      try {
+        fd = fs.openSync(tmp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+        fs.writeFileSync(fd, bytes);
+        fs.fsyncSync(fd);
+        fs.closeSync(fd);
+        fd = null;
+        fs.renameSync(tmp, target);
+      } catch (err) {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {
+            // Ignore close errors
+          }
+        }
+        try {
+          fs.rmSync(tmp, { force: true });
+        } catch {
+          // Ignore cleanup errors
+        }
+        throw err;
+      }
     }
     return result.filePath;
   },

@@ -21,7 +21,15 @@ import {
 import type { JSONObject } from "@shared/types";
 import { asArray, asBool, asNumber, asString, extractItems } from "@shared/types";
 import { useApp } from "../state/AppContext";
-import { EntityTimestamp, formatBytes, JSONInspector, StateBadge } from "../components/Common";
+import { EntityTimestamp, ErrorNotice, formatBytes, JSONInspector, StateBadge } from "../components/Common";
+import {
+  cancelPendingBrowserSave,
+  completePendingBrowserSave,
+  exportFileCopy,
+  type ExportStage,
+  type FileExportOutcome,
+  type PendingBrowserSave,
+} from "../utils/fileExport";
 
 type FileLocation =
   | "all"
@@ -43,6 +51,7 @@ export const FilesWorkspace: React.FC = () => {
     getResource,
     loadResource,
     executeMutation,
+    refreshProposals,
     manualAvailable,
     isFounder,
     navigate,
@@ -57,6 +66,30 @@ export const FilesWorkspace: React.FC = () => {
   const [showInspector, setShowInspector] = useState(true);
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
+
+  // Verified file export state
+  type ExportUiState =
+    | { kind: "idle" }
+    | { kind: "working"; fileId: string; stage: ExportStage }
+    | { kind: "pending_save"; fileId: string; pending: PendingBrowserSave; message: string }
+    | { kind: "exported"; fileId: string; message: string }
+    | { kind: "cancelled"; fileId: string; message: string }
+    | { kind: "error"; fileId: string; message: string };
+
+  const [exportState, setExportState] = useState<ExportUiState>({ kind: "idle" });
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const pendingSaveRef = useRef<PendingBrowserSave | null>(null);
+
+  useEffect(() => {
+    return () => {
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+      if (pendingSaveRef.current) {
+        void cancelPendingBrowserSave(pendingSaveRef.current);
+        pendingSaveRef.current = null;
+      }
+    };
+  }, []);
 
   // Upload form
   const [uploadName, setUploadName] = useState("");
@@ -137,6 +170,117 @@ export const FilesWorkspace: React.FC = () => {
     () => filtered.find((f) => asString(f.id) === selectedFileId),
     [filtered, selectedFileId],
   );
+
+  const exportStageLabel = (stage: ExportStage): string => {
+    switch (stage) {
+      case "checking":
+        return "Checking file access…";
+      case "downloading":
+        return "Downloading chunks…";
+      case "verifying":
+        return "Verifying size & SHA-256…";
+      case "saving":
+        return "Saving local copy…";
+      case "acknowledging":
+        return "Recording download receipt…";
+    }
+  };
+
+  const applyExportOutcome = async (outcome: FileExportOutcome) => {
+    if (outcome.status === "exported") {
+      pendingSaveRef.current = null;
+      const msg =
+        `Exported ${outcome.name} (${formatBytes(outcome.size)}, SHA-256 ${outcome.sha256.slice(0, 12)}… verified).` +
+        (outcome.contentDeleted ? " Foundation removed transfer bytes after receipt." : "");
+      setExportState({ kind: "exported", fileId: outcome.fileId, message: msg });
+      setNotice(msg);
+      await Promise.all([
+        loadResource({ kind: "files", archived: location === "trash" }),
+        loadResource({ kind: "file", id: outcome.fileId }),
+        refreshProposals(),
+      ]);
+      return;
+    }
+    if (outcome.status === "cancelled") {
+      pendingSaveRef.current = null;
+      setExportState({ kind: "cancelled", fileId: outcome.fileId, message: outcome.message });
+      setNotice(outcome.message);
+      return;
+    }
+    if (outcome.status === "needs_save_gesture") {
+      pendingSaveRef.current = outcome.pending;
+      setExportState({
+        kind: "pending_save",
+        fileId: outcome.fileId,
+        pending: outcome.pending,
+        message: outcome.message,
+      });
+      setNotice(outcome.message);
+      return;
+    }
+    pendingSaveRef.current = null;
+    const errMsg = `Export failed: ${outcome.message}`;
+    setExportState({ kind: "error", fileId: outcome.fileId, message: errMsg });
+    setNotice(errMsg);
+  };
+
+  const handleExportCopy = async (fileObj: JSONObject) => {
+    const fileId = asString(fileObj.id) ?? "";
+    if (!fileId || exportState.kind === "working") return;
+    if (pendingSaveRef.current) {
+      await cancelPendingBrowserSave(pendingSaveRef.current);
+      pendingSaveRef.current = null;
+    }
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    setExportState({ kind: "working", fileId, stage: "downloading" });
+    try {
+      const outcome = await exportFileCopy({
+        file: fileObj,
+        signal: controller.signal,
+        onStage: (stage) => {
+          setExportState((prev) =>
+            prev.kind === "working" && prev.fileId === fileId ? { kind: "working", fileId, stage } : prev,
+          );
+        },
+      });
+      if (exportAbortRef.current === controller) {
+        exportAbortRef.current = null;
+      }
+      await applyExportOutcome(outcome);
+    } catch (err) {
+      if (exportAbortRef.current === controller) {
+        exportAbortRef.current = null;
+      }
+      const msg = `Export failed: ${err instanceof Error ? err.message : String(err)}`;
+      setExportState({ kind: "error", fileId, message: msg });
+      setNotice(msg);
+    }
+  };
+
+  const handleCancelExport = async () => {
+    if (exportAbortRef.current) {
+      exportAbortRef.current.abort();
+      return;
+    }
+    if (pendingSaveRef.current) {
+      const pending = pendingSaveRef.current;
+      pendingSaveRef.current = null;
+      const outcome = await cancelPendingBrowserSave(pending);
+      await applyExportOutcome(outcome);
+    }
+  };
+
+  const handleCompletePendingSave = async (pending: PendingBrowserSave) => {
+    pendingSaveRef.current = null;
+    setExportState({ kind: "working", fileId: pending.fileId, stage: "saving" });
+    const outcome = await completePendingBrowserSave(pending, {
+      onStage: (stage) => {
+        setExportState({ kind: "working", fileId: pending.fileId, stage });
+      },
+    });
+    await applyExportOutcome(outcome);
+  };
 
   const handleFilePicked = (file: File) => {
     setUploadName(file.name);
@@ -280,6 +424,11 @@ export const FilesWorkspace: React.FC = () => {
         </div>
 
         <div style={{ flex: 1, overflowY: "auto" }}>
+          {exportState.kind === "error" && (!selected || exportState.fileId !== asString(selected.id)) && (
+            <div style={{ padding: "10px 16px 0" }}>
+              <ErrorNotice message={exportState.message} />
+            </div>
+          )}
           {filtered.length === 0 ? (
             <div style={{ padding: 32, textAlign: "center" }} className="muted">
               No files in this location.
@@ -413,12 +562,37 @@ export const FilesWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => {
-                setNotice(`Verified download ready for ${asString(selected.name)}.`);
-              }}
+              disabled={
+                !snapshot.connected ||
+                exportState.kind === "working" ||
+                asBool(selected.deleted) === true ||
+                asString(selected.state) === "deleted" ||
+                asString(selected.state) === "uploading"
+              }
+              title={
+                asBool(selected.deleted) === true || asString(selected.state) === "deleted"
+                  ? "Deleted file bytes are unavailable for export"
+                  : asString(selected.state) === "uploading"
+                    ? "File upload is not finalized yet"
+                    : "Download, verify SHA-256, and save a local copy"
+              }
+              onClick={() => void handleExportCopy(selected)}
             >
-              <Download size={12} /> Export copy
+              <Download size={12} />{" "}
+              {exportState.kind === "working" && exportState.fileId === asString(selected.id)
+                ? "Exporting…"
+                : "Export copy"}
             </button>
+            {exportState.kind === "working" && exportState.fileId === asString(selected.id) && (
+              <button
+                type="button"
+                className="btn btn-sm btn-danger"
+                data-testid="cancel-export-btn"
+                onClick={() => void handleCancelExport()}
+              >
+                <X size={12} /> Cancel export
+              </button>
+            )}
             {isFounder && (
               <button
                 type="button"
@@ -429,6 +603,62 @@ export const FilesWorkspace: React.FC = () => {
               </button>
             )}
           </div>
+
+          {exportState.kind === "working" && exportState.fileId === asString(selected.id) && (
+            <div className="small muted" role="status" data-testid="file-export-status">
+              {exportStageLabel(exportState.stage)}
+            </div>
+          )}
+
+          {exportState.kind === "pending_save" && exportState.fileId === asString(selected.id) && (
+            <div
+              className="card"
+              style={{ padding: 10, display: "flex", flexDirection: "column", gap: 8 }}
+              role="status"
+              data-testid="file-export-status"
+            >
+              <div className="small">{exportState.message}</div>
+              <div className="row wrap">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  data-testid="save-verified-copy-btn"
+                  onClick={() => void handleCompletePendingSave(exportState.pending)}
+                >
+                  <Download size={12} /> Save verified copy
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  data-testid="cancel-export-btn"
+                  onClick={() => void handleCancelExport()}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {exportState.kind === "error" && exportState.fileId === asString(selected.id) && (
+            <ErrorNotice message={exportState.message} />
+          )}
+
+          {exportState.kind === "cancelled" && exportState.fileId === asString(selected.id) && (
+            <div className="small muted" role="status" data-testid="file-export-status">
+              {exportState.message}
+            </div>
+          )}
+
+          {exportState.kind === "exported" && exportState.fileId === asString(selected.id) && (
+            <div
+              className="small"
+              role="status"
+              data-testid="file-export-status"
+              style={{ color: "var(--green)" }}
+            >
+              {exportState.message}
+            </div>
+          )}
 
           <div className="card" style={{ padding: 10, display: "flex", flexDirection: "column", gap: 6 }}>
             <div className="row-between small">

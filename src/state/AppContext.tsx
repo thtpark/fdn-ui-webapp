@@ -20,6 +20,9 @@ import { asNumber, asString, extractItems } from "@shared/types";
 import { queryKey } from "@shared/commands";
 import {
   DEFAULT_TASK_FILTERS,
+  noteSelectionFromEntityId,
+  resolveNoteNavigation,
+  type NoteScope,
   type SavedTaskFilter,
   type TaskFilters,
   type WorkspaceRoute,
@@ -92,6 +95,11 @@ export interface AppContextValue {
   setUsageAgentId: (id: string) => void;
   diagnosticsAgentId: string;
   setDiagnosticsAgentId: (id: string) => void;
+  noteScope: NoteScope;
+  setNoteScope: (scope: NoteScope) => void;
+  noteTarget: string;
+  setNoteTarget: (target: string) => void;
+  setNoteSelection: (scope: NoteScope, targetId?: string) => void;
 
   // Connection & Resources
   connect: (opts: { preview?: boolean; settings?: ConnectionSettings }) => Promise<void>;
@@ -209,6 +217,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [roomFilter, setRoomFilter] = useState<"all" | "direct" | "group" | "project">("all");
   const [usageAgentId, setUsageAgentId] = useState<string>("");
   const [diagnosticsAgentId, setDiagnosticsAgentId] = useState<string>("");
+  const [noteScope, setNoteScope] = useState<NoteScope>("company");
+  const [noteTarget, setNoteTarget] = useState<string>("");
+
+  const setNoteSelection = useCallback((nextScope: NoteScope, nextTarget = "") => {
+    setNoteScope(nextScope);
+    setNoteTarget(nextScope === "company" ? "" : nextTarget.trim());
+  }, []);
 
   // Resources & Proposals
   const [resources, setResources] = useState<Record<string, ResourceState>>({});
@@ -237,6 +252,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     referenceId: selectedReference?.id,
     diagnosticsAgentId,
     usageAgentId,
+    noteScope,
+    noteTarget: noteScope === "company" ? "" : noteTarget,
     taskTab,
     roomFilter,
   };
@@ -254,6 +271,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (opts?.roomFilter !== undefined) setRoomFilter(opts.roomFilter);
     if (opts?.usageAgentId !== undefined) setUsageAgentId(opts.usageAgentId);
     if (opts?.diagnosticsAgentId !== undefined) setDiagnosticsAgentId(opts.diagnosticsAgentId);
+    if (nextSection === "notes" || opts?.noteScope !== undefined || opts?.noteTarget !== undefined) {
+      const nextNote = resolveNoteNavigation(opts);
+      setNoteScope(nextNote.scope);
+      setNoteTarget(nextNote.targetId);
+    }
   }, []);
 
   const goBack = useCallback(() => {
@@ -271,6 +293,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (last.roomFilter) setRoomFilter(last.roomFilter);
       if (last.usageAgentId !== undefined) setUsageAgentId(last.usageAgentId);
       if (last.diagnosticsAgentId !== undefined) setDiagnosticsAgentId(last.diagnosticsAgentId);
+      if (last.noteScope !== undefined || last.noteTarget !== undefined) {
+        const prevNote = resolveNoteNavigation(last);
+        setNoteScope(prevNote.scope);
+        setNoteTarget(prevNote.targetId);
+      }
       if (last.referenceId) setSelectedReference(parseEntityId(last.referenceId));
       return prev.slice(0, -1);
     });
@@ -332,6 +359,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
+  const subscribedNoteScope = section === "notes" ? noteScope : undefined;
+  const subscribedNoteTarget =
+    section === "notes" && noteScope !== "company" ? noteTarget : undefined;
+
   const activeSubscriptions = useMemo<ReadQuery[]>(() => {
     const list: ReadQuery[] = [
       { kind: "status" },
@@ -364,8 +395,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (selectedFileId) {
       list.push({ kind: "file", id: selectedFileId });
     }
+    if (subscribedNoteScope) {
+      const target = subscribedNoteTarget ?? "";
+      const validNoteTarget =
+        subscribedNoteScope === "company" ||
+        (subscribedNoteScope === "project" &&
+          target.startsWith("project_") &&
+          target.length > "project_".length) ||
+        (subscribedNoteScope === "agent" &&
+          target.startsWith("agent_") &&
+          target.length > "agent_".length);
+      if (validNoteTarget) {
+        const id = subscribedNoteScope === "company" ? undefined : target;
+        list.push({ kind: "note", scope: subscribedNoteScope, id });
+        list.push({ kind: "noteHistory", scope: subscribedNoteScope, id });
+      }
+    }
     return list;
-  }, [selectedRoomId, selectedTaskId, selectedAgentId, selectedProjectId, selectedFileId]);
+  }, [
+    subscribedNoteScope,
+    subscribedNoteTarget,
+    selectedRoomId,
+    selectedTaskId,
+    selectedAgentId,
+    selectedProjectId,
+    selectedFileId,
+  ]);
 
   const activeSubscriptionsRef = useRef<ReadQuery[]>(activeSubscriptions);
   activeSubscriptionsRef.current = activeSubscriptions;
@@ -422,6 +477,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const res = await api.connect(opts);
         setSnapshot(res.snapshot);
         setResources({});
+        setNoteScope("company");
+        setNoteTarget("");
         setSection("tasks");
         await refreshCore();
         const [filtersRes, chatsRes, providersRes] = await Promise.all([
@@ -448,6 +505,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setResources({});
     setProposals([]);
     setChats([]);
+    setNoteScope("company");
+    setNoteTarget("");
     setSection("connection");
   }, [writing]);
 
@@ -531,9 +590,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         case "file":
           navigate("files", { fileId: ref.id });
           break;
-        case "note":
-          navigate("notes");
+        case "note": {
+          const sel = noteSelectionFromEntityId(ref.id);
+          if (sel) {
+            navigate("notes", { noteScope: sel.scope, noteTarget: sel.targetId });
+          } else {
+            navigate("notes");
+          }
           break;
+        }
         default:
           setSelectedReference(ref);
           navigate("reference", { referenceId: ref.id });
@@ -842,6 +907,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setUsageAgentId,
     diagnosticsAgentId,
     setDiagnosticsAgentId,
+    noteScope,
+    setNoteScope,
+    noteTarget,
+    setNoteTarget,
+    setNoteSelection,
     connect,
     disconnect,
     getResource,

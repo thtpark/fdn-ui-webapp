@@ -85,4 +85,55 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(conflict.data.ok).toBe(false);
     expect(conflict.data.error.code).toBe("conflict");
   });
+
+  it("isolates shared notes and histories across company, two projects, and agents", async () => {
+    const writeProjectA = await post<{ ok: boolean; response: { data: { revision: number; scope: string; target_id: string } } }>(
+      "/api/mutate",
+      {
+        mutation: {
+          kind: "noteSet",
+          revision: 2,
+          body: {
+            scope: "project",
+            target_id: PREVIEW_IDS.project,
+            content: "Project Fieldwork isolated update",
+          },
+        },
+        operationId: "ui_note_fieldwork_01",
+      },
+    );
+    expect(writeProjectA.status).toBe(200);
+    expect(writeProjectA.data.response.data.scope).toBe("project");
+    expect(writeProjectA.data.response.data.target_id).toBe(PREVIEW_IDS.project);
+
+    const company = await post<{ ok: boolean; response: { data: { content: string; revision: number } } }>(
+      "/api/query",
+      { kind: "note", scope: "company" },
+    );
+    const projectB = await post<{ ok: boolean; response: { data: { content: string; revision: number } } }>(
+      "/api/query",
+      { kind: "note", scope: "project", id: PREVIEW_IDS.foundationProject },
+    );
+    const agentAtlas = await post<{ ok: boolean; response: { data: { content: string; revision: number } } }>(
+      "/api/query",
+      { kind: "note", scope: "agent", id: PREVIEW_IDS.atlas },
+    );
+
+    expect(company.data.response.data.revision).toBe(3);
+    expect(company.data.response.data.content).not.toContain("Project Fieldwork isolated update");
+    expect(projectB.data.response.data.revision).toBe(1);
+    expect(projectB.data.response.data.content).toContain("Foundation Project Notes");
+    expect(agentAtlas.data.response.data.revision).toBe(1);
+    expect(agentAtlas.data.response.data.content).toContain("Atlas's Public Agent Note");
+
+    const missingTarget = await post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+      mutation: {
+        kind: "noteSet",
+        body: { scope: "project", content: "Should fail without target" },
+      },
+      operationId: "ui_note_missing_target_01",
+    });
+    expect(missingTarget.data.ok).toBe(false);
+    expect(missingTarget.data.error.code).toBe("invalid");
+  });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
+import { noteDraftKey, noteSelectionFromEntityId, resolveNoteNavigation } from "../shared/navigation";
 import { checkWritePolicy } from "../shared/writePolicy";
 import type { AgentSnapshot } from "../shared/types";
 
@@ -198,5 +199,60 @@ describe("CLI commands, policies, and entity references", () => {
     expect(entities).toHaveLength(2);
     expect(entities[0].ref.kind).toBe("agent");
     expect(entities[1].ref.kind).toBe("task");
+  });
+
+  it("resolves targeted and untargeted shared notes navigation routes", () => {
+    expect(resolveNoteNavigation()).toEqual({ scope: "company", targetId: "" });
+    expect(resolveNoteNavigation({})).toEqual({ scope: "company", targetId: "" });
+    expect(
+      resolveNoteNavigation({ noteScope: "company", noteTarget: "project_ignored" }),
+    ).toEqual({ scope: "company", targetId: "" });
+    expect(
+      resolveNoteNavigation({
+        noteScope: "project",
+        noteTarget: "  project_44444444444444444444444444444444  ",
+      }),
+    ).toEqual({
+      scope: "project",
+      targetId: "project_44444444444444444444444444444444",
+    });
+    expect(
+      resolveNoteNavigation({
+        noteScope: "agent",
+        noteTarget: "agent_22222222222222222222222222222222",
+      }),
+    ).toEqual({
+      scope: "agent",
+      targetId: "agent_22222222222222222222222222222222",
+    });
+
+    expect(noteSelectionFromEntityId("note:company")).toEqual({ scope: "company", targetId: "" });
+    expect(noteSelectionFromEntityId("note_company")).toEqual({ scope: "company", targetId: "" });
+    expect(noteSelectionFromEntityId("note:project:project_foundation")).toEqual({
+      scope: "project",
+      targetId: "project_foundation",
+    });
+    expect(noteSelectionFromEntityId("note_project_44444444444444444444444444444444")).toEqual({
+      scope: "project",
+      targetId: "project_44444444444444444444444444444444",
+    });
+    expect(noteSelectionFromEntityId("note:agent:agent_22222222222222222222222222222222")).toEqual({
+      scope: "agent",
+      targetId: "agent_22222222222222222222222222222222",
+    });
+    expect(noteSelectionFromEntityId("note_agent_22222222222222222222222222222222")).toEqual({
+      scope: "agent",
+      targetId: "agent_22222222222222222222222222222222",
+    });
+    expect(noteSelectionFromEntityId("note:project:")).toBeNull();
+    expect(noteSelectionFromEntityId("task_55555555555555555555555555555555")).toBeNull();
+
+    expect(noteDraftKey("company", "")).toBe("noteEdit:company");
+    expect(noteDraftKey("project", "project_foundation")).toBe(
+      "noteEdit:project:project_foundation",
+    );
+    expect(noteDraftKey("agent", "agent_22222222222222222222222222222222")).toBe(
+      "noteEdit:agent:agent_22222222222222222222222222222222",
+    );
   });
 });

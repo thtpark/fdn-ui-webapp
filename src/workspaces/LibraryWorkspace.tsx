@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { Activity, Book, Folder, Lock, Plus } from "lucide-react";
-import { LIBRARY_SECTIONS, type LibrarySection } from "@shared/navigation";
+import { LIBRARY_SECTIONS, noteDraftKey, type LibrarySection } from "@shared/navigation";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import { useApp } from "../state/AppContext";
-import { EntityTimestamp, JSONInspector, StateBadge } from "../components/Common";
+import { EntityTimestamp, ErrorNotice, JSONInspector, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
 import { FilesWorkspace } from "./FilesWorkspace";
 import { InformationWorkspace } from "./InformationWorkspace";
@@ -82,6 +82,9 @@ const NotesView: React.FC = () => {
   const {
     agents,
     projects,
+    noteScope: scope,
+    noteTarget: targetId,
+    setNoteSelection,
     getResource,
     loadResource,
     openEditor,
@@ -91,38 +94,71 @@ const NotesView: React.FC = () => {
     resolveEntityLabel,
   } = useApp();
 
-  const [scope, setScope] = useState<"company" | "project" | "agent">("company");
-  const [targetId, setTargetId] = useState<string>("");
-
   useEffect(() => {
     if (scope === "project" && !targetId && projects[0]) {
-      setTargetId(asString(projects[0].id) ?? "");
+      setNoteSelection("project", asString(projects[0].id) ?? "");
     } else if (scope === "agent" && !targetId && agents[0]) {
-      setTargetId(asString(agents[0].id) ?? "");
-    } else if (scope === "company") {
-      setTargetId("");
+      setNoteSelection("agent", asString(agents[0].id) ?? "");
+    } else if (scope === "company" && targetId) {
+      setNoteSelection("company", "");
     }
-  }, [scope, projects, agents, targetId]);
+  }, [scope, projects, agents, targetId, setNoteSelection]);
 
-  const query = { kind: "note" as const, scope, id: scope === "company" ? undefined : targetId };
+  const effectiveTargetId = scope === "company" ? "" : targetId;
+  const hasValidTarget = scope === "company" || Boolean(effectiveTargetId);
+  const query = {
+    kind: "note" as const,
+    scope,
+    id: scope === "company" ? undefined : effectiveTargetId,
+  };
   const histQuery = {
     kind: "noteHistory" as const,
     scope,
-    id: scope === "company" ? undefined : targetId,
+    id: scope === "company" ? undefined : effectiveTargetId,
   };
 
   useEffect(() => {
-    if (scope === "company" || targetId) {
+    if (hasValidTarget) {
       void loadResource(query);
       void loadResource(histQuery);
     }
-  }, [scope, targetId]);
+  }, [scope, effectiveTargetId, hasValidTarget, loadResource]);
 
-  const noteObj = asObject(getResource(query).value);
-  const history = extractItems(getResource(histQuery).value);
+  const noteState = getResource(query);
+  const histState = getResource(histQuery);
+  const rawNoteObj = asObject(noteState.value);
+  const noteMatchesSelection =
+    rawNoteObj !== undefined &&
+    (asString(rawNoteObj.scope) === undefined || asString(rawNoteObj.scope) === scope) &&
+    (scope === "company"
+      ? !asString(rawNoteObj.target_id)
+      : asString(rawNoteObj.target_id) === undefined ||
+        asString(rawNoteObj.target_id) === effectiveTargetId);
+  const noteObj = noteMatchesSelection ? rawNoteObj : undefined;
+  const history = extractItems(histState.value);
+  const scopeLabel =
+    scope === "company" ? "Company" : scope === "project" ? "Project" : "Agent";
+  const targetLabel = effectiveTargetId ? resolveEntityLabel(effectiveTargetId) : "";
+  const noteHeading =
+    scope === "company"
+      ? "Company Note"
+      : effectiveTargetId
+        ? `${scopeLabel}: ${targetLabel}`
+        : `${scopeLabel} Note`;
+  const noteLoaded =
+    hasValidTarget && !noteState.loading && !noteState.failure && noteState.loadedAt !== undefined;
   const canEdit =
     manualAvailable &&
-    (scope === "company" ? isFounder : Boolean(targetId));
+    noteLoaded &&
+    (scope === "company" ? isFounder : Boolean(effectiveTargetId));
+  const hasSelectedProjectOption =
+    scope === "project" &&
+    Boolean(effectiveTargetId) &&
+    projects.some((p) => asString(p.id) === effectiveTargetId);
+  const hasSelectedAgentOption =
+    scope === "agent" &&
+    Boolean(effectiveTargetId) &&
+    agents.some((a) => asString(a.id) === effectiveTargetId);
 
   return (
     <div className="scroll-page">
@@ -145,11 +181,13 @@ const NotesView: React.FC = () => {
               onClick={() =>
                 openEditor({
                   kind: "noteEdit",
-                  target: targetId,
+                  target: effectiveTargetId,
                   revision: asNumber(noteObj?.revision) ?? 0,
+                  contextTitle: noteHeading,
+                  draftKey: noteDraftKey(scope, effectiveTargetId),
                   initial: {
                     scope,
-                    target_id: targetId,
+                    target_id: effectiveTargetId,
                     content: asString(noteObj?.content) ?? "",
                   },
                 })
@@ -168,8 +206,13 @@ const NotesView: React.FC = () => {
                 type="button"
                 className={scope === s ? "active" : ""}
                 onClick={() => {
-                  setScope(s);
-                  setTargetId("");
+                  if (s === "company") {
+                    setNoteSelection("company", "");
+                  } else if (s === "project") {
+                    setNoteSelection("project", asString(projects[0]?.id) ?? "");
+                  } else {
+                    setNoteSelection("agent", asString(agents[0]?.id) ?? "");
+                  }
                 }}
               >
                 {s.charAt(0).toUpperCase() + s.slice(1)}
@@ -177,7 +220,17 @@ const NotesView: React.FC = () => {
             ))}
           </div>
           {scope === "project" && (
-            <select className="select" style={{ width: 220 }} value={targetId} onChange={(e) => setTargetId(e.target.value)}>
+            <select
+              className="select"
+              aria-label="Project note target"
+              data-testid="note-target-select"
+              style={{ width: 220 }}
+              value={effectiveTargetId}
+              onChange={(e) => setNoteSelection("project", e.target.value)}
+            >
+              {effectiveTargetId && !hasSelectedProjectOption && (
+                <option value={effectiveTargetId}>{targetLabel}</option>
+              )}
               {projects.map((p) => (
                 <option key={asString(p.id)} value={asString(p.id)}>
                   {asString(p.name)}
@@ -186,7 +239,17 @@ const NotesView: React.FC = () => {
             </select>
           )}
           {scope === "agent" && (
-            <select className="select" style={{ width: 220 }} value={targetId} onChange={(e) => setTargetId(e.target.value)}>
+            <select
+              className="select"
+              aria-label="Agent note target"
+              data-testid="note-target-select"
+              style={{ width: 220 }}
+              value={effectiveTargetId}
+              onChange={(e) => setNoteSelection("agent", e.target.value)}
+            >
+              {effectiveTargetId && !hasSelectedAgentOption && (
+                <option value={effectiveTargetId}>{targetLabel}</option>
+              )}
               {agents.map((a) => (
                 <option key={asString(a.id)} value={asString(a.id)}>
                   {asString(a.name)}
@@ -196,21 +259,30 @@ const NotesView: React.FC = () => {
           )}
         </div>
 
+        {noteState.failure && <ErrorNotice message={noteState.failure} />}
+        {histState.failure && <ErrorNotice message={histState.failure} />}
+
         <div className="card">
           <div className="row-between" style={{ marginBottom: 10 }}>
             <div className="row">
-              <strong>
-                {scope === "company" ? "Company Note" : `${scope}: ${resolveEntityLabel(targetId)}`}
-              </strong>
+              <strong data-testid="note-heading">{noteHeading}</strong>
               <span className="badge badge-neutral">Rev {asNumber(noteObj?.revision) ?? 0}</span>
             </div>
             <EntityTimestamp seconds={asNumber(noteObj?.updated_at)} label="Updated" />
           </div>
-          <MarkdownContent text={asString(noteObj?.content) || "Explicitly empty."} />
+          {noteState.loading && noteObj === undefined ? (
+            <span className="small muted">Loading notes...</span>
+          ) : (
+            <MarkdownContent text={asString(noteObj?.content) || "Explicitly empty."} />
+          )}
         </div>
 
         {history.length > 0 && (
-          <JSONInspector value={{ items: history.slice(0, 3) }} title={`Latest history (${history.length})`} />
+          <JSONInspector
+            key={`${scope}:${effectiveTargetId}`}
+            value={{ items: history.slice(0, 3) }}
+            title={`Latest history (${history.length})`}
+          />
         )}
       </div>
     </div>

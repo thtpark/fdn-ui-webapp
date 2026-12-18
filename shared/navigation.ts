@@ -209,6 +209,13 @@ export function filterAndSortTasks(tasks: JSONValue[], filters: TaskFilters): JS
     });
 }
 
+export type NoteScope = "company" | "project" | "agent";
+
+export interface NoteSelection {
+  scope: NoteScope;
+  targetId: string;
+}
+
 export interface WorkspaceRoute {
   section: WorkspaceSection;
   taskId?: string;
@@ -220,8 +227,48 @@ export interface WorkspaceRoute {
   referenceId?: string;
   diagnosticsAgentId?: string;
   usageAgentId?: string;
-  noteScope?: "company" | "project" | "agent";
+  noteScope?: NoteScope;
   noteTarget?: string;
   taskTab?: "focus" | "board" | "list";
   roomFilter?: "all" | "direct" | "group" | "project";
+}
+
+export function resolveNoteNavigation(
+  opts?: Pick<WorkspaceRoute, "noteScope" | "noteTarget">,
+): NoteSelection {
+  if (opts?.noteScope === "project" || opts?.noteScope === "agent") {
+    return {
+      scope: opts.noteScope,
+      targetId: (opts.noteTarget ?? "").trim(),
+    };
+  }
+  return { scope: "company", targetId: "" };
+}
+
+export function noteSelectionFromEntityId(id: string): NoteSelection | null {
+  const trimmed = id.trim();
+  if (trimmed === "note:company" || trimmed === "note_company") {
+    return { scope: "company", targetId: "" };
+  }
+  if (trimmed.startsWith("note:project:")) {
+    const target = trimmed.slice("note:project:".length).trim();
+    return target ? { scope: "project", targetId: target } : null;
+  }
+  if (trimmed.startsWith("note_project_")) {
+    const target = trimmed.slice("note_".length).trim();
+    return target.length > "project_".length ? { scope: "project", targetId: target } : null;
+  }
+  if (trimmed.startsWith("note:agent:")) {
+    const target = trimmed.slice("note:agent:".length).trim();
+    return target ? { scope: "agent", targetId: target } : null;
+  }
+  if (trimmed.startsWith("note_agent_")) {
+    const target = trimmed.slice("note_".length).trim();
+    return target.length > "agent_".length ? { scope: "agent", targetId: target } : null;
+  }
+  return null;
+}
+
+export function noteDraftKey(scope: NoteScope, targetId: string): string {
+  return scope === "company" ? "noteEdit:company" : `noteEdit:${scope}:${targetId}`;
 }

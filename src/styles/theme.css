@@ -503,6 +503,17 @@ textarea {
   font-size: 13px;
 }
 
+.outcome-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--green-soft);
+  color: var(--green);
+  font-size: 13px;
+}
+
 /* Split Layouts */
 .split-pane {
   display: flex;

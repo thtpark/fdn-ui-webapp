@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
+  CheckCircle2,
   Code,
   Copy,
   Download,
@@ -10,6 +11,7 @@ import {
   Grid,
   Image as ImageIcon,
   List as ListIcon,
+  RefreshCw,
   Search,
   Send,
   Share2,
@@ -19,9 +21,31 @@ import {
   X,
 } from "lucide-react";
 import type { JSONObject } from "@shared/types";
-import { asArray, asBool, asNumber, asString, extractItems } from "@shared/types";
+import { asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import {
+  buildFileDeleteMutation,
+  buildFileGrantMutation,
+  buildFilePublishMutation,
+  fileAccessLabel,
+  fileHasExplicitGrantList,
+  fileMediaType,
+  fileRevision,
+  fileSharedWith,
+  fileShortAccessBadge,
+  fileState,
+  fileTransferRecipient,
+  formatFileOwnerError,
+  formatFileOwnerOutcome,
+  isFileAutoDelete,
+  isFileDeleted,
+  isFileOwner,
+  isFileRegistryCustody,
+  isFileSharedWithActor,
+  isFileTeamReadable,
+  validateFileOwnerReason,
+} from "@shared/fileOwnerOps";
 import { useApp } from "../state/AppContext";
-import { EntityTimestamp, formatBytes, JSONInspector, StateBadge } from "../components/Common";
+import { EntityTimestamp, ErrorNotice, formatBytes, JSONInspector, StateBadge } from "../components/Common";
 
 type FileLocation =
   | "all"
@@ -57,6 +81,35 @@ export const FilesWorkspace: React.FC = () => {
   const [showInspector, setShowInspector] = useState(true);
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+
+  // Owner operation state (publish / grant / revoke / delete)
+  const [shareFileId, setShareFileId] = useState<string | null>(null);
+  const [shareTargetSnapshot, setShareTargetSnapshot] = useState<JSONObject | null>(null);
+  const [shareExpectedRevision, setShareExpectedRevision] = useState<number | undefined>();
+  const [shareReason, setShareReason] = useState("");
+  const [shareError, setShareError] = useState<string | null>(null);
+  const [shareErrorCode, setShareErrorCode] = useState<string | undefined>();
+  const [shareOutcome, setShareOutcome] = useState<{ kind: "success" | "warning"; message: string } | null>(null);
+
+  const [deleteFileId, setDeleteFileId] = useState<string | null>(null);
+  const [deleteTargetSnapshot, setDeleteTargetSnapshot] = useState<JSONObject | null>(null);
+  const [deleteExpectedRevision, setDeleteExpectedRevision] = useState<number | undefined>();
+  const [deleteReason, setDeleteReason] = useState("");
+  const [deleteConfirmed, setDeleteConfirmed] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteErrorCode, setDeleteErrorCode] = useState<string | undefined>();
+
+  const [pendingOwnerAction, setPendingOwnerAction] = useState<string | null>(null);
+  const [workspaceOutcome, setWorkspaceOutcome] = useState<{
+    kind: "success" | "warning";
+    message: string;
+    fileId?: string;
+    deleted?: boolean;
+  } | null>(null);
+
+  const shareReasonRef = useRef<HTMLInputElement | null>(null);
+  const deleteReasonRef = useRef<HTMLInputElement | null>(null);
 
   // Upload form
   const [uploadName, setUploadName] = useState("");
@@ -68,38 +121,33 @@ export const FilesWorkspace: React.FC = () => {
   const [uploadAutoDelete, setUploadAutoDelete] = useState(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const inManualMode =
+    snapshot.connected &&
+    snapshot.actor?.active === true &&
+    snapshot.actor?.mode === "manual";
+
   useEffect(() => {
     void loadResource({ kind: "files", archived: location === "trash" });
-  }, [location]);
+  }, [location, loadResource]);
 
-  const rawFiles = extractItems(
-    getResource({ kind: "files", archived: location === "trash" }).value,
-  );
-
-  const fileMime = (f: JSONObject) => asString(f.media_type) ?? asString(f.mime_type) ?? "";
-  const filePublished = (f: JSONObject) => asBool(f.team_readable) ?? asBool(f.published) ?? false;
-  const fileAutoDelete = (f: JSONObject) =>
-    asBool(f.delete_after_download) ?? asBool(f.auto_delete_after_download) ?? false;
+  const activeFiles = extractItems(getResource({ kind: "files", archived: false }).value);
+  const archivedFiles = extractItems(getResource({ kind: "files", archived: true }).value);
+  const rawFiles = location === "trash" ? archivedFiles : activeFiles;
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const actorId = snapshot.actor?.id ?? "";
     return rawFiles
       .filter((f) => {
-        const deleted = asBool(f.deleted) ?? asString(f.state) === "deleted";
+        const deleted = isFileDeleted(f);
         if (location === "trash") return deleted;
         if (deleted) return false;
-        const mime = fileMime(f);
+        const mime = fileMediaType(f);
         const name = (asString(f.name) ?? "").toLowerCase();
-        if (location === "team" && !filePublished(f)) return false;
+        if (location === "team" && !isFileTeamReadable(f)) return false;
         if (location === "mine" && asString(f.owner_id) !== actorId) return false;
-        if (
-          location === "shared_with_me" &&
-          !(asArray(f.shared_with) ?? []).some((x) => asString(x) === actorId)
-        ) {
-          return false;
-        }
-        if (location === "transfers" && !asString(f.recipient_id)) return false;
+        if (location === "shared_with_me" && !isFileSharedWithActor(f, actorId)) return false;
+        if (location === "transfers" && !fileTransferRecipient(f)) return false;
         if (location === "media" && !mime.startsWith("image/") && !mime.startsWith("video/")) {
           return false;
         }
@@ -121,7 +169,7 @@ export const FilesWorkspace: React.FC = () => {
         if (sortBy === "name") return (asString(a.name) ?? "").localeCompare(asString(b.name) ?? "");
         if (sortBy === "size") return (asNumber(b.size) ?? 0) - (asNumber(a.size) ?? 0);
         if (sortBy === "kind") {
-          return fileMime(a).localeCompare(fileMime(b));
+          return fileMediaType(a).localeCompare(fileMediaType(b));
         }
         return (asNumber(b.created_at) ?? 0) - (asNumber(a.created_at) ?? 0);
       });
@@ -133,10 +181,270 @@ export const FilesWorkspace: React.FC = () => {
     }
   }, [selectedFileId, filtered, setSelectedFileId]);
 
-  const selected = useMemo(
-    () => filtered.find((f) => asString(f.id) === selectedFileId),
-    [filtered, selectedFileId],
-  );
+  const selectedDetailState = selectedFileId
+    ? getResource({ kind: "file", id: selectedFileId })
+    : undefined;
+  const selectedDetail = !selectedDetailState?.failure
+    ? asObject(selectedDetailState?.value)
+    : undefined;
+
+  const selected = useMemo(() => {
+    const listItem = filtered.find((f) => asString(f.id) === selectedFileId);
+    if (!listItem) return undefined;
+    if (
+      selectedDetail &&
+      asString(selectedDetail.id) === asString(listItem.id) &&
+      (location === "trash" ? isFileDeleted(selectedDetail) : !isFileDeleted(selectedDetail)) &&
+      (fileRevision(selectedDetail) ?? 0) > (fileRevision(listItem) ?? 0)
+    ) {
+      return selectedDetail;
+    }
+    return listItem;
+  }, [filtered, selectedFileId, selectedDetail, location]);
+
+  const findLiveFileById = (id: string | null): JSONObject | undefined => {
+    if (!id) return undefined;
+    const candidates: JSONObject[] = [];
+    const detailState = getResource({ kind: "file", id });
+    const detailObj = !detailState.failure ? asObject(detailState.value) : undefined;
+    if (detailObj && asString(detailObj.id) === id) candidates.push(detailObj);
+    const activeMatch = activeFiles.find((f) => asString(f.id) === id);
+    if (activeMatch) candidates.push(activeMatch);
+    const archivedMatch = archivedFiles.find((f) => asString(f.id) === id);
+    if (archivedMatch) candidates.push(archivedMatch);
+    if (candidates.length === 0) return undefined;
+    return candidates.reduce((best, item) =>
+      (fileRevision(item) ?? 0) > (fileRevision(best) ?? 0) ? item : best,
+    );
+  };
+
+  const shareTarget = showShareModal
+    ? findLiveFileById(shareFileId) ?? shareTargetSnapshot ?? undefined
+    : undefined;
+  const deleteTarget = showDeleteModal
+    ? findLiveFileById(deleteFileId) ?? deleteTargetSnapshot ?? undefined
+    : undefined;
+
+  const openShareModal = (file: JSONObject) => {
+    const id = asString(file.id) ?? null;
+    setShareFileId(id);
+    setShareTargetSnapshot(file);
+    setShareExpectedRevision(fileRevision(file));
+    setShareReason("");
+    setShareError(null);
+    setShareErrorCode(undefined);
+    setShareOutcome(null);
+    setShowShareModal(true);
+  };
+
+  const closeShareModal = () => {
+    if (pendingOwnerAction !== null) return;
+    setShowShareModal(false);
+    setShareError(null);
+    setShareErrorCode(undefined);
+    setShareOutcome(null);
+  };
+
+  const openDeleteModal = (file: JSONObject) => {
+    const id = asString(file.id) ?? null;
+    setDeleteFileId(id);
+    setDeleteTargetSnapshot(file);
+    setDeleteExpectedRevision(fileRevision(file));
+    setDeleteReason("");
+    setDeleteConfirmed(false);
+    setDeleteError(null);
+    setDeleteErrorCode(undefined);
+    setShowDeleteModal(true);
+  };
+
+  const closeDeleteModal = () => {
+    if (pendingOwnerAction !== null) return;
+    setShowDeleteModal(false);
+    setDeleteError(null);
+    setDeleteErrorCode(undefined);
+  };
+
+  const reloadFileForModal = async (fileId: string, which: "share" | "delete") => {
+    setPendingOwnerAction("reload");
+    try {
+      const [detailRes] = await Promise.all([
+        loadResource({ kind: "file", id: fileId }),
+        loadResource({ kind: "files", archived: false }),
+        loadResource({ kind: "files", archived: true }),
+      ]);
+      const fresh = !detailRes.failure ? asObject(detailRes.value) : undefined;
+      const freshRev = fresh ? fileRevision(fresh) : undefined;
+      if (which === "share") {
+        if (fresh) setShareTargetSnapshot(fresh);
+        if (freshRev !== undefined) setShareExpectedRevision(freshRev);
+        setShareError(null);
+        setShareErrorCode(undefined);
+      } else {
+        if (fresh) setDeleteTargetSnapshot(fresh);
+        if (freshRev !== undefined) setDeleteExpectedRevision(freshRev);
+        setDeleteError(null);
+        setDeleteErrorCode(undefined);
+      }
+    } finally {
+      setPendingOwnerAction(null);
+    }
+  };
+
+  const handlePublishSubmit = async () => {
+    if (!shareTarget) return;
+    const fileId = asString(shareTarget.id) ?? "";
+    const fileName = asString(shareTarget.name) ?? fileId;
+    const validation = validateFileOwnerReason(shareReason, "publish");
+    if (!validation.valid) {
+      setShareError(validation.error ?? "Enter a reason before publishing.");
+      setShareErrorCode("invalid");
+      setShareOutcome(null);
+      shareReasonRef.current?.focus();
+      return;
+    }
+
+    setPendingOwnerAction("publish");
+    setShareError(null);
+    setShareErrorCode(undefined);
+    setShareOutcome(null);
+    try {
+      const res = await executeMutation(
+        buildFilePublishMutation(fileId, validation.reason, shareExpectedRevision),
+        { refreshQueries: [{ kind: "files", archived: false }, { kind: "file", id: fileId }] },
+      );
+      if (!res.ok) {
+        setShareError(
+          formatFileOwnerError({ action: "publish", message: res.error, code: res.errorCode }),
+        );
+        setShareErrorCode(res.errorCode);
+        return;
+      }
+      const outcome = formatFileOwnerOutcome({
+        action: "publish",
+        fileName,
+        previousRevision: shareExpectedRevision,
+        result: res.result,
+      });
+      const updated = asObject(res.result);
+      if (updated) setShareTargetSnapshot(updated);
+      if (outcome.nextRevision !== undefined) setShareExpectedRevision(outcome.nextRevision);
+      setShareReason("");
+      setShareOutcome({ kind: outcome.kind, message: outcome.message });
+      setWorkspaceOutcome({ kind: outcome.kind, message: outcome.message, fileId });
+      setNotice(outcome.message);
+    } finally {
+      setPendingOwnerAction(null);
+    }
+  };
+
+  const handleGrantSubmit = async (agentId: string, agentName: string, revoke: boolean) => {
+    if (!shareTarget) return;
+    const fileId = asString(shareTarget.id) ?? "";
+    const fileName = asString(shareTarget.name) ?? fileId;
+    const action = revoke ? "revoke" : "grant";
+    const validation = validateFileOwnerReason(shareReason, action);
+    if (!validation.valid) {
+      setShareError(validation.error ?? "Enter a reason before changing file grants.");
+      setShareErrorCode("invalid");
+      setShareOutcome(null);
+      shareReasonRef.current?.focus();
+      return;
+    }
+
+    setPendingOwnerAction(`${action}:${agentId}`);
+    setShareError(null);
+    setShareErrorCode(undefined);
+    setShareOutcome(null);
+    try {
+      const res = await executeMutation(
+        buildFileGrantMutation(fileId, agentId, revoke, validation.reason, shareExpectedRevision),
+        { refreshQueries: [{ kind: "files", archived: false }, { kind: "file", id: fileId }] },
+      );
+      if (!res.ok) {
+        setShareError(
+          formatFileOwnerError({ action, message: res.error, code: res.errorCode }),
+        );
+        setShareErrorCode(res.errorCode);
+        return;
+      }
+      const outcome = formatFileOwnerOutcome({
+        action,
+        fileName,
+        actorLabel: agentName,
+        agentId,
+        previousRevision: shareExpectedRevision,
+        result: res.result,
+      });
+      const updated = asObject(res.result);
+      if (updated) setShareTargetSnapshot(updated);
+      if (outcome.nextRevision !== undefined) setShareExpectedRevision(outcome.nextRevision);
+      setShareReason("");
+      setShareOutcome({ kind: outcome.kind, message: outcome.message });
+      setWorkspaceOutcome({ kind: outcome.kind, message: outcome.message, fileId });
+      setNotice(outcome.message);
+    } finally {
+      setPendingOwnerAction(null);
+    }
+  };
+
+  const handleDeleteSubmit = async () => {
+    if (!deleteTarget) return;
+    const fileId = asString(deleteTarget.id) ?? "";
+    const fileName = asString(deleteTarget.name) ?? fileId;
+    const validation = validateFileOwnerReason(deleteReason, "delete");
+    if (!validation.valid) {
+      setDeleteError(validation.error ?? "Enter a reason before deleting file bytes.");
+      setDeleteErrorCode("invalid");
+      deleteReasonRef.current?.focus();
+      return;
+    }
+    if (!deleteConfirmed) {
+      setDeleteError("Confirm deletion before removing file bytes.");
+      setDeleteErrorCode("invalid");
+      return;
+    }
+
+    setPendingOwnerAction("delete");
+    setDeleteError(null);
+    setDeleteErrorCode(undefined);
+    try {
+      const res = await executeMutation(
+        buildFileDeleteMutation(fileId, validation.reason, deleteExpectedRevision),
+        {
+          refreshQueries: [
+            { kind: "files", archived: false },
+            { kind: "files", archived: true },
+            { kind: "file", id: fileId },
+          ],
+        },
+      );
+      if (!res.ok) {
+        setDeleteError(
+          formatFileOwnerError({ action: "delete", message: res.error, code: res.errorCode }),
+        );
+        setDeleteErrorCode(res.errorCode);
+        return;
+      }
+      const outcome = formatFileOwnerOutcome({
+        action: "delete",
+        fileName,
+        previousRevision: deleteExpectedRevision,
+        result: res.result,
+      });
+      setWorkspaceOutcome({
+        kind: outcome.kind,
+        message: outcome.message,
+        fileId,
+        deleted: outcome.kind === "success",
+      });
+      setNotice(outcome.message);
+      setShowDeleteModal(false);
+      setDeleteReason("");
+      setDeleteConfirmed(false);
+    } finally {
+      setPendingOwnerAction(null);
+    }
+  };
 
   const handleFilePicked = (file: File) => {
     setUploadName(file.name);
@@ -279,6 +587,42 @@ export const FilesWorkspace: React.FC = () => {
           </div>
         </div>
 
+        {workspaceOutcome && (
+          <div style={{ padding: "10px 16px 0" }}>
+            <div
+              className={workspaceOutcome.kind === "success" ? "outcome-notice" : "error-notice"}
+              role={workspaceOutcome.kind === "success" ? "status" : "alert"}
+              data-testid="files-outcome-banner"
+              style={{ alignItems: "center" }}
+            >
+              {workspaceOutcome.kind === "success" && (
+                <CheckCircle2 size={16} style={{ flexShrink: 0 }} />
+              )}
+              <span style={{ flex: 1 }}>{workspaceOutcome.message}</span>
+              {workspaceOutcome.deleted && location !== "trash" && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    if (workspaceOutcome.fileId) setSelectedFileId(workspaceOutcome.fileId);
+                    setLocation("trash");
+                  }}
+                >
+                  View in Recently Deleted
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                aria-label="Dismiss file outcome"
+                onClick={() => setWorkspaceOutcome(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        )}
+
         <div style={{ flex: 1, overflowY: "auto" }}>
           {filtered.length === 0 ? (
             <div style={{ padding: 32, textAlign: "center" }} className="muted">
@@ -308,7 +652,7 @@ export const FilesWorkspace: React.FC = () => {
                     </strong>
                     <div className="row-between small muted">
                       <span>{formatBytes(asNumber(f.size))}</span>
-                      <span>{filePublished(f) ? "Team" : asString(f.recipient_id) ? "Transfer" : "Private"}</span>
+                      <span>{fileShortAccessBadge(f)}</span>
                     </div>
                   </button>
                 );
@@ -340,10 +684,18 @@ export const FilesWorkspace: React.FC = () => {
                       <td><strong>{asString(f.name)}</strong></td>
                       <td><EntityTimestamp seconds={asNumber(f.created_at)} /></td>
                       <td>{formatBytes(asNumber(f.size))}</td>
-                      <td className="mono small">{fileMime(f)}</td>
+                      <td className="mono small">{fileMediaType(f)}</td>
                       <td>
                         <StateBadge
-                          text={filePublished(f) ? "Team" : asString(f.recipient_id) ? "Direct Transfer" : "Private"}
+                          text={
+                            isFileDeleted(f)
+                              ? "Deleted"
+                              : isFileTeamReadable(f)
+                                ? "Team"
+                                : fileTransferRecipient(f)
+                                  ? "Direct Transfer"
+                                  : "Private"
+                          }
                         />
                       </td>
                     </tr>
@@ -389,7 +741,7 @@ export const FilesWorkspace: React.FC = () => {
           </div>
           <div>
             <strong>{asString(selected.name)}</strong>
-            <div className="small muted mono">{fileMime(selected)} · {formatBytes(asNumber(selected.size))}</div>
+            <div className="small muted mono">{fileMediaType(selected)} · {formatBytes(asNumber(selected.size))}</div>
           </div>
 
           <div className="row wrap">
@@ -403,13 +755,15 @@ export const FilesWorkspace: React.FC = () => {
             >
               <Copy size={12} /> Copy @ref
             </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => setShowShareModal(true)}
-            >
-              <Share2 size={12} /> Share
-            </button>
+            {!isFileDeleted(selected) && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => openShareModal(selected)}
+              >
+                <Share2 size={12} /> Share
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-sm"
@@ -430,37 +784,70 @@ export const FilesWorkspace: React.FC = () => {
             )}
           </div>
 
-          <div className="card" style={{ padding: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+          <div
+            className="card"
+            data-testid="file-inspector-summary"
+            style={{ padding: 10, display: "flex", flexDirection: "column", gap: 6 }}
+          >
             <div className="row-between small">
               <span className="muted">Owner</span>
-              <strong>{resolveEntityLabel(asString(selected.owner_id) ?? "")}</strong>
+              <strong data-testid="file-inspector-owner">
+                {resolveEntityLabel(asString(selected.owner_id) ?? "")}
+              </strong>
+            </div>
+            <div className="row-between small">
+              <span className="muted">State</span>
+              <span data-testid="file-inspector-state">
+                <StateBadge text={fileState(selected)} />
+              </span>
             </div>
             <div className="row-between small">
               <span className="muted">Access</span>
-              <span>{filePublished(selected) ? "Team-readable" : "Private / Explicit grants"}</span>
+              <span data-testid="file-inspector-access">
+                {fileAccessLabel(selected, resolveEntityLabel)}
+              </span>
             </div>
+            <div className="row-between small">
+              <span className="muted">Revision</span>
+              <span className="mono" data-testid="file-inspector-revision">
+                {fileRevision(selected) !== undefined ? `rev ${fileRevision(selected)}` : "Not reported"}
+              </span>
+            </div>
+            {isFileTeamReadable(selected) && asString(selected.published_by) && (
+              <div className="row-between small">
+                <span className="muted">Published by</span>
+                <span>{resolveEntityLabel(asString(selected.published_by) ?? "")}</span>
+              </div>
+            )}
+            {isFileTeamReadable(selected) && asNumber(selected.published_at) && (
+              <div className="row-between small">
+                <span className="muted">Published</span>
+                <EntityTimestamp seconds={asNumber(selected.published_at)} />
+              </div>
+            )}
+            {isFileDeleted(selected) && asNumber(selected.deleted_at) && (
+              <div className="row-between small">
+                <span className="muted">Deleted</span>
+                <EntityTimestamp seconds={asNumber(selected.deleted_at)} />
+              </div>
+            )}
             <div className="row-between small">
               <span className="muted">SHA-256</span>
               <span className="mono">{(asString(selected.sha256) ?? "").slice(0, 14)}…</span>
             </div>
-            {fileAutoDelete(selected) && (
+            {isFileAutoDelete(selected) && (
               <div className="small" style={{ color: "var(--orange)" }}>
                 Auto-deletes after receiver&apos;s verified download receipt.
               </div>
             )}
           </div>
 
-          {asString(selected.owner_id) === snapshot.actor?.id && !asBool(selected.deleted) && (
+          {isFileOwner(selected, snapshot.actor?.id) && !isFileDeleted(selected) && (
             <button
               type="button"
               className="btn btn-danger btn-sm"
               disabled={!manualAvailable}
-              onClick={() =>
-                void executeMutation(
-                  { kind: "fileDelete", target: asString(selected.id) },
-                  { refreshQueries: [{ kind: "files", archived: false }] },
-                )
-              }
+              onClick={() => openDeleteModal(selected)}
             >
               <Trash2 size={13} /> Delete file bytes
             </button>
@@ -559,73 +946,442 @@ export const FilesWorkspace: React.FC = () => {
       )}
 
       {/* Share / Grants Modal */}
-      {showShareModal && selected && (
-        <div className="modal-backdrop" onClick={() => setShowShareModal(false)}>
-          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <strong>Share · {asString(selected.name)}</strong>
-              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setShowShareModal(false)}>
-                <X size={16} />
-              </button>
-            </div>
-            <div className="modal-body">
-              {!asBool(selected.published) && (
+      {showShareModal && shareTarget && (() => {
+        const targetId = asString(shareTarget.id) ?? "";
+        const ownerId = asString(shareTarget.owner_id) ?? "";
+        const ownerLabel = resolveEntityLabel(ownerId);
+        const targetIsOwner = isFileOwner(shareTarget, snapshot.actor?.id);
+        const targetPublished = isFileTeamReadable(shareTarget);
+        const targetDeleted = isFileDeleted(shareTarget);
+        const targetState = fileState(shareTarget);
+        const targetTransferTo = fileTransferRecipient(shareTarget);
+        const targetRegistryCustody = isFileRegistryCustody(shareTarget);
+        const targetLiveRevision = fileRevision(shareTarget);
+        const hasExplicitGrants = fileHasExplicitGrantList(shareTarget);
+        const explicitGrantIds = fileSharedWith(shareTarget);
+        const revisionDrifted =
+          pendingOwnerAction === null &&
+          shareExpectedRevision !== undefined &&
+          targetLiveRevision !== undefined &&
+          targetLiveRevision !== shareExpectedRevision;
+        const eligibleAgents = agents.filter(
+          (a) => asString(a.id) !== ownerId && asBool(a.active) !== false,
+        );
+
+        return (
+          <div className="modal-backdrop" onClick={closeShareModal}>
+            <div
+              className="modal-panel"
+              role="dialog"
+              aria-modal="true"
+              aria-label={`Share ${asString(shareTarget.name) ?? "file"}`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="modal-header">
+                <div>
+                  <strong>Share &amp; Access · {asString(shareTarget.name)}</strong>
+                  <div className="small muted">
+                    Owner: {ownerLabel} · {fileAccessLabel(shareTarget, resolveEntityLabel)}
+                    {targetLiveRevision !== undefined ? ` · rev ${targetLiveRevision}` : ""}
+                  </div>
+                </div>
                 <button
                   type="button"
-                  className="btn btn-primary"
-                  disabled={!manualAvailable}
-                  onClick={() =>
-                    void executeMutation(
-                      { kind: "filePublish", target: asString(selected.id) },
-                      { refreshQueries: [{ kind: "files", archived: false }] },
-                    )
-                  }
+                  className="btn btn-sm btn-ghost"
+                  aria-label="Close share dialog"
+                  onClick={closeShareModal}
                 >
-                  <Globe size={14} /> Publish to entire team
+                  <X size={16} />
                 </button>
-              )}
-              <div className="field-group">
-                <label className="field-label">Explicit agent read grants</label>
-                {agents
-                  .filter((a) => asString(a.id) !== asString(selected.owner_id))
-                  .map((a) => {
-                    const aid = asString(a.id) ?? "";
-                    const granted = (asArray(selected.shared_with) ?? []).some(
-                      (x) => asString(x) === aid,
-                    );
-                    return (
-                      <div key={aid} className="row-between">
-                        <span>{asString(a.name)}</span>
+              </div>
+              <div className="modal-body">
+                {!inManualMode && (
+                  <ErrorNotice message="Publishing and changing file grants require connected Manual mode." />
+                )}
+                {!targetIsOwner && (
+                  <div className="small muted">
+                    Owned by <strong>{ownerLabel}</strong>. Only the file owner can publish or update read grants.
+                  </div>
+                )}
+                {targetRegistryCustody && (
+                  <div className="small" style={{ color: "var(--orange)" }}>
+                    This file is in immutable registry custody; original ownership grants no release deletion or re-sharing.
+                  </div>
+                )}
+                {revisionDrifted && (
+                  <div
+                    className="error-notice"
+                    role="status"
+                    data-testid="share-revision-drift"
+                    style={{ alignItems: "center" }}
+                  >
+                    <span style={{ flex: 1 }}>
+                      This file changed on the server (rev {shareExpectedRevision} -&gt; rev {targetLiveRevision}). Review current access or sync before submitting.
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setShareExpectedRevision(targetLiveRevision);
+                        setShareError(null);
+                        setShareErrorCode(undefined);
+                      }}
+                    >
+                      Use rev {targetLiveRevision}
+                    </button>
+                  </div>
+                )}
+                {shareError && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <ErrorNotice message={shareError} />
+                    {shareErrorCode === "conflict" && targetId && (
+                      <div>
                         <button
                           type="button"
-                          className={`btn btn-sm ${granted ? "btn-danger" : ""}`}
-                          disabled={!manualAvailable}
-                          onClick={() =>
-                            void executeMutation(
-                              {
-                                kind: "fileGrant",
-                                target: asString(selected.id),
-                                body: { agent_id: aid, revoke: granted },
-                              },
-                              { refreshQueries: [{ kind: "files", archived: false }] },
-                            )
-                          }
+                          className="btn btn-sm"
+                          disabled={pendingOwnerAction !== null}
+                          onClick={() => void reloadFileForModal(targetId, "share")}
                         >
-                          {granted ? "Revoke" : "Grant access"}
+                          <RefreshCw size={12} /> Reload latest metadata
                         </button>
                       </div>
-                    );
-                  })}
+                    )}
+                  </div>
+                )}
+                {shareOutcome && (
+                  <div
+                    className={shareOutcome.kind === "success" ? "outcome-notice" : "error-notice"}
+                    role={shareOutcome.kind === "success" ? "status" : "alert"}
+                    data-testid="share-outcome"
+                  >
+                    {shareOutcome.kind === "success" && (
+                      <CheckCircle2 size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+                    )}
+                    <span>{shareOutcome.message}</span>
+                  </div>
+                )}
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="file-share-reason">
+                    Reason (required)
+                  </label>
+                  <input
+                    id="file-share-reason"
+                    ref={shareReasonRef}
+                    className="input"
+                    aria-required="true"
+                    placeholder="Explain why you are publishing or changing read access..."
+                    value={shareReason}
+                    onChange={(e) => {
+                      setShareReason(e.target.value);
+                      if (shareError) {
+                        setShareError(null);
+                        setShareErrorCode(undefined);
+                      }
+                    }}
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label">Team publication</label>
+                  {targetPublished ? (
+                    <div className="row-between small card" style={{ padding: "8px 10px" }}>
+                      <div className="row">
+                        <StateBadge text="Team-readable" />
+                        <span>All active team actors can read this file.</span>
+                      </div>
+                      {asString(shareTarget.published_by) && (
+                        <span className="muted">
+                          by {resolveEntityLabel(asString(shareTarget.published_by) ?? "")}
+                        </span>
+                      )}
+                    </div>
+                  ) : targetDeleted ? (
+                    <div className="small muted">Deleted files cannot be published to the team.</div>
+                  ) : targetTransferTo ? (
+                    <div className="small muted">
+                      Direct transfers are restricted to {resolveEntityLabel(targetTransferTo)} and cannot be published to the team.
+                    </div>
+                  ) : targetState !== "ready" ? (
+                    <div className="small muted">
+                      Finalize this file upload (current state: {targetState}) before publishing to the team.
+                    </div>
+                  ) : (
+                    <div>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={!manualAvailable || pendingOwnerAction !== null}
+                        onClick={() => void handlePublishSubmit()}
+                      >
+                        <Globe size={14} />{" "}
+                        {pendingOwnerAction === "publish" ? "Publishing..." : "Publish to entire team"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="field-group">
+                  <label className="field-label">Explicit agent read grants</label>
+                  {targetPublished ? (
+                    <div className="small muted">
+                      Team-readable files are already accessible to every active team actor; individual grants apply only to private ready files.
+                    </div>
+                  ) : targetDeleted ? (
+                    <div className="small muted">Grants cannot be changed after file bytes are deleted.</div>
+                  ) : targetState !== "ready" ? (
+                    <div className="small muted">
+                      Finalize this file upload (current state: {targetState}) before changing read grants.
+                    </div>
+                  ) : (
+                    <>
+                      {!hasExplicitGrants && (
+                        <div className="small muted">
+                          Foundation does not enumerate per-agent grants in file metadata; server responses confirm each grant or revocation.
+                        </div>
+                      )}
+                      {eligibleAgents.length === 0 ? (
+                        <div className="small muted">No other active agents are available.</div>
+                      ) : (
+                        eligibleAgents.map((a) => {
+                          const aid = asString(a.id) ?? "";
+                          const agentName = asString(a.name) ?? aid;
+                          const granted = explicitGrantIds.includes(aid);
+                          const transferMismatch = Boolean(targetTransferTo && targetTransferTo !== aid);
+                          return (
+                            <div key={aid} className="row-between">
+                              <div className="row">
+                                <span>{agentName}</span>
+                                {hasExplicitGrants && granted && <StateBadge text="Granted" />}
+                                {targetTransferTo === aid && (
+                                  <span className="small muted">(transfer recipient)</span>
+                                )}
+                              </div>
+                              <div className="row">
+                                {hasExplicitGrants ? (
+                                  <button
+                                    type="button"
+                                    className={`btn btn-sm ${granted ? "btn-danger" : ""}`}
+                                    disabled={!manualAvailable || pendingOwnerAction !== null || transferMismatch}
+                                    onClick={() => void handleGrantSubmit(aid, agentName, granted)}
+                                  >
+                                    {pendingOwnerAction === `${granted ? "revoke" : "grant"}:${aid}`
+                                      ? "Saving..."
+                                      : granted
+                                        ? "Revoke"
+                                        : "Grant access"}
+                                  </button>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm"
+                                      disabled={!manualAvailable || pendingOwnerAction !== null || transferMismatch}
+                                      onClick={() => void handleGrantSubmit(aid, agentName, false)}
+                                    >
+                                      {pendingOwnerAction === `grant:${aid}` ? "Granting..." : "Grant access"}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-danger"
+                                      disabled={!manualAvailable || pendingOwnerAction !== null || transferMismatch}
+                                      onClick={() => void handleGrantSubmit(aid, agentName, true)}
+                                    >
+                                      {pendingOwnerAction === `revoke:${aid}` ? "Revoking..." : "Revoke"}
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={pendingOwnerAction !== null}
+                  onClick={closeShareModal}
+                >
+                  Close
+                </button>
               </div>
             </div>
-            <div className="modal-footer">
-              <button type="button" className="btn" onClick={() => setShowShareModal(false)}>
-                Close
-              </button>
+          </div>
+        );
+      })()}
+
+      {/* Confirmed Deletion Modal */}
+      {showDeleteModal && deleteTarget && (() => {
+        const targetId = asString(deleteTarget.id) ?? "";
+        const ownerId = asString(deleteTarget.owner_id) ?? "";
+        const ownerLabel = resolveEntityLabel(ownerId);
+        const targetLiveRevision = fileRevision(deleteTarget);
+        const revisionDrifted =
+          pendingOwnerAction === null &&
+          deleteExpectedRevision !== undefined &&
+          targetLiveRevision !== undefined &&
+          targetLiveRevision !== deleteExpectedRevision;
+
+        return (
+          <div className="modal-backdrop" onClick={closeDeleteModal}>
+            <div
+              className="modal-panel"
+              role="dialog"
+              aria-modal="true"
+              aria-label={`Delete ${asString(deleteTarget.name) ?? "file"}`}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="modal-header">
+                <div>
+                  <strong>Delete file bytes · {asString(deleteTarget.name)}</strong>
+                  <div className="small muted">
+                    Owner: {ownerLabel} · {fileAccessLabel(deleteTarget, resolveEntityLabel)}
+                    {targetLiveRevision !== undefined ? ` · rev ${targetLiveRevision}` : ""}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  aria-label="Close delete dialog"
+                  onClick={closeDeleteModal}
+                >
+                  <X size={16} />
+                </button>
+              </div>
+              <div className="modal-body">
+                {!inManualMode && (
+                  <ErrorNotice message="Deleting file bytes requires connected Manual mode." />
+                )}
+                <div className="card" style={{ padding: 10, display: "flex", flexDirection: "column", gap: 4 }}>
+                  <div className="row-between small">
+                    <span className="muted">File</span>
+                    <strong>{asString(deleteTarget.name)}</strong>
+                  </div>
+                  <div className="row-between small">
+                    <span className="muted">Owner</span>
+                    <span>{ownerLabel}</span>
+                  </div>
+                  <div className="row-between small">
+                    <span className="muted">Access</span>
+                    <span>{fileAccessLabel(deleteTarget, resolveEntityLabel)}</span>
+                  </div>
+                  <div className="row-between small">
+                    <span className="muted">State / Revision</span>
+                    <span className="mono">
+                      {fileState(deleteTarget)}
+                      {targetLiveRevision !== undefined ? ` · rev ${targetLiveRevision}` : ""}
+                    </span>
+                  </div>
+                </div>
+                <div className="small muted">
+                  Deleting permanently removes live file bytes from Foundation storage. Metadata, download receipts, and references remain in Recently Deleted.
+                </div>
+                {revisionDrifted && (
+                  <div
+                    className="error-notice"
+                    role="status"
+                    data-testid="delete-revision-drift"
+                    style={{ alignItems: "center" }}
+                  >
+                    <span style={{ flex: 1 }}>
+                      This file changed on the server (rev {deleteExpectedRevision} -&gt; rev {targetLiveRevision}). Review current metadata or sync before confirming deletion.
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setDeleteExpectedRevision(targetLiveRevision);
+                        setDeleteError(null);
+                        setDeleteErrorCode(undefined);
+                      }}
+                    >
+                      Use rev {targetLiveRevision}
+                    </button>
+                  </div>
+                )}
+                {deleteError && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    <ErrorNotice message={deleteError} />
+                    {deleteErrorCode === "conflict" && targetId && (
+                      <div>
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={pendingOwnerAction !== null}
+                          onClick={() => void reloadFileForModal(targetId, "delete")}
+                        >
+                          <RefreshCw size={12} /> Reload latest metadata
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div className="field-group">
+                  <label className="field-label" htmlFor="file-delete-reason">
+                    Deletion reason (required)
+                  </label>
+                  <input
+                    id="file-delete-reason"
+                    ref={deleteReasonRef}
+                    className="input"
+                    aria-required="true"
+                    placeholder="Explain why these file bytes should be deleted..."
+                    value={deleteReason}
+                    onChange={(e) => {
+                      setDeleteReason(e.target.value);
+                      if (deleteError) {
+                        setDeleteError(null);
+                        setDeleteErrorCode(undefined);
+                      }
+                    }}
+                  />
+                </div>
+                <label className="row small" htmlFor="file-delete-confirm">
+                  <input
+                    id="file-delete-confirm"
+                    type="checkbox"
+                    checked={deleteConfirmed}
+                    onChange={(e) => {
+                      setDeleteConfirmed(e.target.checked);
+                      if (deleteError) {
+                        setDeleteError(null);
+                        setDeleteErrorCode(undefined);
+                      }
+                    }}
+                  />
+                  <span>
+                    I confirm deleting live bytes for <strong>{asString(deleteTarget.name)}</strong>.
+                  </span>
+                </label>
+              </div>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={pendingOwnerAction !== null}
+                  onClick={closeDeleteModal}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={!manualAvailable || pendingOwnerAction !== null}
+                  onClick={() => void handleDeleteSubmit()}
+                >
+                  <Trash2 size={13} />{" "}
+                  {pendingOwnerAction === "delete" ? "Deleting..." : "Confirm delete"}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

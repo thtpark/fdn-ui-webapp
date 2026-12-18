@@ -515,48 +515,73 @@ function encodeUtf8Base64(text: string): string {
       {
         id: PREVIEW_IDS.fileChart,
         name: "latency-benchmark-p95.svg",
+        media_type: "image/svg+xml",
         mime_type: "image/svg+xml",
         size: 18420,
         owner_id: PREVIEW_IDS.atlas,
+        state: "ready",
+        uploaded_bytes: 18420,
+        revision: 3,
+        transfer_to: "",
         recipient_id: null,
+        team_readable: true,
         published: true,
+        published_by: PREVIEW_IDS.atlas,
         shared_with: [PREVIEW_IDS.mira, PREVIEW_IDS.ember],
         deleted: false,
+        delete_after_download: false,
         auto_delete_after_download: false,
         sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         created_at: now - 600,
+        finalized_at: now - 595,
         published_at: now - 580,
         preview_url: chartDataUrl,
       },
       {
         id: PREVIEW_IDS.fileSpec,
         name: "linux-electron-architecture.md",
+        media_type: "text/markdown",
         mime_type: "text/markdown",
         size: 9420,
         owner_id: PREVIEW_IDS.mira,
+        state: "ready",
+        uploaded_bytes: 9420,
+        revision: 2,
+        transfer_to: "",
         recipient_id: null,
-        published: true,
-        shared_with: [PREVIEW_IDS.atlas, PREVIEW_IDS.ember],
+        team_readable: false,
+        published: false,
+        shared_with: [PREVIEW_IDS.atlas],
         deleted: false,
+        delete_after_download: false,
         auto_delete_after_download: false,
         sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
         created_at: now - 5200,
-        published_at: now - 5100,
+        finalized_at: now - 5180,
+        published_at: null,
         text_preview: "# Foundation Linux Architecture\n\n- Localhost-only server bound strictly to 127.0.0.1\n- Electron .deb and AppImage packaging for Ubuntu",
       },
       {
         id: PREVIEW_IDS.fileReport,
         name: "worker-health-transfer.json",
+        media_type: "application/json",
         mime_type: "application/json",
         size: 4210,
         owner_id: PREVIEW_IDS.ember,
+        state: "ready",
+        uploaded_bytes: 4210,
+        revision: 2,
+        transfer_to: PREVIEW_IDS.mira,
         recipient_id: PREVIEW_IDS.mira,
+        team_readable: false,
         published: false,
         shared_with: [PREVIEW_IDS.mira],
         deleted: false,
+        delete_after_download: true,
         auto_delete_after_download: true,
         sha256: "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
         created_at: now - 2400,
+        finalized_at: now - 2390,
         published_at: null,
       },
     ];
@@ -1342,7 +1367,9 @@ function encodeUtf8Base64(text: string): string {
       case "knowledgeHistory":
         return ok({ items: [] });
       case "files": {
-        const list = this.files.filter((f) => (q.archived ? true : !asBool(f.deleted)));
+        const list = this.files.filter((f) =>
+          q.archived ? true : asString(f.state) !== "deleted" && !asBool(f.deleted),
+        );
         return ok({ items: list, next_cursor: null });
       }
       case "file": {
@@ -1859,52 +1886,199 @@ function encodeUtf8Base64(text: string): string {
       }
       case "fileBegin": {
         const id = makeHexId("file", 80000 + this.seq++);
+        const mediaType = asString(body.media_type) || asString(body.mime_type) || "application/octet-stream";
+        const transferTo = asString(body.transfer_to) || asString(body.recipient_id) || "";
+        const teamReadable = asBool(body.team_readable) ?? asBool(body.published) ?? false;
+        const autoDelete = asBool(body.delete_after_download) ?? asBool(body.auto_delete_after_download) ?? false;
         const f: JSONObject = {
           id,
           name: asString(body.name) || "upload.bin",
-          mime_type: asString(body.mime_type) || "application/octet-stream",
+          media_type: mediaType,
+          mime_type: mediaType,
           size: asNumber(body.size) ?? 0,
           owner_id: PREVIEW_IDS.mira,
-          recipient_id: asString(body.recipient_id) ?? null,
-          published: asBool(body.published) ?? false,
+          state: "ready",
+          uploaded_bytes: asNumber(body.size) ?? 0,
+          revision: 1,
+          transfer_to: transferTo,
+          recipient_id: transferTo || null,
+          team_readable: teamReadable,
+          published: teamReadable,
           shared_with: asArray(body.shared_with) ?? [],
           deleted: false,
-          auto_delete_after_download: asBool(body.auto_delete_after_download) ?? false,
+          delete_after_download: autoDelete,
+          auto_delete_after_download: autoDelete,
           sha256: "preview-sha256-" + id.slice(-12),
           created_at: now,
-          published_at: asBool(body.published) ? now : null,
+          finalized_at: now,
+          published_at: teamReadable ? now : null,
           preview_url: asString(body.preview_url) ?? null,
           text_preview: asString(body.text_preview) ?? null,
         };
         this.files.unshift(f);
-        result = f;
+        result = { ...f };
         break;
       }
       case "filePublish": {
         const f = this.files.find((x) => x.id === mutation.target);
         if (!f) throw { code: "not-found", message: "File not found.", retryable: false };
-        f.published = true;
-        f.published_at = now;
-        result = f;
+        if (asString(f.registry_id)) {
+          throw {
+            code: "permission-denied",
+            message: "file bytes were explicitly submitted to immutable registry custody; original ownership grants no release deletion or re-sharing",
+            retryable: false,
+          };
+        }
+        if (asString(f.owner_id) !== PREVIEW_IDS.mira) {
+          throw {
+            code: "permission-denied",
+            message: "only the file's owner may finalize, publish, grant, revoke or delete it",
+            retryable: false,
+          };
+        }
+        const currentRev = asNumber(f.revision) ?? 1;
+        if (mutation.revision !== undefined && mutation.revision > 0 && mutation.revision !== currentRev) {
+          throw {
+            code: "conflict",
+            message: "revision changed; read current state before deciding again",
+            retryable: false,
+          };
+        }
+        const reason = (asString(body.reason) ?? "").trim();
+        if (!reason) {
+          throw {
+            code: "invalid",
+            message: "explicit team publication reason is empty, too long, or contains a NUL byte",
+            retryable: false,
+          };
+        }
+        if (asString(f.state) !== "ready" || asString(f.transfer_to) || asString(f.recipient_id)) {
+          throw {
+            code: "prerequisite",
+            message: "only a ready retained file, not a designated private transfer, may be published to the team",
+            retryable: false,
+          };
+        }
+        if (!asBool(f.team_readable) && !asBool(f.published)) {
+          f.team_readable = true;
+          f.published = true;
+          f.published_at = now;
+          f.published_by = PREVIEW_IDS.mira;
+          f.revision = currentRev + 1;
+        }
+        result = { ...f };
         break;
       }
       case "fileGrant": {
         const f = this.files.find((x) => x.id === mutation.target);
         if (!f) throw { code: "not-found", message: "File not found.", retryable: false };
+        if (asString(f.registry_id)) {
+          throw {
+            code: "permission-denied",
+            message: "file bytes were explicitly submitted to immutable registry custody; original ownership grants no release deletion or re-sharing",
+            retryable: false,
+          };
+        }
+        if (asString(f.owner_id) !== PREVIEW_IDS.mira) {
+          throw {
+            code: "permission-denied",
+            message: "only the file's owner may finalize, publish, grant, revoke or delete it",
+            retryable: false,
+          };
+        }
+        const currentRev = asNumber(f.revision) ?? 1;
+        if (mutation.revision !== undefined && mutation.revision > 0 && mutation.revision !== currentRev) {
+          throw {
+            code: "conflict",
+            message: "revision changed; read current state before deciding again",
+            retryable: false,
+          };
+        }
+        const reason = (asString(body.reason) ?? "").trim();
+        if (!reason) {
+          throw {
+            code: "invalid",
+            message: "grant reason is empty, too long, or contains a NUL byte",
+            retryable: false,
+          };
+        }
         const grantee = asString(body.agent_id) ?? "";
+        const transferTo = asString(f.transfer_to) || asString(f.recipient_id) || "";
+        if (
+          asString(f.state) !== "ready" ||
+          !grantee ||
+          grantee === PREVIEW_IDS.mira ||
+          asBool(f.team_readable) ||
+          asBool(f.published) ||
+          (transferTo && transferTo !== grantee)
+        ) {
+          throw {
+            code: "invalid",
+            message: "private ready files may grant exact readers; a transfer is limited to its designated recipient",
+            retryable: false,
+          };
+        }
+        if (!this.agents.some((a) => asString(a.id) === grantee && asBool(a.active) !== false)) {
+          throw { code: "not-found", message: "Active target agent not found.", retryable: false };
+        }
         const revoke = asBool(body.revoke) ?? false;
-        const current = (asArray(f.shared_with) ?? []).map((x) => asString(x) ?? "");
-        f.shared_with = revoke
+        const current = (asArray(f.shared_with) ?? []).map((x) => asString(x) ?? "").filter(Boolean);
+        const next = revoke
           ? current.filter((x) => x !== grantee)
-          : Array.from(new Set([...current, grantee].filter(Boolean)));
-        result = f;
+          : Array.from(new Set([...current, grantee]));
+        const changed = next.length !== current.length || next.some((x, idx) => x !== current[idx]);
+        if (changed) {
+          f.shared_with = next;
+          f.revision = currentRev + 1;
+        }
+        result = { ...f };
         break;
       }
       case "fileDelete": {
         const f = this.files.find((x) => x.id === mutation.target);
         if (!f) throw { code: "not-found", message: "File not found.", retryable: false };
+        if (asString(f.registry_id)) {
+          throw {
+            code: "permission-denied",
+            message: "file bytes were explicitly submitted to immutable registry custody; original ownership grants no release deletion or re-sharing",
+            retryable: false,
+          };
+        }
+        if (asString(f.owner_id) !== PREVIEW_IDS.mira) {
+          throw {
+            code: "permission-denied",
+            message: "only the file's owner may finalize, publish, grant, revoke or delete it",
+            retryable: false,
+          };
+        }
+        const currentRev = asNumber(f.revision) ?? 1;
+        if (mutation.revision !== undefined && mutation.revision > 0 && mutation.revision !== currentRev) {
+          throw {
+            code: "conflict",
+            message: "revision changed; read current state before deciding again",
+            retryable: false,
+          };
+        }
+        const reason = (asString(body.reason) ?? "").trim();
+        if (!reason) {
+          throw {
+            code: "invalid",
+            message: "deletion reason is empty, too long, or contains a NUL byte",
+            retryable: false,
+          };
+        }
+        if (asString(f.state) === "deleted" || asBool(f.deleted)) {
+          throw {
+            code: "prerequisite",
+            message: "file content is already deleted",
+            retryable: false,
+          };
+        }
+        f.state = "deleted";
         f.deleted = true;
-        result = f;
+        f.deleted_at = now;
+        f.revision = currentRev + 1;
+        result = { ...f };
         break;
       }
       case "publicationCreate": {

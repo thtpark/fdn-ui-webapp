@@ -85,4 +85,85 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(conflict.data.ok).toBe(false);
     expect(conflict.data.error.code).toBe("conflict");
   });
+
+  it("enforces required reasons, ownership, and revisions for file publish, grant, and delete", async () => {
+    const missingReason = await post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+      mutation: {
+        kind: "fileGrant",
+        target: PREVIEW_IDS.fileSpec,
+        revision: 2,
+        body: { agent_id: PREVIEW_IDS.ember, revoke: false, reason: "   " },
+      },
+    });
+    expect(missingReason.status).toBe(400);
+    expect(missingReason.data.error.code).toBe("invalid");
+
+    const nonOwner = await post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+      mutation: {
+        kind: "fileDelete",
+        target: PREVIEW_IDS.fileChart,
+        revision: 3,
+        body: { reason: "Non-owner delete attempt" },
+      },
+    });
+    expect(nonOwner.status).toBe(400);
+    expect(nonOwner.data.error.code).toBe("permission-denied");
+
+    const staleGrant = await post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+      mutation: {
+        kind: "fileGrant",
+        target: PREVIEW_IDS.fileSpec,
+        revision: 1,
+        body: { agent_id: PREVIEW_IDS.ember, revoke: false, reason: "Stale rev grant" },
+      },
+    });
+    expect(staleGrant.status).toBe(400);
+    expect(staleGrant.data.error.code).toBe("conflict");
+
+    const grantOk = await post<{
+      ok: boolean;
+      response: { data: { revision: number; shared_with: string[] } };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "fileGrant",
+        target: PREVIEW_IDS.fileSpec,
+        revision: 2,
+        body: { agent_id: PREVIEW_IDS.ember, revoke: false, reason: "Share spec with Ember" },
+      },
+    });
+    expect(grantOk.status).toBe(200);
+    expect(grantOk.data.response.data.revision).toBe(3);
+    expect(grantOk.data.response.data.shared_with).toContain(PREVIEW_IDS.ember);
+
+    const publishOk = await post<{
+      ok: boolean;
+      response: { data: { revision: number; team_readable: boolean } };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "filePublish",
+        target: PREVIEW_IDS.fileSpec,
+        revision: 3,
+        body: { reason: "Publish architecture spec to team" },
+      },
+    });
+    expect(publishOk.status).toBe(200);
+    expect(publishOk.data.response.data.revision).toBe(4);
+    expect(publishOk.data.response.data.team_readable).toBe(true);
+
+    const deleteOk = await post<{
+      ok: boolean;
+      response: { data: { revision: number; state: string; deleted: boolean } };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "fileDelete",
+        target: PREVIEW_IDS.fileSpec,
+        revision: 4,
+        body: { reason: "Remove disposable preview spec" },
+      },
+    });
+    expect(deleteOk.status).toBe(200);
+    expect(deleteOk.data.response.data.revision).toBe(5);
+    expect(deleteOk.data.response.data.state).toBe("deleted");
+    expect(deleteOk.data.response.data.deleted).toBe(true);
+  });
 });

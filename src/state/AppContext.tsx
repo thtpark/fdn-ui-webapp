@@ -17,7 +17,7 @@ import type {
   ResourceState,
 } from "@shared/types";
 import { asNumber, asString, extractItems } from "@shared/types";
-import { queryKey } from "@shared/commands";
+import { isSubscribableQuery, queryKey } from "@shared/commands";
 import {
   DEFAULT_TASK_FILTERS,
   type SavedTaskFilter,
@@ -98,6 +98,7 @@ export interface AppContextValue {
   disconnect: () => Promise<void>;
   getResource: (query: ReadQuery) => ResourceState;
   loadResource: (query: ReadQuery) => Promise<ResourceState>;
+  setExtraSubscriptions: (queries: ReadQuery[]) => void;
   refreshCore: () => Promise<void>;
   executeMutation: (
     mutation: Mutation,
@@ -224,6 +225,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [showAgentAddition, setShowAgentAddition] = useState(false);
   const [humanHelpRequest, setHumanHelpRequest] = useState<HumanHelpRequest | null>(null);
   const [terminalRequest, setTerminalRequest] = useState<ProtectedTerminalRequest | null>(null);
+  const [extraSubscriptions, setExtraSubscriptionsState] = useState<ReadQuery[]>([]);
+
+  const setExtraSubscriptions = useCallback((queries: ReadQuery[]) => {
+    const filtered = queries.filter((q) => isSubscribableQuery(q.kind));
+    const nextSignature = filtered.map((q) => queryKey(q)).sort().join("|");
+    setExtraSubscriptionsState((prev) => {
+      const prevSignature = prev.map((q) => queryKey(q)).sort().join("|");
+      return prevSignature === nextSignature ? prev : filtered;
+    });
+  }, []);
 
   const currentRouteRef = useRef<WorkspaceRoute>({ section });
   currentRouteRef.current = {
@@ -364,8 +375,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (selectedFileId) {
       list.push({ kind: "file", id: selectedFileId });
     }
+    const seen = new Set(list.map((q) => queryKey(q)));
+    for (const extra of extraSubscriptions) {
+      if (!isSubscribableQuery(extra.kind)) continue;
+      const key = queryKey(extra);
+      if (!seen.has(key)) {
+        seen.add(key);
+        list.push(extra);
+      }
+    }
     return list;
-  }, [selectedRoomId, selectedTaskId, selectedAgentId, selectedProjectId, selectedFileId]);
+  }, [
+    selectedRoomId,
+    selectedTaskId,
+    selectedAgentId,
+    selectedProjectId,
+    selectedFileId,
+    extraSubscriptions,
+  ]);
 
   const activeSubscriptionsRef = useRef<ReadQuery[]>(activeSubscriptions);
   activeSubscriptionsRef.current = activeSubscriptions;
@@ -846,6 +873,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     disconnect,
     getResource,
     loadResource,
+    setExtraSubscriptions,
     refreshCore,
     executeMutation,
     acknowledgeRoomRead,

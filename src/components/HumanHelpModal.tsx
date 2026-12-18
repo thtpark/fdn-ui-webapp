@@ -13,7 +13,10 @@ export const HumanHelpModal: React.FC<{ request: HumanHelpRequest }> = ({ reques
       subtitle: "Protected 5-minute Founder session · Credentials stay out of transcripts",
       mode: mode === "vnc" ? "vnc" : "pty",
       command: ["share", "open", request.agentId, "--mode", mode],
+      operationId: `ui_share_${Date.now()}`,
+      targetAgentId: request.agentId,
       targetAgentName: request.agentName,
+      sessionPurpose: "sharing",
       instructions: [
         "Viewing does not require Manual mode; task/retry authority and input handoff remain separate.",
         "Clipboard sharing is disabled in the embedded loopback VNC viewer.",

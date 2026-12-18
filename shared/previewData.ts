@@ -1391,6 +1391,11 @@ function encodeUtf8Base64(text: string): string {
         });
       case "sessions":
         return ok({ items: this.sessions });
+      case "session": {
+        const found = this.sessions.find((s) => s.id === q.id);
+        if (!found) throw { code: "not-found", message: `Session ${q.id} not found.`, retryable: false };
+        return ok(found);
+      }
       case "grants":
         return ok({ items: this.grants });
       case "screens":
@@ -1503,9 +1508,15 @@ function encodeUtf8Base64(text: string): string {
       case "sharing":
         return ok({
           agent_id: q.id ?? PREVIEW_IDS.atlas,
+          terminals: [],
+          terminal_id: "tmux:atlas-main",
+          screen_id: "screen_atlas_display0",
+          protected: false,
+          follow_execution: false,
+          revision: 1,
+          selection_revision: 1,
           selected_terminal: "tmux:atlas-main",
           selected_screen: "screen_atlas_display0",
-          input_granted: false,
         });
       case "sharingSessions":
         return ok({ items: this.sessions });

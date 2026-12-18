@@ -439,7 +439,12 @@ export interface ProtectedTerminalRequest {
   operationId?: string;
   provider?: ChatProviderId;
   vncUrl?: string;
+  targetAgentId?: string;
   targetAgentName?: string;
+  sessionId?: string;
+  sessionPurpose?: "sharing" | "authentication" | "terminal";
+  grantId?: string;
+  protectedView?: boolean;
 }
 
 export interface ConnectionSnapshot {

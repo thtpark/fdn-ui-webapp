@@ -13,6 +13,23 @@ import type {
 } from "@shared/types";
 import type { SavedTaskFilter } from "@shared/navigation";
 
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly code?: string;
+  public readonly retryable?: boolean;
+
+  constructor(
+    message: string,
+    opts: { status: number; code?: string; retryable?: boolean },
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = opts.status;
+    this.code = opts.code;
+    this.retryable = opts.retryable;
+  }
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -21,12 +38,24 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const data = (await res.json()) as T & { ok?: boolean; error?: { code: string; message: string } };
-  if (!res.ok) {
-    const msg = data?.error?.message ?? `HTTP ${res.status}`;
-    throw new Error(msg);
+  let data: (T & { ok?: boolean; error?: { code?: string; message?: string; retryable?: boolean } }) | undefined;
+  try {
+    data = (await res.json()) as T & {
+      ok?: boolean;
+      error?: { code?: string; message?: string; retryable?: boolean };
+    };
+  } catch {
+    data = undefined;
   }
-  return data;
+  if (!res.ok || data?.ok === false) {
+    const msg = data?.error?.message ?? `HTTP ${res.status}`;
+    throw new ApiError(msg, {
+      status: res.status,
+      code: data?.error?.code,
+      retryable: data?.error?.retryable,
+    });
+  }
+  return data as T;
 }
 
 export const api = {
@@ -56,10 +85,14 @@ export const api = {
     return apiFetch("/api/disconnect", { method: "POST" });
   },
 
-  query(query: ReadQuery): Promise<{ ok: boolean; response: CLIResponse }> {
+  query(
+    query: ReadQuery,
+    options?: { signal?: AbortSignal },
+  ): Promise<{ ok: boolean; response: CLIResponse }> {
     return apiFetch("/api/query", {
       method: "POST",
       body: JSON.stringify(query),
+      signal: options?.signal,
     });
   },
 

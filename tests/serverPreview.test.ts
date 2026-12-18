@@ -85,4 +85,122 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(conflict.data.ok).toBe(false);
     expect(conflict.data.error.code).toBe("conflict");
   });
+
+  it("previews global and project announcement audiences and validates exact epoch/recipients on send", async () => {
+    const globalPreview = await post<{
+      ok: boolean;
+      response: {
+        data: {
+          scope: string;
+          project_id: string;
+          project_epoch: number;
+          recipients: Array<{ agent_id: string; name: string }>;
+        };
+      };
+    }>("/api/query", { kind: "announcementAudience", scope: "global" });
+    expect(globalPreview.status).toBe(200);
+    expect(globalPreview.data.response.data.scope).toBe("global");
+    expect(globalPreview.data.response.data.project_epoch).toBe(0);
+    expect(globalPreview.data.response.data.recipients.map((r) => r.agent_id)).toEqual([
+      PREVIEW_IDS.atlas,
+      PREVIEW_IDS.ember,
+    ]);
+
+    const fieldworkPreview = await post<{
+      ok: boolean;
+      response: {
+        data: {
+          scope: string;
+          project_id: string;
+          project_epoch: number;
+          recipients: Array<{ agent_id: string; name: string }>;
+        };
+      };
+    }>("/api/query", {
+      kind: "announcementAudience",
+      scope: "project",
+      project: PREVIEW_IDS.project,
+    });
+    expect(fieldworkPreview.status).toBe(200);
+    expect(fieldworkPreview.data.response.data.project_id).toBe(PREVIEW_IDS.project);
+    expect(fieldworkPreview.data.response.data.project_epoch).toBe(2);
+    expect(fieldworkPreview.data.response.data.recipients.map((r) => r.agent_id)).toEqual([
+      PREVIEW_IDS.atlas,
+      PREVIEW_IDS.ember,
+    ]);
+
+    const foundationPreview = await post<{
+      ok: boolean;
+      response: {
+        data: {
+          scope: string;
+          project_id: string;
+          project_epoch: number;
+          recipients: Array<{ agent_id: string; name: string }>;
+        };
+      };
+    }>("/api/query", {
+      kind: "announcementAudience",
+      scope: "project",
+      project: PREVIEW_IDS.foundationProject,
+    });
+    expect(foundationPreview.status).toBe(200);
+    expect(foundationPreview.data.response.data.project_epoch).toBe(1);
+    expect(foundationPreview.data.response.data.recipients.map((r) => r.agent_id)).toEqual([
+      PREVIEW_IDS.atlas,
+    ]);
+
+    const missingProject = await post<{ ok: boolean; error: { code: string } }>("/api/query", {
+      kind: "announcementAudience",
+      scope: "project",
+      project: "project_99999999999999999999999999999999",
+    });
+    expect(missingProject.status).toBe(404);
+    expect(missingProject.data.error.code).toBe("not-found");
+
+    // Stale epoch is rejected with conflict
+    const staleEpochSend = await post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+      mutation: {
+        kind: "announcementSend",
+        body: {
+          scope: "project",
+          project_id: PREVIEW_IDS.foundationProject,
+          project_epoch: 99,
+          kind: "notice",
+          title: "Stale epoch",
+          body: "Should fail",
+          recipient_ids: [PREVIEW_IDS.atlas],
+          attachment_ids: [],
+        },
+      },
+      operationId: "ui_ann_stale_epoch_01",
+    });
+    expect(staleEpochSend.status).toBe(400);
+    expect(staleEpochSend.data.error.code).toBe("conflict");
+
+    // Exact epoch and reviewed recipients deliver once
+    const validSend = await post<{
+      ok: boolean;
+      response: { data: { deliveries: Array<{ agent_id: string; message_id: string }> } };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "announcementSend",
+        body: {
+          scope: "project",
+          project_id: PREVIEW_IDS.foundationProject,
+          project_epoch: 1,
+          kind: "notice",
+          title: "Foundation Notice",
+          body: "Exact audience check",
+          recipient_ids: [PREVIEW_IDS.atlas],
+          attachment_ids: [],
+        },
+      },
+      operationId: "ui_ann_valid_01",
+    });
+    expect(validSend.status).toBe(200);
+    expect(validSend.data.response.data.deliveries.map((d) => d.agent_id)).toEqual([
+      PREVIEW_IDS.atlas,
+    ]);
+  });
 });

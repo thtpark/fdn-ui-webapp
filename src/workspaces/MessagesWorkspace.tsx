@@ -315,6 +315,15 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     }
   };
 
+  const actorId = snapshot.actor?.id ?? "";
+  const canAnnounceGlobal =
+    isFounder ||
+    projects.some(
+      (p) =>
+        !asBool(p.archived) &&
+        (asArray(p.delegates) ?? []).some((d) => asString(d) === actorId),
+    );
+
   return (
     <div className="split-pane">
       {/* Left Rooms Sidebar */}
@@ -323,7 +332,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
           <div className="row-between">
             <strong>Messages</strong>
             <div className="row">
-              {isFounder && (
+              {canAnnounceGlobal && (
                 <button
                   type="button"
                   className="btn btn-sm"

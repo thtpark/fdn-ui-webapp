@@ -4,6 +4,10 @@ import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandP
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
 import { checkWritePolicy } from "../shared/writePolicy";
 import type { AgentSnapshot } from "../shared/types";
+import {
+  formatAnnouncementPreviewError,
+  parseReviewedAnnouncementAudience,
+} from "../src/components/AnnouncementModal";
 
 describe("CLI commands, policies, and entity references", () => {
   it("builds exact read and mutation CLI arguments", () => {
@@ -89,6 +93,46 @@ describe("CLI commands, policies, and entity references", () => {
       args: ["workspace", "bind", "--path", "/tmp/project", "--allow-tools"],
       usesStdin: false,
     });
+
+    expect(
+      buildReadArguments({
+        kind: "announcementAudience",
+        scope: "global",
+      }),
+    ).toEqual(["announcement", "audience", "--scope", "global"]);
+    expect(
+      buildReadArguments({
+        kind: "announcementAudience",
+        scope: "project",
+        project: "project_44444444444444444444444444444444",
+      }),
+    ).toEqual([
+      "announcement",
+      "audience",
+      "--scope",
+      "project",
+      "--project",
+      "project_44444444444444444444444444444444",
+    ]);
+    expect(() =>
+      buildReadArguments({
+        kind: "announcementAudience",
+        scope: "project",
+      }),
+    ).toThrow(/project ID/i);
+    expect(() =>
+      buildReadArguments({
+        kind: "announcementAudience",
+        scope: "global",
+        project: "project_44444444444444444444444444444444",
+      }),
+    ).toThrow(/project ID/i);
+    expect(() =>
+      buildReadArguments({
+        kind: "announcementAudience",
+        scope: "invalid",
+      }),
+    ).toThrow(/scope/i);
 
     expect(queryKey({ kind: "files", archived: false })).toBe(queryKey({ kind: "files" }));
     expect(queryKey({ kind: "roomMessages", id: "room_1", limit: 0 })).toBe(
@@ -198,5 +242,130 @@ describe("CLI commands, policies, and entity references", () => {
     expect(entities).toHaveLength(2);
     expect(entities[0].ref.kind).toBe("agent");
     expect(entities[1].ref.kind).toBe("task");
+  });
+
+  it("validates reviewed announcement audience payloads strictly", () => {
+    expect(
+      parseReviewedAnnouncementAudience(
+        {
+          actor_id: "agent_11111111111111111111111111111111",
+          scope: "project",
+          project_id: "project_44444444444444444444444444444444",
+          project_epoch: 3,
+          recipients: [{ agent_id: "agent_22222222222222222222222222222222", name: "Atlas" }],
+        },
+        [],
+        "project",
+        "project_44444444444444444444444444444444",
+      ),
+    ).toEqual({
+      ok: true,
+      audience: {
+        scope: "project",
+        projectId: "project_44444444444444444444444444444444",
+        projectEpoch: 3,
+        recipients: [{ id: "agent_22222222222222222222222222222222", name: "Atlas" }],
+        warnings: [],
+      },
+    });
+
+    expect(
+      parseReviewedAnnouncementAudience(
+        { scope: "global", recipients: [] },
+        [],
+        "global",
+        "",
+      ),
+    ).toEqual({
+      ok: true,
+      audience: {
+        scope: "global",
+        projectId: "",
+        projectEpoch: 0,
+        recipients: [],
+        warnings: [],
+      },
+    });
+
+    expect(
+      parseReviewedAnnouncementAudience(
+        {
+          scope: "project",
+          project_id: "project_other",
+          project_epoch: 2,
+          recipients: [],
+        },
+        [],
+        "project",
+        "project_expected",
+      ).ok,
+    ).toBe(false);
+
+    expect(
+      parseReviewedAnnouncementAudience(
+        {
+          scope: "project",
+          project_id: "project_expected",
+          project_epoch: 0,
+          recipients: [],
+        },
+        [],
+        "project",
+        "project_expected",
+      ).ok,
+    ).toBe(false);
+
+    expect(
+      parseReviewedAnnouncementAudience(
+        {
+          scope: "global",
+          project_epoch: 1,
+          recipients: [],
+        },
+        [],
+        "global",
+        "",
+      ).ok,
+    ).toBe(false);
+
+    expect(
+      parseReviewedAnnouncementAudience(
+        {
+          scope: "global",
+        },
+        [],
+        "global",
+        "",
+      ).ok,
+    ).toBe(false);
+
+    expect(
+      parseReviewedAnnouncementAudience(
+        {
+          scope: "global",
+          recipients: [
+            { agent_id: "agent_22222222222222222222222222222222", name: "Atlas" },
+            { agent_id: "agent_22222222222222222222222222222222", name: "Atlas" },
+          ],
+        },
+        [],
+        "global",
+        "",
+      ).ok,
+    ).toBe(false);
+
+    expect(
+      formatAnnouncementPreviewError({
+        status: "error",
+        targetKey: "a|global|",
+        scope: "global",
+        projectId: "",
+        statusCode: 403,
+        errorCode: "permission-denied",
+        message: "operation is outside the local identity proxy capabilities",
+      }),
+    ).toBe(
+      "Audience preview failed (HTTP 403): operation is outside the local identity proxy capabilities",
+    );
   });
 });

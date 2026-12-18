@@ -6,7 +6,7 @@ import type {
   ObservationEvent,
   ReadQuery,
 } from "./types.js";
-import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
+import { asArray, asBool, asNumber, asObject, asString, entityIdOf } from "./types.js";
 import { queryKey } from "./commands.js";
 
 export const PREVIEW_IDS = {
@@ -897,6 +897,95 @@ function encodeUtf8Base64(text: string): string {
     }));
   }
 
+  private resolveAnnouncementAudience(scope: string, projectId: string): JSONObject {
+    if (scope !== "global" && scope !== "project") {
+      throw {
+        code: "invalid",
+        message: "choose global or an exact project announcement scope",
+        retryable: false,
+      };
+    }
+    if (scope === "global") {
+      if (projectId) {
+        throw {
+          code: "invalid",
+          message: "choose global or an exact project announcement scope",
+          retryable: false,
+        };
+      }
+      const recipients = this.agents
+        .filter((a) => asString(a.id) !== PREVIEW_IDS.mira && asBool(a.active) && !asBool(a.banned))
+        .sort((a, b) => (asString(a.id) ?? "").localeCompare(asString(b.id) ?? ""))
+        .map((a) => ({ agent_id: asString(a.id) ?? "", name: asString(a.name) ?? "" }));
+      return {
+        actor_id: PREVIEW_IDS.mira,
+        scope: "global",
+        project_id: "",
+        project_epoch: 0,
+        recipients,
+      };
+    }
+
+    if (!projectId) {
+      throw {
+        code: "invalid",
+        message: "choose global or an exact project announcement scope",
+        retryable: false,
+      };
+    }
+    const proj = this.projects.find((p) => asString(p.id) === projectId);
+    if (!proj) {
+      throw {
+        code: "not-found",
+        message: `Project ${projectId} not found.`,
+        retryable: false,
+      };
+    }
+    if (asBool(proj.archived)) {
+      throw {
+        code: "permission-denied",
+        message: "project announcements require current authority for that active project",
+        retryable: false,
+      };
+    }
+
+    const members = new Set<string>();
+    const ownerId = asString(proj.owner_id);
+    if (ownerId) members.add(ownerId);
+    for (const d of asArray(proj.delegates) ?? []) {
+      const id = asString(d);
+      if (id) members.add(id);
+    }
+    const terminalStatuses = new Set(["done", "wont-do", "cancelled"]);
+    for (const task of this.tasks) {
+      if (asString(task.project_id) !== projectId || asBool(task.archived)) continue;
+      if (terminalStatuses.has(asString(task.status) ?? "")) continue;
+      const assigneeId = asString(task.assignee_id);
+      if (assigneeId) members.add(assigneeId);
+      const activeRunAgent = asString(asObject(task.active_run)?.agent_id);
+      if (activeRunAgent) members.add(activeRunAgent);
+    }
+
+    const recipients = this.agents
+      .filter(
+        (a) =>
+          asString(a.id) !== PREVIEW_IDS.mira &&
+          asBool(a.active) &&
+          !asBool(a.banned) &&
+          members.has(asString(a.id) ?? ""),
+      )
+      .sort((a, b) => (asString(a.id) ?? "").localeCompare(asString(b.id) ?? ""))
+      .map((a) => ({ agent_id: asString(a.id) ?? "", name: asString(a.name) ?? "" }));
+
+    return {
+      actor_id: PREVIEW_IDS.mira,
+      scope: "project",
+      project_id: projectId,
+      project_epoch: asNumber(proj.epoch) ?? 1,
+      recipients,
+    };
+  }
+
   public query(q: ReadQuery): CLIResponse {
     const now = Math.floor(Date.now() / 1000);
     const ok = (data: JSONValue, warnings: string[] = []): CLIResponse => ({
@@ -1491,14 +1580,9 @@ function encodeUtf8Base64(text: string): string {
       case "events":
         return ok({ items: this.events, next_cursor: null });
       case "announcementAudience": {
-        const recipients = this.agents.filter((a) => a.id !== PREVIEW_IDS.mira && asBool(a.active));
-        const proj = q.project ? this.projects.find((p) => p.id === q.project) : undefined;
-        return ok({
-          scope: q.scope ?? "global",
-          project_id: q.project ?? null,
-          epoch: proj ? asNumber(proj.epoch) ?? 1 : 1,
-          recipients: recipients.map((a) => ({ id: a.id, name: a.name })),
-        });
+        const scope = q.scope ?? "global";
+        const projectId = q.project ?? "";
+        return ok(this.resolveAnnouncementAudience(scope, projectId));
       }
       case "sharing":
         return ok({
@@ -1834,27 +1918,83 @@ function encodeUtf8Base64(text: string): string {
         break;
       }
       case "announcementSend": {
-        const title = asString(body.title) || "Announcement";
-        const kind = asString(body.kind) || "request";
-        const text = asString(body.body) || "";
-        const recipients = (asArray(body.recipient_ids) ?? asArray(body.recipients))
-          ?.map((r) => asString(r) ?? "")
-          .filter(Boolean) ?? [PREVIEW_IDS.atlas, PREVIEW_IDS.ember];
-        for (const r of recipients) {
+        const scope = asString(body.scope) ?? "global";
+        const projectId = asString(body.project_id) ?? "";
+        const projectEpoch = asNumber(body.project_epoch) ?? 0;
+        const title = (asString(body.title) ?? "").trim();
+        const kind = asString(body.kind) ?? "request";
+        const text = (asString(body.body) ?? "").trim();
+        const rawRecipientIds = (asArray(body.recipient_ids) ?? asArray(body.recipients) ?? [])
+          .map((r) => asString(r) ?? "")
+          .filter(Boolean);
+        if (
+          !["global", "project"].includes(scope) ||
+          !["notice", "request", "upgrade-request"].includes(kind) ||
+          rawRecipientIds.length === 0 ||
+          (scope === "global" && (projectId !== "" || projectEpoch !== 0)) ||
+          (scope === "project" && (projectId === "" || projectEpoch <= 0)) ||
+          !title ||
+          !text
+        ) {
+          throw {
+            code: "invalid",
+            message: "announcement needs a current global/project audience and supported notice/request kind",
+            retryable: false,
+          };
+        }
+        const uniqueRecipients = Array.from(new Set(rawRecipientIds));
+        if (uniqueRecipients.length !== rawRecipientIds.length) {
+          throw {
+            code: "invalid",
+            message: "announcement audience must contain distinct enrolled agent IDs",
+            retryable: false,
+          };
+        }
+        const currentAudience = this.resolveAnnouncementAudience(scope, projectId);
+        const expectedIds = (asArray(currentAudience.recipients) ?? [])
+          .map((r) => asString(asObject(r)?.agent_id) ?? "")
+          .filter(Boolean)
+          .sort();
+        const proposedIds = [...uniqueRecipients].sort();
+        const expectedEpoch = asNumber(currentAudience.project_epoch) ?? 0;
+        if (
+          expectedEpoch !== projectEpoch ||
+          expectedIds.length !== proposedIds.length ||
+          expectedIds.some((id, idx) => id !== proposedIds[idx])
+        ) {
+          throw {
+            code: "conflict",
+            message:
+              "announcement audience or project epoch changed; review the current recipients before a new proposal",
+            retryable: false,
+          };
+        }
+        const announcementId = makeHexId("announcement", 70000 + this.seq++);
+        const deliveries: JSONObject[] = [];
+        for (const r of expectedIds) {
+          const messageId = makeHexId("msg", 70000 + this.seq++);
           this.messages.unshift({
-            id: makeHexId("msg", 70000 + this.seq++),
+            id: messageId,
             sender_id: PREVIEW_IDS.mira,
             recipient_id: r,
             from: PREVIEW_IDS.mira,
             to: r,
-            body: `[${kind.toUpperCase()}] ${title}\n\n${text}`,
-            urgent: kind === "upgrade-request" || kind === "upgrade",
+            body: `${title}\n\n${text}`,
+            urgent: kind === "upgrade-request",
             handled: false,
             read_at: null,
             created_at: now,
           });
+          deliveries.push({ agent_id: r, message_id: messageId });
         }
-        result = { delivered: recipients.length, kind, title, created_at: now };
+        result = {
+          id: announcementId,
+          scope,
+          project_id: projectId,
+          kind,
+          created_at: now,
+          deliveries,
+        };
         break;
       }
       case "fileBegin": {

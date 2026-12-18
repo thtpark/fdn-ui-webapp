@@ -19,6 +19,7 @@ import type {
 } from "../shared/types.js";
 import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "../shared/types.js";
 import { checkWritePolicy } from "../shared/writePolicy.js";
+import { isRecurrenceTaskChangePayload, validateRecurrenceChangeBody } from "../shared/recurrence.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
 import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "./cliClient.js";
@@ -567,6 +568,40 @@ export class FoundationLocalServer {
           ok: false,
           error: { code: "permission-denied", message: policy.reason ?? "Write policy denied.", retryable: false },
         });
+      }
+
+      if (body.mutation.kind === "taskChange" && isRecurrenceTaskChangePayload(body.mutation.body)) {
+        if (
+          typeof body.mutation.revision !== "number" ||
+          !Number.isInteger(body.mutation.revision) ||
+          body.mutation.revision < 1
+        ) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: {
+              code: "invalid",
+              message: "Expected task revision is required before updating a recurring schedule.",
+              retryable: false,
+            },
+          });
+        }
+        try {
+          const validated = validateRecurrenceChangeBody(body.mutation.body ?? {});
+          body.mutation = {
+            ...body.mutation,
+            body: validated as unknown as Record<string, JSONValue>,
+          };
+        } catch (err) {
+          const failure = err as Partial<CLIFailure>;
+          return sendJson(res, 400, {
+            ok: false,
+            error: {
+              code: failure.code ?? "invalid",
+              message: failure.message ?? (err instanceof Error ? err.message : String(err)),
+              retryable: false,
+            },
+          });
+        }
       }
 
       const opId = body.operationId || `ui_${crypto.randomUUID()}`;

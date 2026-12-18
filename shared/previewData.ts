@@ -6,8 +6,9 @@ import type {
   ObservationEvent,
   ReadQuery,
 } from "./types.js";
-import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
+import { asArray, asBool, asNumber, asObject, asString, entityIdOf } from "./types.js";
 import { queryKey } from "./commands.js";
+import { isRecurrenceTaskChangePayload, validateRecurrenceChangeBody } from "./recurrence.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -222,6 +223,19 @@ export class PreviewCLIEngine {
         spec_generation: 1,
         result_generation: 0,
         repetitive: true,
+        recurrence: {
+          cadence: "weekly",
+          interval: 1,
+          timezone: "America/Los_Angeles",
+          hour: 9,
+          minute: 0,
+          weekdays: [1],
+          first_eligible_at: now - 86400 * 7,
+          missed_policy: "skip",
+          edit_effect: "next-period",
+          inherit_readiness: true,
+          revision: 2,
+        },
         archived: false,
         created_at: now - 86400 * 2,
         updated_at: now - 1100,
@@ -1155,22 +1169,32 @@ function encodeUtf8Base64(text: string): string {
         if (!found) throw { code: "not-found", message: `Task ${q.id} not found.`, retryable: false };
         return ok(found);
       }
-      case "taskRecurrence":
-        return ok({
+      case "taskRecurrence": {
+        const found = this.tasks.find((t) => t.id === q.id);
+        if (!found) throw { code: "not-found", message: `Task ${q.id} not found.`, retryable: false };
+        const rule = asObject(found.recurrence);
+        const scheduleRevision = asNumber(rule?.revision) ?? 0;
+        const recStatus: JSONObject = {
           task_id: q.id ?? "",
-          configured: q.id === PREVIEW_IDS.taskChecklist,
-          eligible: true,
-          cadence: "weekly",
-          interval: 1,
-          local_time: "09:00",
-          timezone: "America/Los_Angeles",
-          missed_policy: "skip_to_next",
-          inherit_readiness: true,
-          schedule_revision: 2,
-          next_boundary_at: now + 86400 * 3,
-          generated_count: 4,
-          last_occurrence_status: "completed",
-        });
+          configured: Boolean(rule),
+          eligible: Boolean(rule) && !asBool(rule?.paused) && !asBool(rule?.reconcile_required),
+          spec_generation: asNumber(found.spec_generation) ?? 1,
+          schedule_revision: scheduleRevision,
+          project_epoch: 1,
+          server_observed_at: now,
+          pending_due_count: 0,
+          total_generated: q.id === PREVIEW_IDS.taskChecklist ? 4 : 0,
+          reconcile_required: asBool(rule?.reconcile_required) ?? false,
+        };
+        if (rule) {
+          recStatus.rule = { ...rule };
+          recStatus.next_due_at = now + 86400 * 3;
+        }
+        if (q.id === PREVIEW_IDS.taskChecklist) {
+          recStatus.last_child_status = "completed";
+        }
+        return ok(recStatus);
+      }
       case "taskOccurrences":
         return ok({
           items:
@@ -1567,10 +1591,55 @@ function encodeUtf8Base64(text: string): string {
       case "taskChange": {
         const idx = this.tasks.findIndex((t) => t.id === mutation.target);
         if (idx === -1) throw { code: "not-found", message: "Task not found.", retryable: false };
+        const existing = this.tasks[idx];
+        const currentRev = asNumber(existing.revision) ?? 1;
+        if (isRecurrenceTaskChangePayload(body)) {
+          if (mutation.revision === undefined || mutation.revision < 1) {
+            throw { code: "invalid", message: "expected_revision is required", retryable: false };
+          }
+          if (mutation.revision !== currentRev) {
+            throw {
+              code: "conflict",
+              message: "revision changed; read current state before deciding again",
+              retryable: false,
+            };
+          }
+          if (!asBool(existing.repetitive)) {
+            throw {
+              code: "invalid",
+              message: "only repetitive parent tasks accept a recurrence schedule",
+              retryable: false,
+            };
+          }
+          const existingRule = asObject(existing.recurrence);
+          if (asBool(existingRule?.reconcile_required)) {
+            throw {
+              code: "prerequisite",
+              message: "reconcile restored recurring template with kind recurrence-reconcile before replacing its schedule",
+              retryable: false,
+            };
+          }
+          const validated = validateRecurrenceChangeBody(body);
+          const prevRuleRev = asNumber(existingRule?.revision) ?? 0;
+          const savedRule: JSONObject = {
+            ...(validated.recurrence as unknown as JSONObject),
+            revision: prevRuleRev + 1,
+          };
+          const updated: JSONObject = {
+            ...existing,
+            recurrence: savedRule,
+            revision: currentRev + 1,
+            spec_generation: (asNumber(existing.spec_generation) ?? 1) + 1,
+            updated_at: now,
+          };
+          this.tasks[idx] = updated;
+          result = updated;
+          break;
+        }
         const updated: JSONObject = {
-          ...this.tasks[idx],
+          ...existing,
           ...body,
-          revision: (asNumber(this.tasks[idx].revision) ?? 1) + 1,
+          revision: currentRev + 1,
           updated_at: now,
         };
         this.tasks[idx] = updated;

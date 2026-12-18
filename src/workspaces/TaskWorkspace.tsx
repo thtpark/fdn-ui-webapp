@@ -424,7 +424,7 @@ export const TaskWorkspace: React.FC = () => {
                 </div>
               )}
 
-              {asBool(recurrenceObj?.configured) && (
+              {(asBool(selectedTask.repetitive) || asBool(recurrenceObj?.configured)) && (
                 <div className="card">
                   <div className="card-title">
                     <span>Recurring schedule</span>
@@ -432,16 +432,36 @@ export const TaskWorkspace: React.FC = () => {
                       type="button"
                       className="btn btn-sm"
                       disabled={!manualAvailable}
-                      onClick={() => openEditor({ kind: "taskRecurrence", target: tid, revision: rev })}
+                      onClick={() => {
+                        const existingRule =
+                          asObject(recurrenceObj?.rule) ?? asObject(selectedTask.recurrence);
+                        const initialRecurrence: JSONObject = {};
+                        if (existingRule) initialRecurrence.recurrence = existingRule;
+                        if (recurrenceObj) initialRecurrence.recurrence_status = recurrenceObj;
+                        if (asBool(recurrenceObj?.reconcile_required)) {
+                          initialRecurrence.reconcile_required = true;
+                        }
+                        openEditor({
+                          kind: "taskRecurrence",
+                          target: tid,
+                          revision: rev,
+                          contextTitle: asString(selectedTask.title),
+                          initial: initialRecurrence,
+                        });
+                      }}
                     >
                       Configure schedule
                     </button>
                   </div>
-                  <div className="row wrap small muted">
-                    <span>Cadence: <strong>{asString(recurrenceObj?.cadence)}</strong></span>
-                    <span>Local time: <strong>{asString(recurrenceObj?.local_time)} ({asString(recurrenceObj?.timezone)})</strong></span>
-                    <span>Generated: <strong>{asNumber(recurrenceObj?.generated_count) ?? 0}</strong></span>
-                  </div>
+                  {asBool(recurrenceObj?.configured) ? (
+                    <div className="row wrap small muted">
+                      <span>Cadence: <strong>{asString(recurrenceObj?.cadence)}</strong></span>
+                      <span>Local time: <strong>{asString(recurrenceObj?.local_time)} ({asString(recurrenceObj?.timezone)})</strong></span>
+                      <span>Generated: <strong>{asNumber(recurrenceObj?.generated_count) ?? 0}</strong></span>
+                    </div>
+                  ) : (
+                    <div className="small muted">No recurring schedule configured yet.</div>
+                  )}
                   {occurrences.length > 0 && (
                     <table className="data-table" style={{ marginTop: 10 }}>
                       <thead>

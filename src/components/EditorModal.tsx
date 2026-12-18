@@ -1,10 +1,38 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
-import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
-import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import type { EditorRequest, JSONObject, Mutation, ReadQuery } from "@shared/types";
+import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "@shared/types";
+import {
+  buildRecurrenceChangeFromForm,
+  COMMON_IANA_TIMEZONES,
+  extractRecurrenceRuleObject,
+  extractValidWeekdaysForDisplay,
+  formatRecurrenceRuleSummary,
+  ISO_WEEKDAYS,
+  RECURRENCE_CADENCES,
+  recurrenceRuleToFormState,
+  type RecurrenceCadence,
+  type RecurrenceFormState,
+  type RecurrenceMissedPolicy,
+} from "@shared/recurrence";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
+
+interface RecurrenceConflictState {
+  message: string;
+  staleRevision?: number;
+  serverRevision?: number;
+  serverRule?: JSONObject;
+  reloading: boolean;
+}
+
+function createOperationId(): string {
+  if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function") {
+    return `ui_${globalThis.crypto.randomUUID()}`;
+  }
+  return `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
 
 function editorTitle(req: EditorRequest): string {
   const titles: Record<EditorRequest["kind"], string> = {
@@ -52,7 +80,6 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     agents,
     projects,
     snapshot,
-    manualAvailable,
     writing,
     getResource,
     loadResource,
@@ -86,32 +113,74 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [reason, setReason] = useState("");
   const [acknowledged, setAcknowledged] = useState(false);
   const [archived, setArchived] = useState(asBool(init.archived) ?? false);
-  const [cadence, setCadence] = useState("weekly");
-  const [localTime, setLocalTime] = useState("09:00");
+  const [expectedRevision, setExpectedRevision] = useState<number | undefined>(request.revision);
+  const [recurrenceForm, setRecurrenceForm] = useState<RecurrenceFormState>(() =>
+    recurrenceRuleToFormState(extractRecurrenceRuleObject(init)),
+  );
+  const [recurrenceConflict, setRecurrenceConflict] = useState<RecurrenceConflictState | null>(null);
   const [dirty, setDirty] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [confirmClearNote, setConfirmClearNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
+  const submittingRef = useRef(false);
+  const userEditedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const pendingOpRef = useRef<{ operationId: string; fingerprint: string } | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Restore saved private draft
   useEffect(() => {
     let active = true;
     void api.getDraft(draftKey).then((res) => {
-      if (!active || !res.draft) return;
+      if (!active || !res.draft || userEditedRef.current) return;
       const d = asObject(res.draft);
       if (!d) return;
       if (asString(d.title) !== undefined) setTitle(asString(d.title) ?? "");
       if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
       if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
       if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      if (request.kind === "taskRecurrence") {
+        const draftForm = asObject(d.recurrenceForm);
+        if (draftForm) {
+          const cad = asString(draftForm.cadence);
+          const missed = asString(draftForm.missedPolicy);
+          setRecurrenceForm((prev) => ({
+            ...prev,
+            cadence:
+              cad === "hourly" || cad === "daily" || cad === "weekly" || cad === "monthly"
+                ? cad
+                : prev.cadence,
+            interval: asString(draftForm.interval) ?? prev.interval,
+            timezone: asString(draftForm.timezone) ?? prev.timezone,
+            localTime: asString(draftForm.localTime) ?? prev.localTime,
+            hourlyMinute: asString(draftForm.hourlyMinute) ?? prev.hourlyMinute,
+            weekdaysText: asString(draftForm.weekdaysText) ?? prev.weekdaysText,
+            monthDay: asString(draftForm.monthDay) ?? prev.monthDay,
+            firstEligibleAt: asString(draftForm.firstEligibleAt) ?? prev.firstEligibleAt,
+            untilAt: asString(draftForm.untilAt) ?? prev.untilAt,
+            effectiveFromAt: asNumber(draftForm.effectiveFromAt) ?? prev.effectiveFromAt,
+            missedPolicy: missed === "catch-up" ? "catch-up" : missed === "skip" ? "skip" : prev.missedPolicy,
+            maxCatchUp: asString(draftForm.maxCatchUp) ?? prev.maxCatchUp,
+            inheritReadiness: asBool(draftForm.inheritReadiness) ?? prev.inheritReadiness,
+            requirePriorTerminal: asBool(draftForm.requirePriorTerminal) ?? prev.requirePriorTerminal,
+            paused: asBool(draftForm.paused) ?? prev.paused,
+          }));
+        }
+      }
       setRestoredDraft(true);
       setDirty(true);
     }).catch(() => {});
     return () => {
       active = false;
     };
-  }, [draftKey]);
+  }, [draftKey, request.kind]);
 
   // Load authenticated model options when editing provider/model
   const modelTargetId =
@@ -146,9 +215,43 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     return models;
   })();
 
-  const markDirty = () => setDirty(true);
+  const markDirty = () => {
+    userEditedRef.current = true;
+    setDirty(true);
+  };
+
+  const updateRecurrenceField = <K extends keyof RecurrenceFormState>(
+    field: K,
+    value: RecurrenceFormState[K],
+  ) => {
+    setRecurrenceForm((prev) => ({ ...prev, [field]: value }));
+    markDirty();
+  };
 
   const saveDraftNow = async () => {
+    if (request.kind === "taskRecurrence") {
+      const savedForm: JSONObject = {
+        cadence: recurrenceForm.cadence,
+        interval: recurrenceForm.interval,
+        timezone: recurrenceForm.timezone,
+        localTime: recurrenceForm.localTime,
+        hourlyMinute: recurrenceForm.hourlyMinute,
+        weekdaysText: recurrenceForm.weekdaysText,
+        monthDay: recurrenceForm.monthDay,
+        firstEligibleAt: recurrenceForm.firstEligibleAt,
+        untilAt: recurrenceForm.untilAt,
+        missedPolicy: recurrenceForm.missedPolicy,
+        maxCatchUp: recurrenceForm.maxCatchUp,
+        inheritReadiness: recurrenceForm.inheritReadiness,
+        requirePriorTerminal: recurrenceForm.requirePriorTerminal,
+        paused: recurrenceForm.paused,
+      };
+      if (recurrenceForm.effectiveFromAt !== undefined) {
+        savedForm.effectiveFromAt = recurrenceForm.effectiveFromAt;
+      }
+      await api.saveDraft(draftKey, { recurrenceForm: savedForm, reason });
+      return;
+    }
     await api.saveDraft(draftKey, { title, body, criteria, reason });
   };
 
@@ -179,12 +282,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     "usageReset",
   ].includes(request.kind);
 
-  const needsReason = ["usageReset", "signInRequest", "taskStop", "taskArchive"].includes(
+  const needsReason = ["taskRecurrence", "usageReset", "signInRequest", "taskStop", "taskArchive"].includes(
     request.kind,
   );
 
   const modeAllowed =
-    request.kind === "agentMode" || request.kind === "knowledgeEdit" ? true : manualAvailable;
+    request.kind === "agentMode" || request.kind === "knowledgeEdit"
+      ? true
+      : snapshot.connected && snapshot.actor?.active === true && snapshot.actor?.mode === "manual";
 
   const buildMutation = (): { mutation: Mutation; refresh: ReadQuery[] } => {
     const t = request.target ?? "";
@@ -302,14 +407,32 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           },
           refresh: [{ kind: "task", id: t }, { kind: "tasks", limit: 200 }],
         };
-      case "taskRecurrence":
+      case "taskRecurrence": {
+        const built = buildRecurrenceChangeFromForm(recurrenceForm, reason);
+        if (!built.ok) {
+          throw new Error(built.error);
+        }
+        return {
+          mutation: {
+            kind: "taskChange",
+            target: t,
+            revision: expectedRevision,
+            body: built.body as unknown as JSONObject,
+          },
+          refresh: [
+            { kind: "task", id: t },
+            { kind: "taskRecurrence", id: t },
+            { kind: "taskOccurrences", id: t },
+          ],
+        };
+      }
       case "taskReconcile":
         return {
           mutation: {
             kind: "taskChange",
             target: t,
-            revision: request.revision,
-            body: { repetitive: true, cadence, local_time: localTime, reason },
+            revision: expectedRevision,
+            body: { kind: "recurrence-reconcile", reason: reason.trim() },
           },
           refresh: [{ kind: "task", id: t }, { kind: "taskRecurrence", id: t }],
         };
@@ -507,10 +630,124 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     }
   };
 
+  const handleReloadLatestRecurrence = async () => {
+    const t = request.target ?? "";
+    if (!t) return;
+    setRecurrenceConflict((prev) => (prev ? { ...prev, reloading: true } : prev));
+    const [freshTaskRes, freshRecRes] = await Promise.all([
+      loadResource({ kind: "task", id: t }),
+      loadResource({ kind: "taskRecurrence", id: t }),
+    ]);
+    if (!mountedRef.current) return;
+    const freshTask = asObject(freshTaskRes.value);
+    const freshRec = asObject(freshRecRes.value);
+    const latestRevision = asNumber(freshTask?.revision);
+    const latestRule = extractRecurrenceRuleObject(freshRec) ?? extractRecurrenceRuleObject(freshTask);
+    if (latestRevision === undefined && !latestRule) {
+      const loadFailure = freshTaskRes.failure ?? freshRecRes.failure ?? "Could not reload the latest schedule from the server.";
+      setRecurrenceConflict((prev) => (prev ? { ...prev, reloading: false } : prev));
+      setError(loadFailure);
+      return;
+    }
+    setRecurrenceForm(recurrenceRuleToFormState(latestRule));
+    if (latestRevision !== undefined) {
+      setExpectedRevision(latestRevision);
+    }
+    setRecurrenceConflict(null);
+    setError(null);
+    pendingOpRef.current = null;
+    userEditedRef.current = false;
+    setDirty(false);
+  };
+
   const handleSubmit = async (bypassEmptyNote = false) => {
+    if (submittingRef.current || writing) return;
     setError(null);
     if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
       setConfirmClearNote(true);
+      return;
+    }
+    if (request.kind === "taskRecurrence") {
+      if (recurrenceConflict) {
+        setError("Reload the latest schedule before publishing so you do not overwrite a newer rule.");
+        return;
+      }
+      if (expectedRevision === undefined || !Number.isInteger(expectedRevision) || expectedRevision < 1) {
+        setError("Expected task revision is unavailable. Close and reopen the schedule editor.");
+        return;
+      }
+      const built = buildRecurrenceChangeFromForm(recurrenceForm, reason);
+      if (!built.ok) {
+        setError(built.error);
+        return;
+      }
+      const t = request.target ?? "";
+      const mutation: Mutation = {
+        kind: "taskChange",
+        target: t,
+        revision: expectedRevision,
+        body: built.body as unknown as JSONObject,
+      };
+      const refresh: ReadQuery[] = [
+        { kind: "task", id: t },
+        { kind: "taskRecurrence", id: t },
+        { kind: "taskOccurrences", id: t },
+      ];
+      const fingerprint = JSON.stringify(mutation);
+      const operationId =
+        pendingOpRef.current && pendingOpRef.current.fingerprint === fingerprint
+          ? pendingOpRef.current.operationId
+          : createOperationId();
+      pendingOpRef.current = { operationId, fingerprint };
+      submittingRef.current = true;
+      try {
+        const res = await executeMutation(mutation, { operationId, draftKey, refreshQueries: refresh });
+        if (!mountedRef.current) return;
+        if (res.ok) {
+          pendingOpRef.current = null;
+          closeEditor();
+          return;
+        }
+        const errMsg = res.error ?? "Failed to publish recurring schedule.";
+        const isConflict =
+          res.code === "conflict" || (!res.code && /revision changed|conflict/i.test(errMsg));
+        if (isConflict) {
+          pendingOpRef.current = null;
+          setError(errMsg);
+          setRecurrenceConflict({
+            message: errMsg,
+            staleRevision: expectedRevision,
+            reloading: true,
+          });
+          const [freshTaskRes, freshRecRes] = await Promise.all([
+            loadResource({ kind: "task", id: t }),
+            loadResource({ kind: "taskRecurrence", id: t }),
+          ]);
+          if (!mountedRef.current) return;
+          const freshTask = asObject(freshTaskRes.value);
+          const freshRec = asObject(freshRecRes.value);
+          setRecurrenceConflict({
+            message: errMsg,
+            staleRevision: expectedRevision,
+            serverRevision: asNumber(freshTask?.revision),
+            serverRule: extractRecurrenceRuleObject(freshRec) ?? extractRecurrenceRuleObject(freshTask),
+            reloading: false,
+          });
+          return;
+        }
+        if (
+          !isOutcomeUnknown({
+            code: res.code ?? "internal",
+            message: errMsg,
+            retryable: res.retryable ?? false,
+          })
+        ) {
+          pendingOpRef.current = null;
+        }
+        setError(errMsg);
+      } finally {
+        submittingRef.current = false;
+      }
       return;
     }
     if (needsReason && !reason.trim()) {
@@ -521,12 +758,18 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       setError("Please confirm the acknowledgement checkbox before publishing.");
       return;
     }
-    const { mutation, refresh } = buildMutation();
-    const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
-    if (res.ok) {
-      closeEditor();
-    } else {
-      setError(res.error ?? "Failed to publish change.");
+    submittingRef.current = true;
+    try {
+      const { mutation, refresh } = buildMutation();
+      const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        closeEditor();
+      } else {
+        setError(res.error ?? "Failed to publish change.");
+      }
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -536,8 +779,8 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         <div className="modal-header">
           <div>
             <strong>{editorTitle(request)}</strong>
-            {request.revision !== undefined && (
-              <div className="small muted">Expected revision: {request.revision}</div>
+            {expectedRevision !== undefined && (
+              <div className="small muted">Expected revision: {expectedRevision}</div>
             )}
           </div>
           <button type="button" className="btn btn-sm btn-ghost" onClick={handleCancel}>
@@ -733,18 +976,289 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           )}
 
           {request.kind === "taskRecurrence" && (
-            <div className="row" style={{ gap: 12 }}>
-              <div className="field-group" style={{ flex: 1 }}>
-                <label className="field-label">Cadence</label>
-                <select className="select" value={cadence} onChange={(e) => setCadence(e.target.value)}>
-                  <option value="daily">Daily</option>
-                  <option value="weekly">Weekly</option>
-                  <option value="monthly">Monthly</option>
-                </select>
+            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {asBool(init.reconcile_required) && (
+                <ErrorNotice message="This restored recurring template requires schedule reconciliation before replacing its rule." />
+              )}
+              {recurrenceConflict && (
+                <div
+                  className="card"
+                  role="alert"
+                  data-testid="recurrence-conflict-banner"
+                  style={{ borderColor: "var(--orange)" }}
+                >
+                  <strong>Schedule conflict — newer rule on server</strong>
+                  <p className="small muted" style={{ margin: "6px 0" }}>
+                    This task changed while you were editing (opened at revision{" "}
+                    {recurrenceConflict.staleRevision ?? expectedRevision}
+                    {recurrenceConflict.serverRevision !== undefined
+                      ? `, current server revision ${recurrenceConflict.serverRevision}`
+                      : ""}
+                    ). Your changes were not applied and the newer rule was not replaced.
+                  </p>
+                  {recurrenceConflict.reloading ? (
+                    <div className="small muted">Loading latest server schedule...</div>
+                  ) : recurrenceConflict.serverRule ? (
+                    <div className="small" style={{ marginBottom: 8 }}>
+                      <strong>Current server rule:</strong>{" "}
+                      <span>{formatRecurrenceRuleSummary(recurrenceConflict.serverRule)}</span>
+                    </div>
+                  ) : null}
+                  <div className="row wrap">
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={recurrenceConflict.reloading}
+                      onClick={() => void handleReloadLatestRecurrence()}
+                    >
+                      {recurrenceConflict.reloading ? "Reloading..." : "Reload latest schedule"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="row" style={{ gap: 12 }}>
+                <div className="field-group" style={{ flex: 1 }}>
+                  <label className="field-label" htmlFor="recurrence-cadence">
+                    Cadence
+                  </label>
+                  <select
+                    id="recurrence-cadence"
+                    className="select"
+                    value={recurrenceForm.cadence}
+                    onChange={(e) =>
+                      updateRecurrenceField("cadence", e.target.value as RecurrenceCadence)
+                    }
+                  >
+                    {RECURRENCE_CADENCES.map((c) => (
+                      <option key={c.value} value={c.value}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field-group" style={{ flex: 1 }}>
+                  <label className="field-label" htmlFor="recurrence-interval">
+                    Interval (every N{" "}
+                    {RECURRENCE_CADENCES.find((c) => c.value === recurrenceForm.cadence)?.unit ?? "period"}
+                    (s), 1-366)
+                  </label>
+                  <input
+                    id="recurrence-interval"
+                    className="input"
+                    type="text"
+                    inputMode="numeric"
+                    value={recurrenceForm.interval}
+                    onChange={(e) => updateRecurrenceField("interval", e.target.value)}
+                    placeholder="1"
+                  />
+                </div>
               </div>
-              <div className="field-group" style={{ flex: 1 }}>
-                <label className="field-label">Local time</label>
-                <input className="input" value={localTime} onChange={(e) => setLocalTime(e.target.value)} />
+
+              <div className="row" style={{ gap: 12 }}>
+                <div className="field-group" style={{ flex: 1 }}>
+                  <label className="field-label" htmlFor="recurrence-timezone">
+                    Timezone (IANA)
+                  </label>
+                  <input
+                    id="recurrence-timezone"
+                    className="input"
+                    list="recurrence-timezone-options"
+                    value={recurrenceForm.timezone}
+                    onChange={(e) => updateRecurrenceField("timezone", e.target.value)}
+                    placeholder="UTC or America/Los_Angeles"
+                  />
+                  <datalist id="recurrence-timezone-options">
+                    {COMMON_IANA_TIMEZONES.map((tz) => (
+                      <option key={tz} value={tz} />
+                    ))}
+                  </datalist>
+                </div>
+
+                {recurrenceForm.cadence === "hourly" ? (
+                  <div className="field-group" style={{ flex: 1 }}>
+                    <label className="field-label" htmlFor="recurrence-minute">
+                      Minute past hour (0-59)
+                    </label>
+                    <input
+                      id="recurrence-minute"
+                      className="input"
+                      type="text"
+                      inputMode="numeric"
+                      value={recurrenceForm.hourlyMinute}
+                      onChange={(e) => updateRecurrenceField("hourlyMinute", e.target.value)}
+                      placeholder="0"
+                    />
+                  </div>
+                ) : (
+                  <div className="field-group" style={{ flex: 1 }}>
+                    <label className="field-label" htmlFor="recurrence-local-time">
+                      Local time (24h HH:MM)
+                    </label>
+                    <input
+                      id="recurrence-local-time"
+                      className="input"
+                      type="text"
+                      value={recurrenceForm.localTime}
+                      onChange={(e) => updateRecurrenceField("localTime", e.target.value)}
+                      placeholder="09:00"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {recurrenceForm.cadence === "weekly" && (
+                <div className="field-group">
+                  <span className="field-label">Weekdays (ISO 1=Mon..7=Sun)</span>
+                  <div className="row wrap" style={{ gap: 8, marginBottom: 8 }}>
+                    {ISO_WEEKDAYS.map((day) => {
+                      const activeDays = extractValidWeekdaysForDisplay(recurrenceForm.weekdaysText);
+                      const checked = activeDays.includes(day.value);
+                      return (
+                        <label key={day.value} className="row small" style={{ gap: 4 }}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            aria-label={`${day.label} (${day.value})`}
+                            onChange={() => {
+                              const next = checked
+                                ? activeDays.filter((d) => d !== day.value)
+                                : [...activeDays, day.value].sort((a, b) => a - b);
+                              updateRecurrenceField("weekdaysText", next.join(", "));
+                            }}
+                          />
+                          {day.short}
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <label className="field-label" htmlFor="recurrence-weekdays">
+                    ISO weekdays (1=Mon..7=Sun)
+                  </label>
+                  <input
+                    id="recurrence-weekdays"
+                    className="input"
+                    type="text"
+                    value={recurrenceForm.weekdaysText}
+                    onChange={(e) => updateRecurrenceField("weekdaysText", e.target.value)}
+                    placeholder="1, 3, 5"
+                  />
+                </div>
+              )}
+
+              {recurrenceForm.cadence === "monthly" && (
+                <div className="field-group">
+                  <label className="field-label" htmlFor="recurrence-month-day">
+                    Day of month (1-31)
+                  </label>
+                  <input
+                    id="recurrence-month-day"
+                    className="input"
+                    type="text"
+                    inputMode="numeric"
+                    value={recurrenceForm.monthDay}
+                    onChange={(e) => updateRecurrenceField("monthDay", e.target.value)}
+                    placeholder="1"
+                  />
+                  <div className="small muted">Days 29-31 clamp to the last day of shorter months.</div>
+                </div>
+              )}
+
+              <div className="row" style={{ gap: 12 }}>
+                <div className="field-group" style={{ flex: 1 }}>
+                  <label className="field-label" htmlFor="recurrence-missed-policy">
+                    Missed periods
+                  </label>
+                  <select
+                    id="recurrence-missed-policy"
+                    className="select"
+                    value={recurrenceForm.missedPolicy}
+                    onChange={(e) => {
+                      const next = e.target.value as RecurrenceMissedPolicy;
+                      setRecurrenceForm((prev) => ({
+                        ...prev,
+                        missedPolicy: next,
+                        maxCatchUp: next === "catch-up" && !prev.maxCatchUp.trim() ? "1" : prev.maxCatchUp,
+                      }));
+                      markDirty();
+                    }}
+                  >
+                    <option value="skip">Skip missed periods</option>
+                    <option value="catch-up">Catch up missed periods</option>
+                  </select>
+                </div>
+                {recurrenceForm.missedPolicy === "catch-up" && (
+                  <div className="field-group" style={{ flex: 1 }}>
+                    <label className="field-label" htmlFor="recurrence-max-catch-up">
+                      Max catch-up periods (1-32)
+                    </label>
+                    <input
+                      id="recurrence-max-catch-up"
+                      className="input"
+                      type="text"
+                      inputMode="numeric"
+                      value={recurrenceForm.maxCatchUp}
+                      onChange={(e) => updateRecurrenceField("maxCatchUp", e.target.value)}
+                      placeholder="1"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="row" style={{ gap: 12 }}>
+                <div className="field-group" style={{ flex: 1 }}>
+                  <label className="field-label" htmlFor="recurrence-first-eligible">
+                    First eligible (UTC ISO or Unix seconds)
+                  </label>
+                  <input
+                    id="recurrence-first-eligible"
+                    className="input"
+                    type="text"
+                    value={recurrenceForm.firstEligibleAt}
+                    onChange={(e) => updateRecurrenceField("firstEligibleAt", e.target.value)}
+                    placeholder="2026-12-18T00:00:00Z"
+                  />
+                </div>
+                <div className="field-group" style={{ flex: 1 }}>
+                  <label className="field-label" htmlFor="recurrence-until">
+                    Until (UTC, optional)
+                  </label>
+                  <input
+                    id="recurrence-until"
+                    className="input"
+                    type="text"
+                    value={recurrenceForm.untilAt}
+                    onChange={(e) => updateRecurrenceField("untilAt", e.target.value)}
+                    placeholder="Leave blank for no end"
+                  />
+                </div>
+              </div>
+
+              <div className="row wrap" style={{ gap: 16 }}>
+                <label className="row small">
+                  <input
+                    type="checkbox"
+                    checked={recurrenceForm.inheritReadiness}
+                    onChange={(e) => updateRecurrenceField("inheritReadiness", e.target.checked)}
+                  />
+                  Inherit parent readiness
+                </label>
+                <label className="row small">
+                  <input
+                    type="checkbox"
+                    checked={recurrenceForm.requirePriorTerminal}
+                    onChange={(e) => updateRecurrenceField("requirePriorTerminal", e.target.checked)}
+                  />
+                  Require prior occurrence terminal
+                </label>
+                <label className="row small">
+                  <input
+                    type="checkbox"
+                    checked={recurrenceForm.paused}
+                    onChange={(e) => updateRecurrenceField("paused", e.target.checked)}
+                  />
+                  Paused
+                </label>
               </div>
             </div>
           )}
@@ -799,10 +1313,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {(needsReason || ["agentMode", "taskVerify", "publicationEdit"].includes(request.kind)) && (
             <div className="field-group">
-              <label className="field-label">
+              <label className="field-label" htmlFor="editor-reason">
                 Non-secret reason {needsReason ? "(required)" : "(optional)"}
               </label>
               <input
+                id="editor-reason"
                 className="input"
                 value={reason}
                 onChange={(e) => {
@@ -871,7 +1386,12 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           <button
             type="button"
             className="btn btn-primary"
-            disabled={!modeAllowed || writing}
+            disabled={!modeAllowed || writing || (request.kind === "taskRecurrence" && recurrenceConflict !== null)}
+            title={
+              request.kind === "taskRecurrence" && recurrenceConflict !== null
+                ? "Reload latest schedule before publishing"
+                : undefined
+            }
             onClick={() => void handleSubmit(false)}
           >
             {writing ? "Publishing..." : "Publish"}

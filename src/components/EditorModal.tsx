@@ -1,10 +1,24 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
-import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
-import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import type { EditorRequest, JSONObject, Mutation, ReadQuery } from "@shared/types";
+import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "@shared/types";
+import {
+  buildAgentPreferencesPayload,
+  extractAgentPreferences,
+  validateAgentPreferencesProviderModel,
+  validateAgentPreferencesReason,
+  type AgentPreferencesSnapshot,
+} from "@shared/commands";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
+
+function createOperationId(): string {
+  if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function") {
+    return `ui_${globalThis.crypto.randomUUID()}`;
+  }
+  return `ui_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function editorTitle(req: EditorRequest): string {
   const titles: Record<EditorRequest["kind"], string> = {
@@ -52,7 +66,6 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     agents,
     projects,
     snapshot,
-    manualAvailable,
     writing,
     getResource,
     loadResource,
@@ -60,6 +73,16 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
   const init = request.initial ?? {};
   const draftKey = request.draftKey ?? `${request.kind}:${request.target ?? "new"}`;
+  const isAgentPreferences = request.kind === "agentPreferences";
+  const initialPrefRevision = isAgentPreferences
+    ? asNumber(request.revision) ?? asNumber(init.revision)
+    : request.revision;
+  const initialPrefsLoaded =
+    isAgentPreferences &&
+    asBool(init.preferences_loaded) === true &&
+    initialPrefRevision !== undefined &&
+    Number.isInteger(initialPrefRevision) &&
+    initialPrefRevision >= 1;
 
   const [title, setTitle] = useState(asString(init.title) ?? asString(init.name) ?? "");
   const [body, setBody] = useState(
@@ -75,10 +98,36 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [status, setStatus] = useState(asString(init.status) ?? "todo");
   const [priority, setPriority] = useState(String(asNumber(init.priority) ?? 3));
   const [provider, setProvider] = useState(
-    asString(init.provider) ?? asString(init.preferred_provider) ?? "copilot",
+    isAgentPreferences
+      ? asString(init.provider) ?? ""
+      : asString(init.provider) ?? asString(init.preferred_provider) ?? "copilot",
   );
   const [model, setModel] = useState(
-    asString(init.model) ?? asString(init.preferred_model) ?? "",
+    isAgentPreferences
+      ? asString(init.model) ?? ""
+      : asString(init.model) ?? asString(init.preferred_model) ?? "",
+  );
+  const [expectedRevision, setExpectedRevision] = useState<number | undefined>(
+    initialPrefRevision !== undefined && Number.isInteger(initialPrefRevision) && initialPrefRevision >= 1
+      ? initialPrefRevision
+      : undefined,
+  );
+  const [loadingPreferences, setLoadingPreferences] = useState(
+    isAgentPreferences && !initialPrefsLoaded,
+  );
+  const [serverPreferences, setServerPreferences] = useState<AgentPreferencesSnapshot | null>(
+    isAgentPreferences && initialPrefsLoaded && initialPrefRevision !== undefined
+      ? {
+          provider: asString(init.provider) ?? "",
+          model: asString(init.model) ?? "",
+          revision: initialPrefRevision,
+          reason: asString(init.last_reason),
+          loadedFromPreferences: true,
+        }
+      : null,
+  );
+  const [conflictPreferences, setConflictPreferences] = useState<AgentPreferencesSnapshot | null>(
+    null,
   );
   const [mode, setMode] = useState(asString(init.mode) ?? "manual");
   const [pubKind, setPubKind] = useState(asString(init.kind) ?? "diary");
@@ -93,25 +142,71 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [confirmClearNote, setConfirmClearNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
+  const submittingRef = useRef(false);
+  const userEditedRef = useRef(false);
+  const restoredDraftRef = useRef(false);
+  const pendingOpRef = useRef<{ operationId: string; fingerprint: string } | null>(null);
 
   // Restore saved private draft
   useEffect(() => {
     let active = true;
     void api.getDraft(draftKey).then((res) => {
-      if (!active || !res.draft) return;
+      if (!active || !res.draft || userEditedRef.current) return;
       const d = asObject(res.draft);
       if (!d) return;
-      if (asString(d.title) !== undefined) setTitle(asString(d.title) ?? "");
-      if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
-      if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
-      if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      if (isAgentPreferences) {
+        if (asString(d.provider) !== undefined) setProvider(asString(d.provider) ?? "");
+        if (asString(d.model) !== undefined) setModel(asString(d.model) ?? "");
+        if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      } else {
+        if (asString(d.title) !== undefined) setTitle(asString(d.title) ?? "");
+        if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
+        if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
+        if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      }
+      restoredDraftRef.current = true;
       setRestoredDraft(true);
       setDirty(true);
     }).catch(() => {});
     return () => {
       active = false;
     };
-  }, [draftKey]);
+  }, [draftKey, isAgentPreferences]);
+
+  // Load authoritative current agent preferences once on open
+  useEffect(() => {
+    if (!isAgentPreferences || !request.target) return;
+    let active = true;
+    void api
+      .query({ kind: "agentPreferences", id: request.target })
+      .then((res) => {
+        if (!active) return;
+        const fresh = extractAgentPreferences(undefined, res.response.data);
+        setServerPreferences(fresh);
+        setLoadingPreferences(false);
+        if (!userEditedRef.current && !restoredDraftRef.current) {
+          setProvider(fresh.provider);
+          setModel(fresh.model);
+          setExpectedRevision(fresh.revision);
+        } else if (restoredDraftRef.current && !userEditedRef.current) {
+          setExpectedRevision(fresh.revision);
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadingPreferences(false);
+        if (!initialPrefsLoaded) {
+          setError(
+            err instanceof Error
+              ? `Could not load current agent preferences: ${err.message}`
+              : "Could not load current agent preferences.",
+          );
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [isAgentPreferences, request.target, initialPrefsLoaded]);
 
   // Load authenticated model options when editing provider/model
   const modelTargetId =
@@ -146,10 +241,16 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     return models;
   })();
 
-  const markDirty = () => setDirty(true);
+  const markDirty = () => {
+    userEditedRef.current = true;
+    setDirty(true);
+  };
 
   const saveDraftNow = async () => {
-    await api.saveDraft(draftKey, { title, body, criteria, reason });
+    const payload: JSONObject = isAgentPreferences
+      ? { provider, model: provider ? model : "", reason }
+      : { title, body, criteria, reason };
+    await api.saveDraft(draftKey, payload);
   };
 
   const handleCancel = () => {
@@ -179,12 +280,18 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     "usageReset",
   ].includes(request.kind);
 
-  const needsReason = ["usageReset", "signInRequest", "taskStop", "taskArchive"].includes(
-    request.kind,
-  );
+  const needsReason = [
+    "agentPreferences",
+    "usageReset",
+    "signInRequest",
+    "taskStop",
+    "taskArchive",
+  ].includes(request.kind);
 
   const modeAllowed =
-    request.kind === "agentMode" || request.kind === "knowledgeEdit" ? true : manualAvailable;
+    request.kind === "agentMode" || request.kind === "knowledgeEdit"
+      ? true
+      : snapshot.connected && snapshot.actor?.active === true && snapshot.actor?.mode === "manual";
 
   const buildMutation = (): { mutation: Mutation; refresh: ReadQuery[] } => {
     const t = request.target ?? "";
@@ -408,10 +515,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           mutation: {
             kind: "agentPreferences",
             target: t,
-            revision: request.revision,
-            body: { provider, model, ...(reason.trim() ? { reason: reason.trim() } : {}) },
+            revision: expectedRevision,
+            body: buildAgentPreferencesPayload({ provider, model, reason }),
           },
-          refresh: [{ kind: "agents" }, { kind: "agent", id: t }],
+          refresh: [
+            { kind: "agentPreferences", id: t },
+            { kind: "agent", id: t },
+            { kind: "agents" },
+          ],
         };
       case "localPreferences":
         return {
@@ -508,12 +619,35 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   };
 
   const handleSubmit = async (bypassEmptyNote = false) => {
+    if (submittingRef.current || writing || loadingPreferences) return;
     setError(null);
+    if (isAgentPreferences) {
+      const reasonErr = validateAgentPreferencesReason(reason);
+      if (reasonErr) {
+        setError(reasonErr);
+        return;
+      }
+      const pmErr = validateAgentPreferencesProviderModel(provider, provider ? model : "");
+      if (pmErr) {
+        setError(pmErr);
+        return;
+      }
+      if (
+        expectedRevision === undefined ||
+        !Number.isInteger(expectedRevision) ||
+        expectedRevision < 1
+      ) {
+        setError(
+          "Missing expected preference revision. Close and reopen Edit from the latest agent defaults.",
+        );
+        return;
+      }
+    }
     if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
       setConfirmClearNote(true);
       return;
     }
-    if (needsReason && !reason.trim()) {
+    if (needsReason && !isAgentPreferences && !reason.trim()) {
       setError("A clear non-secret reason is required.");
       return;
     }
@@ -522,13 +656,56 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       return;
     }
     const { mutation, refresh } = buildMutation();
-    const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
-    if (res.ok) {
-      closeEditor();
-    } else {
-      setError(res.error ?? "Failed to publish change.");
+    const fingerprint = JSON.stringify(mutation);
+    const operationId =
+      pendingOpRef.current && pendingOpRef.current.fingerprint === fingerprint
+        ? pendingOpRef.current.operationId
+        : createOperationId();
+    pendingOpRef.current = { operationId, fingerprint };
+    submittingRef.current = true;
+    try {
+      const res = await executeMutation(mutation, { operationId, draftKey, refreshQueries: refresh });
+      if (res.ok) {
+        pendingOpRef.current = null;
+        closeEditor();
+      } else {
+        const definiteFailure =
+          res.code !== undefined &&
+          !isOutcomeUnknown({
+            code: res.code,
+            message: res.error ?? "",
+            retryable: res.retryable ?? false,
+          });
+        if (definiteFailure) {
+          pendingOpRef.current = null;
+        }
+        if (isAgentPreferences && res.code === "conflict") {
+          setDirty(true);
+          await saveDraftNow().catch(() => {});
+          if (request.target) {
+            void api
+              .query({ kind: "agentPreferences", id: request.target })
+              .then((latest) => {
+                const fresh = extractAgentPreferences(undefined, latest.response.data);
+                setServerPreferences(fresh);
+                setConflictPreferences(fresh);
+              })
+              .catch(() => {});
+          }
+          setError(
+            `${res.error ?? "Preference revision changed."} Concurrent server defaults were preserved and your draft is saved. Close and reopen Edit to apply changes on the latest revision.`,
+          );
+        } else {
+          setError(res.error ?? "Failed to publish change.");
+        }
+      }
+    } finally {
+      submittingRef.current = false;
     }
   };
+
+  const displayedRevision = isAgentPreferences ? expectedRevision : request.revision;
+  const serverPrefsToCompare = conflictPreferences ?? serverPreferences;
 
   return (
     <div className="modal-backdrop" onClick={handleCancel}>
@@ -536,8 +713,8 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         <div className="modal-header">
           <div>
             <strong>{editorTitle(request)}</strong>
-            {request.revision !== undefined && (
-              <div className="small muted">Expected revision: {request.revision}</div>
+            {displayedRevision !== undefined && (
+              <div className="small muted">Expected revision: {displayedRevision}</div>
             )}
           </div>
           <button type="button" className="btn btn-sm btn-ghost" onClick={handleCancel}>
@@ -546,11 +723,39 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         </div>
 
         <div className="modal-body">
+          {loadingPreferences && (
+            <div className="small muted">Loading current agent preferences...</div>
+          )}
           {restoredDraft && (
             <div className="small" style={{ color: "var(--accent)" }}>
               Restored unpublished private draft for this identity.
             </div>
           )}
+          {isAgentPreferences &&
+            serverPrefsToCompare &&
+            (conflictPreferences !== null ||
+              (restoredDraft &&
+                (serverPrefsToCompare.provider !== provider ||
+                  serverPrefsToCompare.model !== (provider ? model : "")))) && (
+              <div className="card" style={{ padding: "8px 12px" }}>
+                <div className="small" style={{ fontWeight: 600 }}>
+                  Current server defaults (Rev {serverPrefsToCompare.revision})
+                </div>
+                <div className="small" style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 4 }}>
+                  <div>
+                    <strong>Provider:</strong> {serverPrefsToCompare.provider || "Worker default (inherit)"}
+                  </div>
+                  <div>
+                    <strong>Model:</strong> {serverPrefsToCompare.model || "Provider session default"}
+                  </div>
+                  {serverPrefsToCompare.reason && (
+                    <div>
+                      <strong>Reason:</strong> {serverPrefsToCompare.reason}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           {!modeAllowed && (
             <ErrorNotice message="Publishing requires connected Manual mode. Switch to Manual mode in Agent details first." />
           )}
@@ -673,16 +878,21 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           {["taskCreate", "taskProvider", "agentPreferences", "localPreferences", "signInRequest"].includes(request.kind) && (
             <div className="row" style={{ gap: 12 }}>
               <div className="field-group" style={{ flex: 1 }}>
-                <label className="field-label">Provider</label>
+                <label className="field-label" htmlFor="editor-provider">Provider</label>
                 <select
+                  id="editor-provider"
                   className="select"
                   value={provider}
+                  disabled={loadingPreferences}
                   onChange={(e) => {
                     setProvider(e.target.value);
                     setModel("");
                     markDirty();
                   }}
                 >
+                  {isAgentPreferences && (
+                    <option value="">Worker default (inherit)</option>
+                  )}
                   <option value="copilot">Copilot</option>
                   <option value="codex">Codex</option>
                   <option value="antigravity">Antigravity CLI</option>
@@ -691,16 +901,23 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
               </div>
               {request.kind !== "signInRequest" && (
                 <div className="field-group" style={{ flex: 1 }}>
-                  <label className="field-label">Authenticated Model Choice</label>
+                  <label className="field-label" htmlFor="editor-model">Authenticated Model Choice</label>
                   <select
+                    id="editor-model"
                     className="select"
-                    value={model}
+                    value={provider ? model : ""}
+                    disabled={loadingPreferences || (isAgentPreferences && !provider)}
                     onChange={(e) => {
                       setModel(e.target.value);
                       markDirty();
                     }}
                   >
                     <option value="">Provider session default</option>
+                    {model &&
+                      (!isAgentPreferences || Boolean(provider)) &&
+                      !authenticatedModels.includes(model) && (
+                        <option value={model}>{model} (current)</option>
+                      )}
                     {authenticatedModels.map((m) => (
                       <option key={m} value={m}>
                         {m}
@@ -799,12 +1016,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {(needsReason || ["agentMode", "taskVerify", "publicationEdit"].includes(request.kind)) && (
             <div className="field-group">
-              <label className="field-label">
+              <label className="field-label" htmlFor="editor-reason">
                 Non-secret reason {needsReason ? "(required)" : "(optional)"}
               </label>
               <input
+                id="editor-reason"
                 className="input"
                 value={reason}
+                required={needsReason}
                 onChange={(e) => {
                   setReason(e.target.value);
                   markDirty();
@@ -871,10 +1090,10 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           <button
             type="button"
             className="btn btn-primary"
-            disabled={!modeAllowed || writing}
+            disabled={!modeAllowed || writing || loadingPreferences}
             onClick={() => void handleSubmit(false)}
           >
-            {writing ? "Publishing..." : "Publish"}
+            {writing ? "Publishing..." : loadingPreferences ? "Loading..." : "Publish"}
           </button>
         </div>
       </div>

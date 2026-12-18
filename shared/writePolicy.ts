@@ -80,5 +80,13 @@ export function checkWritePolicy(
       };
     }
   }
+  if (mutation.kind === "agentPreferences") {
+    if (!actor.founder && mutation.target !== actor.id) {
+      return {
+        allowed: false,
+        reason: "Only Founder or the agent itself can change its preferred provider and model.",
+      };
+    }
+  }
   return { allowed: true };
 }

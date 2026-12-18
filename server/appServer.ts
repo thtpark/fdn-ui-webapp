@@ -18,6 +18,7 @@ import type {
   ReadQuery,
 } from "../shared/types.js";
 import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "../shared/types.js";
+import { validateAgentPreferencesMutation } from "../shared/commands.js";
 import { checkWritePolicy } from "../shared/writePolicy.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
@@ -569,6 +570,25 @@ export class FoundationLocalServer {
         });
       }
 
+      if (body.mutation.kind === "agentPreferences") {
+        const existingProposal = body.operationId
+          ? this.store.listProposals(this.binding).find((p) => p.id === body.operationId)
+          : undefined;
+        if (!existingProposal) {
+          const validationError = validateAgentPreferencesMutation(body.mutation);
+          if (validationError) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: {
+                code: "invalid",
+                message: validationError,
+                retryable: false,
+              },
+            });
+          }
+        }
+      }
+
       const opId = body.operationId || `ui_${crypto.randomUUID()}`;
       const now = Math.floor(Date.now() / 1000);
       const proposal: ProposalRecord = {
@@ -594,8 +614,12 @@ export class FoundationLocalServer {
         if (body.draftKey) {
           this.store.deleteDraft(this.binding, body.draftKey);
         }
-        // Refresh actor snapshot after mode/status change
-        if (body.mutation.kind === "mode" || body.mutation.kind === "status") {
+        // Refresh actor snapshot after mode/status/self-preferences change
+        if (
+          body.mutation.kind === "mode" ||
+          body.mutation.kind === "status" ||
+          (body.mutation.kind === "agentPreferences" && body.mutation.target === this.actor.id)
+        ) {
           const fresh = await this.cli.query({ kind: "status" });
           this.actor = parseAgentSnapshot(fresh.data);
         }

@@ -1,8 +1,11 @@
-import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
+import type { ConnectionSettings, JSONObject, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
 import { asArray, asBool, asNumber, asString } from "./types.js";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
+
+export const DEFAULT_PAGE_LIMIT = 50;
+export const TASK_DISCUSSION_LIMIT = DEFAULT_PAGE_LIMIT;
 
 export const PAGED_QUERY_KINDS = new Set<ReadQueryKind>([
   "tasks",
@@ -41,6 +44,51 @@ export function isSubscribableQuery(kind: ReadQueryKind): boolean {
   return !NON_SUBSCRIBABLE_QUERY_KINDS.has(kind);
 }
 
+export function taskDiscussionQuery(taskId: string, cursor?: string): ReadQuery {
+  const query: ReadQuery = {
+    kind: "discussion",
+    id: taskId,
+    limit: TASK_DISCUSSION_LIMIT,
+  };
+  if (cursor) {
+    query.cursor = cursor;
+  }
+  return query;
+}
+
+function isFresherEntry(candidate: JSONObject, existing: JSONObject): boolean {
+  const cRev = asNumber(candidate.revision) ?? 0;
+  const eRev = asNumber(existing.revision) ?? 0;
+  if (cRev !== eRev) return cRev > eRev;
+  const cGen = asNumber(candidate.generation) ?? 0;
+  const eGen = asNumber(existing.generation) ?? 0;
+  if (cGen !== eGen) return cGen > eGen;
+  const cUpd = asNumber(candidate.updated_at) ?? asNumber(candidate.edited_at) ?? 0;
+  const eUpd = asNumber(existing.updated_at) ?? asNumber(existing.edited_at) ?? 0;
+  return cUpd > eUpd;
+}
+
+export function normalizeDiscussionItems(items: JSONObject[], taskId: string): JSONObject[] {
+  const byId = new Map<string, JSONObject>();
+  const anonymous: JSONObject[] = [];
+  for (const item of items) {
+    const entryTaskId = asString(item.task_id);
+    if (entryTaskId && entryTaskId !== taskId) {
+      continue;
+    }
+    const id = asString(item.id);
+    if (!id) {
+      anonymous.push(item);
+      continue;
+    }
+    const existing = byId.get(id);
+    if (!existing || isFresherEntry(item, existing)) {
+      byId.set(id, item);
+    }
+  }
+  return [...byId.values(), ...anonymous];
+}
+
 export function queryKey(query: ReadQuery): string {
   const ordered: Record<string, unknown> = { kind: query.kind };
   const record = query as unknown as Record<string, unknown>;
@@ -48,7 +96,9 @@ export function queryKey(query: ReadQuery): string {
     .filter((k) => {
       if (k === "kind") return false;
       const v = record[k];
-      return v !== undefined && v !== "" && v !== false && v !== 0;
+      if (v === undefined || v === "" || v === false || v === 0) return false;
+      if (k === "limit" && isPagedQuery(query.kind) && v === DEFAULT_PAGE_LIMIT) return false;
+      return true;
     })
     .sort();
   for (const k of keys) {
@@ -83,7 +133,7 @@ function assertEntityId(id: string | undefined, label = "item ID"): string {
 }
 
 export function buildReadArguments(query: ReadQuery): string[] {
-  const limit = query.limit ?? 50;
+  const limit = query.limit ?? DEFAULT_PAGE_LIMIT;
   if (limit < 1 || limit > 200) {
     throw new Error("Page size must be 1-200.");
   }

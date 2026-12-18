@@ -1,6 +1,8 @@
 // @vitest-environment node
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import WebSocket from "ws";
 import { FoundationLocalServer } from "../server/appServer";
+import { queryKey, taskDiscussionQuery } from "../shared/commands";
 import { PREVIEW_IDS } from "../shared/previewData";
 
 describe("PreviewCLI & Localhost REST API", () => {
@@ -84,5 +86,100 @@ describe("PreviewCLI & Localhost REST API", () => {
     });
     expect(conflict.data.ok).toBe(false);
     expect(conflict.data.error.code).toBe("conflict");
+  });
+
+  it("emits matching discussion snapshots on comment add/edit and enforces idempotent replay", async () => {
+    const discussionQ = taskDiscussionQuery(PREVIEW_IDS.taskOnboarding);
+    const expectedKey = queryKey(discussionQ);
+
+    const wsUrl = baseUrl.replace(/^http/, "ws") + "/ws";
+    const ws = new WebSocket(wsUrl);
+    const frames: Array<Record<string, unknown>> = [];
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    ws.on("message", (raw) => {
+      try {
+        frames.push(JSON.parse(String(raw)) as Record<string, unknown>);
+      } catch {
+        // Ignore
+      }
+    });
+
+    try {
+      const subRes = await post<{ ok: boolean }>("/api/subscriptions", {
+        queries: [discussionQ],
+      });
+      expect(subRes.status).toBe(200);
+
+      const opId = "ui_comment_replay_test_01";
+      const commentMutation = {
+        kind: "commentAdd",
+        target: PREVIEW_IDS.taskOnboarding,
+        body: { body: "Server preview live comment check", attachment_ids: [] },
+      };
+      const added = await post<{ ok: boolean; response: { data: { id: string; revision: number } } }>(
+        "/api/mutate",
+        { mutation: commentMutation, operationId: opId },
+      );
+      expect(added.status).toBe(200);
+      const commentId = added.data.response.data.id;
+
+      // Exact replay returns same ID without creating a duplicate comment
+      const replayed = await post<{ ok: boolean; response: { data: { id: string } } }>(
+        "/api/mutate",
+        { mutation: commentMutation, operationId: opId },
+      );
+      expect(replayed.status).toBe(200);
+      expect(replayed.data.response.data.id).toBe(commentId);
+
+      // Edit comment with expected revision 1 -> 2
+      const edited = await post<{ ok: boolean; response: { data: { id: string; revision: number; body: string } } }>(
+        "/api/mutate",
+        {
+          mutation: {
+            kind: "commentEdit",
+            target: commentId,
+            revision: 1,
+            body: { body: "Server preview live comment EDITED" },
+          },
+          operationId: "ui_comment_edit_test_01",
+        },
+      );
+      expect(edited.status).toBe(200);
+      expect(edited.data.response.data.revision).toBe(2);
+
+      // Stale revision edit must conflict
+      const stale = await post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+        mutation: {
+          kind: "commentEdit",
+          target: commentId,
+          revision: 1,
+          body: { body: "Stale overwrite attempt" },
+        },
+        operationId: "ui_comment_edit_stale_01",
+      });
+      expect(stale.data.ok).toBe(false);
+      expect(stale.data.error.code).toBe("conflict");
+
+      // Wait briefly for WS frames to flush
+      await new Promise((r) => setTimeout(r, 50));
+      const discSnapshots = frames.filter((f) => {
+        if (f.type !== "observation") return false;
+        const ev = f.event as Record<string, unknown> | undefined;
+        return ev?.type === "snapshot" && ev.queryKey === expectedKey;
+      });
+      expect(discSnapshots.length).toBeGreaterThanOrEqual(2);
+      const latestEv = discSnapshots[discSnapshots.length - 1].event as {
+        response: { data: { items: Array<{ id: string; body: string }> } };
+      };
+      expect(latestEv.response.data.items).toHaveLength(50);
+      const matches = latestEv.response.data.items.filter((i) => i.id === commentId);
+      expect(matches).toHaveLength(1);
+      expect(matches[0].body).toBe("Server preview live comment EDITED");
+    } finally {
+      ws.close();
+    }
   });
 });

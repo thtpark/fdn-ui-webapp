@@ -17,7 +17,7 @@ import type {
   ResourceState,
 } from "@shared/types";
 import { asNumber, asString, extractItems } from "@shared/types";
-import { queryKey } from "@shared/commands";
+import { queryKey, taskDiscussionQuery } from "@shared/commands";
 import {
   DEFAULT_TASK_FILTERS,
   type SavedTaskFilter,
@@ -213,6 +213,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Resources & Proposals
   const [resources, setResources] = useState<Record<string, ResourceState>>({});
   const [proposals, setProposals] = useState<ProposalRecord[]>([]);
+  const loadSeqRef = useRef<Map<string, number>>(new Map());
+  const connectionEpochRef = useRef(0);
+  const subSyncRunningRef = useRef(false);
+  const subSyncDirtyRef = useRef(false);
+  const observerLiveRef = useRef<boolean | null>(null);
 
   // Founder Chat
   const [chatProviders, setChatProviders] = useState<ChatProviderOption[]>([]);
@@ -283,6 +288,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loadResource = useCallback(async (q: ReadQuery): Promise<ResourceState> => {
     const key = queryKey(q);
+    const epoch = connectionEpochRef.current;
+    const seq = (loadSeqRef.current.get(key) ?? 0) + 1;
+    loadSeqRef.current.set(key, seq);
     setResources((prev) => ({
       ...prev,
       [key]: { ...(prev[key] ?? EMPTY_RESOURCE), loading: true, failure: undefined },
@@ -295,21 +303,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         value: response.data,
         warnings: response.warnings ?? [],
       };
-      setResources((prev) => ({ ...prev, [key]: next }));
+      if (connectionEpochRef.current === epoch && loadSeqRef.current.get(key) === seq) {
+        setResources((prev) => ({ ...prev, [key]: next }));
+      }
       return next;
     } catch (err) {
       const failure = err instanceof Error ? err.message : String(err);
       let nextState: ResourceState = { loading: false, failure, warnings: [] };
-      setResources((prev) => {
-        nextState = {
-          loading: false,
-          value: prev[key]?.value,
-          loadedAt: prev[key]?.loadedAt,
-          failure,
-          warnings: [],
-        };
-        return { ...prev, [key]: nextState };
-      });
+      if (connectionEpochRef.current === epoch && loadSeqRef.current.get(key) === seq) {
+        setResources((prev) => {
+          nextState = {
+            loading: false,
+            value: prev[key]?.value,
+            loadedAt: prev[key]?.loadedAt,
+            failure,
+            warnings: [],
+          };
+          return { ...prev, [key]: nextState };
+        });
+      }
       return nextState;
     }
   }, []);
@@ -352,7 +364,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     if (selectedTaskId) {
       list.push({ kind: "task", id: selectedTaskId });
-      list.push({ kind: "discussion", id: selectedTaskId });
+      list.push(taskDiscussionQuery(selectedTaskId));
       list.push({ kind: "runs", id: selectedTaskId });
     }
     if (selectedAgentId) {
@@ -370,6 +382,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const activeSubscriptionsRef = useRef<ReadQuery[]>(activeSubscriptions);
   activeSubscriptionsRef.current = activeSubscriptions;
 
+  const syncSubscriptions = useCallback(() => {
+    subSyncDirtyRef.current = true;
+    if (subSyncRunningRef.current) return;
+    subSyncRunningRef.current = true;
+    void (async () => {
+      try {
+        while (subSyncDirtyRef.current) {
+          subSyncDirtyRef.current = false;
+          await api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
+        }
+      } finally {
+        subSyncRunningRef.current = false;
+      }
+    })();
+  }, []);
+
   const refreshCore = useCallback(async () => {
     const coreQueries: ReadQuery[] = [
       { kind: "agents" },
@@ -383,16 +411,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       { kind: "work" },
       { kind: "inbox", limit: 50 },
     ];
+    const { taskId, roomId } = currentRouteRef.current;
+    if (taskId) {
+      coreQueries.push(
+        { kind: "task", id: taskId },
+        taskDiscussionQuery(taskId),
+        { kind: "runs", id: taskId },
+      );
+    }
+    if (roomId) {
+      coreQueries.push({ kind: "room", id: roomId }, { kind: "roomMessages", id: roomId });
+    }
     await Promise.all(coreQueries.map((q) => loadResource(q)));
-    void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
+    syncSubscriptions();
     await refreshProposals();
-  }, [loadResource, refreshProposals]);
+  }, [loadResource, refreshProposals, syncSubscriptions]);
 
   // Keep CLI observer subscriptions synced with the active workspace & selection
   useEffect(() => {
     if (!snapshot.connected) return;
-    void api.setSubscriptions(activeSubscriptions).catch(() => {});
-  }, [snapshot.connected, activeSubscriptions]);
+    syncSubscriptions();
+  }, [snapshot.connected, activeSubscriptions, syncSubscriptions]);
 
   const acknowledgeRoomRead = useCallback(
     async (roomId: string, upToMessageId?: string) => {
@@ -420,6 +459,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setConnectionError(null);
       try {
         const res = await api.connect(opts);
+        connectionEpochRef.current += 1;
+        loadSeqRef.current.clear();
+        observerLiveRef.current = null;
         setSnapshot(res.snapshot);
         setResources({});
         setSection("tasks");
@@ -444,6 +486,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const disconnect = useCallback(async () => {
     if (writing) return;
     const res = await api.disconnect();
+    connectionEpochRef.current += 1;
+    loadSeqRef.current.clear();
+    observerLiveRef.current = null;
     setSnapshot(res.snapshot);
     setResources({});
     setProposals([]);
@@ -623,7 +668,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           setSnapshot(msg.snapshot);
         } else if (msg.type === "observation") {
           if (msg.event.type === "snapshot") {
-            const { queryKey: qk, response } = msg.event;
+            const qk = msg.event.query ? queryKey(msg.event.query) : msg.event.queryKey;
+            const { response } = msg.event;
             setResources((prev) => ({
               ...prev,
               [qk]: {
@@ -633,6 +679,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 warnings: response.warnings,
               },
             }));
+          } else if (msg.event.type === "connection") {
+            const wasLive = observerLiveRef.current;
+            observerLiveRef.current = msg.event.live;
+            if (wasLive === false && msg.event.live) {
+              syncSubscriptions();
+            }
           }
         } else if (msg.type === "chat_update") {
           setChats((prev) => [
@@ -651,34 +703,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       },
       () => {
-        // Re-sync live observer subscriptions and visible room state after a WS reconnect
-        void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
-        const roomId = currentRouteRef.current.roomId;
+        // Re-sync live observer subscriptions and visible room/task state after a WS reconnect
+        syncSubscriptions();
+        const { roomId, taskId } = currentRouteRef.current;
         void loadResource({ kind: "rooms" });
         if (roomId) {
           void loadResource({ kind: "room", id: roomId });
           void loadResource({ kind: "roomMessages", id: roomId });
         }
+        if (taskId) {
+          void loadResource({ kind: "task", id: taskId });
+          void loadResource(taskDiscussionQuery(taskId));
+          void loadResource({ kind: "runs", id: taskId });
+        }
       },
     );
-  }, [navigate, loadResource]);
+  }, [navigate, loadResource, syncSubscriptions]);
 
   // Re-sync subscriptions and visible data when returning to the browser tab
   useEffect(() => {
     if (!snapshot.connected) return;
     const onVisibility = () => {
       if (document.visibilityState !== "visible") return;
-      void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
+      syncSubscriptions();
       void loadResource({ kind: "rooms" });
-      const roomId = currentRouteRef.current.roomId;
+      const { roomId, taskId } = currentRouteRef.current;
       if (roomId) {
         void loadResource({ kind: "room", id: roomId });
         void loadResource({ kind: "roomMessages", id: roomId });
       }
+      if (taskId) {
+        void loadResource({ kind: "task", id: taskId });
+        void loadResource(taskDiscussionQuery(taskId));
+        void loadResource({ kind: "runs", id: taskId });
+      }
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, [snapshot.connected, loadResource]);
+  }, [snapshot.connected, loadResource, syncSubscriptions]);
 
   // Keyboard shortcuts & Electron menu actions
   useEffect(() => {

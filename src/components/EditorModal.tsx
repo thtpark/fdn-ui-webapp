@@ -1,10 +1,18 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import { supportsExactReplay, taskDiscussionQuery } from "@shared/commands";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
+
+function createOperationId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return `ui_${globalThis.crypto.randomUUID()}`;
+  }
+  return `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
 
 function editorTitle(req: EditorRequest): string {
   const titles: Record<EditorRequest["kind"], string> = {
@@ -51,6 +59,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     executeMutation,
     agents,
     projects,
+    selectedTaskId,
     snapshot,
     manualAvailable,
     writing,
@@ -93,6 +102,8 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [confirmClearNote, setConfirmClearNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
+  const submittingRef = useRef(false);
+  const pendingOpRef = useRef<{ signature: string; operationId: string } | null>(null);
 
   // Restore saved private draft
   useEffect(() => {
@@ -323,10 +334,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             target: t,
             body: fields,
           },
-          refresh: [{ kind: "discussion", id: t }],
+          refresh: t ? [taskDiscussionQuery(t), { kind: "task", id: t }] : [],
         };
       }
-      case "commentEdit":
+      case "commentEdit": {
+        const editTaskId = asString(init.task_id) ?? selectedTaskId ?? "";
         return {
           mutation: {
             kind: "commentEdit",
@@ -334,12 +346,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             revision: request.revision,
             body: { body },
           },
-          refresh: asString(init.task_id) ? [{ kind: "discussion", id: asString(init.task_id) }] : [],
+          refresh: editTaskId ? [taskDiscussionQuery(editTaskId), { kind: "task", id: editTaskId }] : [],
         };
+      }
       case "worklogAdd":
         return {
           mutation: { kind: "worklog", target: t, body: { body } },
-          refresh: [{ kind: "discussion", id: t }],
+          refresh: t ? [taskDiscussionQuery(t)] : [],
         };
       case "projectCreate":
         return {
@@ -508,6 +521,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   };
 
   const handleSubmit = async (bypassEmptyNote = false) => {
+    if (submittingRef.current) return;
     setError(null);
     if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
       setConfirmClearNote(true);
@@ -522,11 +536,27 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       return;
     }
     const { mutation, refresh } = buildMutation();
-    const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
-    if (res.ok) {
-      closeEditor();
-    } else {
-      setError(res.error ?? "Failed to publish change.");
+    let operationId: string | undefined;
+    if (supportsExactReplay(mutation)) {
+      const signature = JSON.stringify(mutation);
+      if (pendingOpRef.current?.signature === signature) {
+        operationId = pendingOpRef.current.operationId;
+      } else {
+        operationId = createOperationId();
+        pendingOpRef.current = { signature, operationId };
+      }
+    }
+    submittingRef.current = true;
+    try {
+      const res = await executeMutation(mutation, { operationId, draftKey, refreshQueries: refresh });
+      if (res.ok) {
+        pendingOpRef.current = null;
+        closeEditor();
+      } else {
+        setError(res.error ?? "Failed to publish change.");
+      }
+    } finally {
+      submittingRef.current = false;
     }
   };
 

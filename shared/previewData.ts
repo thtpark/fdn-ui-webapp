@@ -83,7 +83,11 @@ export class PreviewCLIEngine {
   }
 
   public setSubscriptions(queries: ReadQuery[]): void {
-    this.subscriptions = queries;
+    const deduped = new Map<string, ReadQuery>();
+    for (const q of queries) {
+      deduped.set(queryKey(q), q);
+    }
+    this.subscriptions = Array.from(deduped.values());
   }
 
   private emit(ev: ObservationEvent): void {
@@ -1579,17 +1583,21 @@ function encodeUtf8Base64(text: string): string {
       }
       case "commentAdd":
       case "worklog": {
+        const parentId = asString(body.parent_id) ?? asString(body.reply_to_id) ?? null;
         const entry: JSONObject = {
           id: makeHexId("entry", 50000 + this.seq++),
           task_id: mutation.target ?? "",
           kind: mutation.kind === "worklog" ? "worklog" : "comment",
           author_id: PREVIEW_IDS.mira,
           body: asString(body.body) || "",
-          reply_to_id: asString(body.reply_to_id) ?? null,
+          parent_id: parentId,
+          reply_to_id: parentId,
+          generation: 1,
           revision: 1,
           created_at: now,
+          updated_at: now,
           edited_at: null,
-          attachments: asArray(body.attachments) ?? [],
+          attachments: asArray(body.attachments) ?? asArray(body.attachment_ids) ?? [],
         };
         this.entries.push(entry);
         result = entry;
@@ -1598,10 +1606,20 @@ function encodeUtf8Base64(text: string): string {
       case "commentEdit": {
         const idx = this.entries.findIndex((e) => e.id === mutation.target);
         if (idx === -1) throw { code: "not-found", message: "Comment not found.", retryable: false };
+        const currentRev = asNumber(this.entries[idx].revision) ?? 1;
+        if (mutation.revision !== undefined && mutation.revision !== currentRev) {
+          throw {
+            code: "conflict",
+            message: `Revision mismatch: expected ${mutation.revision}, current is ${currentRev}.`,
+            retryable: false,
+          };
+        }
         this.entries[idx] = {
           ...this.entries[idx],
           body: asString(body.body) ?? this.entries[idx].body,
-          revision: (asNumber(this.entries[idx].revision) ?? 1) + 1,
+          generation: (asNumber(this.entries[idx].generation) ?? 1) + 1,
+          revision: currentRev + 1,
+          updated_at: now,
           edited_at: now,
         };
         result = this.entries[idx];

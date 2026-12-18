@@ -578,22 +578,21 @@ export class FounderChatService {
         actions: [
           {
             type: "mutate",
-            summary: "Create reversible task in Fieldwork",
+            summary: "Create reversible draft task in Fieldwork",
             mutation: {
               kind: "taskCreate",
               body: {
                 title: prompt.replace(/create task[:\s]*/i, "").trim() || "Follow-up task from AI Chat",
                 project_id: "project_44444444444444444444444444444444",
-                assignee_id: "agent_22222222222222222222222222222222",
-                status: "todo",
                 priority: 2,
                 description: "Created from Founder AI Chat.",
+                acceptance_criteria: "",
               },
             },
           },
         ],
         reply:
-          "Created the new task under @project_44444444444444444444444444444444 and assigned it to @{Atlas}. Because task creation is reversible, it executed automatically with a recorded `ui_...` proposal.",
+          "Created the new draft task under @project_44444444444444444444444444444444. Because task creation is reversible, it executed automatically with a recorded `ui_...` proposal; use Assign and Status on the task detail view to assign an agent and move it to To Do.",
       };
     }
 

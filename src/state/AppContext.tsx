@@ -27,7 +27,7 @@ import {
 } from "@shared/navigation";
 import { parseEntityId, type EntityReference } from "@shared/entityReference";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
-import { api, connectEventSocket } from "../api/client";
+import { api, ApiError, connectEventSocket } from "../api/client";
 
 declare global {
   interface Window {
@@ -102,7 +102,14 @@ export interface AppContextValue {
   executeMutation: (
     mutation: Mutation,
     opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-  ) => Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }>;
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    errorCode?: string;
+    proposalState?: ProposalRecord["state"];
+    operationId?: string;
+    result?: JSONValue;
+  }>;
   acknowledgeRoomRead: (roomId: string, upToMessageId?: string) => Promise<void>;
   proposals: ProposalRecord[];
   refreshProposals: () => Promise<void>;
@@ -455,7 +462,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (
       mutation: Mutation,
       opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-    ): Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }> => {
+    ): Promise<{
+      ok: boolean;
+      error?: string;
+      errorCode?: string;
+      proposalState?: ProposalRecord["state"];
+      operationId?: string;
+      result?: JSONValue;
+    }> => {
       setWriting(true);
       try {
         const res = await api.mutate({
@@ -474,12 +488,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           loadResource({ kind: "tasks", limit: 200 }),
           loadResource({ kind: "taskSummary" }),
         ]);
-        return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
+        return {
+          ok: true,
+          operationId: res.proposal.id,
+          proposalState: res.proposal.state,
+          result: res.proposal.result,
+        };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        const apiErr = err instanceof ApiError ? err : undefined;
         setNotice(msg);
         await refreshProposals();
-        return { ok: false, error: msg };
+        return {
+          ok: false,
+          error: msg,
+          errorCode: apiErr?.code,
+          proposalState: apiErr?.proposal?.state,
+          operationId: apiErr?.proposal?.id ?? opts?.operationId,
+        };
       } finally {
         setWriting(false);
       }

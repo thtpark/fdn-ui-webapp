@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
+import {
+  buildGlobalArgs,
+  buildMutationArguments,
+  buildReadArguments,
+  buildTaskCreatePayload,
+  queryKey,
+  SUPPORTED_TASK_CREATE_FIELDS,
+  validateTaskCreateBody,
+} from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
 import { checkWritePolicy } from "../shared/writePolicy";
@@ -198,5 +206,97 @@ describe("CLI commands, policies, and entity references", () => {
     expect(entities).toHaveLength(2);
     expect(entities[0].ref.kind).toBe("agent");
     expect(entities[1].ref.kind).toBe("task");
+  });
+
+  it("builds and validates taskCreate payloads strictly against fdn TaskRequest fields", () => {
+    const built = buildTaskCreatePayload({
+      projectId: "project_44444444444444444444444444444444",
+      title: "  Ship strict create payload  ",
+      description: "Use only supported fdn create fields.",
+      acceptanceCriteria: "Strict CLI decoding succeeds without duplicate tasks on retry.",
+      priority: "1",
+    });
+    expect(built.ok).toBe(true);
+    if (built.ok) {
+      expect(built.body).toEqual({
+        project_id: "project_44444444444444444444444444444444",
+        title: "Ship strict create payload",
+        description: "Use only supported fdn create fields.",
+        acceptance_criteria: "Strict CLI decoding succeeds without duplicate tasks on retry.",
+        priority: 1,
+      });
+      expect("assignee_id" in built.body).toBe(false);
+      expect("status" in built.body).toBe(false);
+      expect("provider" in built.body).toBe(false);
+      expect("model" in built.body).toBe(false);
+      for (const key of Object.keys(built.body)) {
+        expect(SUPPORTED_TASK_CREATE_FIELDS.has(key)).toBe(true);
+      }
+      expect(validateTaskCreateBody(built.body)).toBeNull();
+    }
+
+    const withProvider = buildTaskCreatePayload({
+      projectId: "project_44444444444444444444444444444444",
+      title: "Pinned provider task",
+      description: "Details",
+      acceptanceCriteria: "Criteria",
+      priority: 4,
+      provider: "codex",
+      model: "gpt-5.4",
+    });
+    expect(withProvider.ok).toBe(true);
+    if (withProvider.ok) {
+      expect(withProvider.body.provider).toBe("codex");
+      expect(withProvider.body.model).toBe("gpt-5.4");
+      expect(validateTaskCreateBody(withProvider.body)).toBeNull();
+    }
+
+    expect(
+      buildTaskCreatePayload({
+        projectId: "project_44444444444444444444444444444444",
+        title: "   ",
+        description: "",
+        acceptanceCriteria: "",
+        priority: 2,
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      buildTaskCreatePayload({
+        projectId: "project_44444444444444444444444444444444",
+        title: "Out of range priority",
+        description: "",
+        acceptanceCriteria: "",
+        priority: 5,
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      buildTaskCreatePayload({
+        projectId: "project_44444444444444444444444444444444",
+        title: "Model without provider",
+        description: "",
+        acceptanceCriteria: "",
+        priority: 2,
+        provider: "",
+        model: "gpt-5.4",
+      }).ok,
+    ).toBe(false);
+
+    expect(
+      validateTaskCreateBody({
+        project_id: "project_44444444444444444444444444444444",
+        title: "Legacy invalid payload",
+        assignee_id: "agent_22222222222222222222222222222222",
+      }),
+    ).toContain("unknown fields");
+
+    expect(
+      validateTaskCreateBody({
+        project_id: "project_44444444444444444444444444444444",
+        title: "Legacy status payload",
+        status: "todo",
+      }),
+    ).toContain("unknown fields");
   });
 });

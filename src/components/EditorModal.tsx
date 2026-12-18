@@ -1,10 +1,18 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
-import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
-import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import type { EditorRequest, JSONObject, Mutation, ReadQuery } from "@shared/types";
+import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "@shared/types";
+import { buildTaskCreatePayload } from "@shared/commands";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
+
+function createClientOperationId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return `ui_${globalThis.crypto.randomUUID()}`;
+  }
+  return `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function editorTitle(req: EditorRequest): string {
   const titles: Record<EditorRequest["kind"], string> = {
@@ -56,10 +64,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     writing,
     getResource,
     loadResource,
+    section,
+    navigate,
+    setSelectedTaskId,
   } = useApp();
 
   const init = request.initial ?? {};
   const draftKey = request.draftKey ?? `${request.kind}:${request.target ?? "new"}`;
+  const firstActiveProject = projects.find((p) => !asBool(p.archived)) ?? projects[0];
 
   const [title, setTitle] = useState(asString(init.title) ?? asString(init.name) ?? "");
   const [body, setBody] = useState(
@@ -67,15 +79,19 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   );
   const [criteria, setCriteria] = useState(asString(init.acceptance_criteria) ?? "");
   const [projectId, setProjectId] = useState(
-    asString(init.project_id) ?? asString(projects[0]?.id) ?? "",
+    asString(init.project_id) ?? asString(firstActiveProject?.id) ?? "",
   );
   const [assigneeId, setAssigneeId] = useState(
     asString(init.assignee_id) ?? snapshot.actor?.id ?? "",
   );
   const [status, setStatus] = useState(asString(init.status) ?? "todo");
-  const [priority, setPriority] = useState(String(asNumber(init.priority) ?? 3));
+  const [priority, setPriority] = useState(
+    String(asNumber(init.priority) ?? (request.kind === "taskCreate" ? 2 : 3)),
+  );
   const [provider, setProvider] = useState(
-    asString(init.provider) ?? asString(init.preferred_provider) ?? "copilot",
+    request.kind === "taskCreate"
+      ? asString(init.provider) ?? ""
+      : asString(init.provider) ?? asString(init.preferred_provider) ?? "copilot",
   );
   const [model, setModel] = useState(
     asString(init.model) ?? asString(init.preferred_model) ?? "",
@@ -93,6 +109,41 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [confirmClearNote, setConfirmClearNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
+  const [uncertainOp, setUncertainOp] = useState<{
+    operationId: string;
+    fingerprint: string;
+  } | null>(null);
+  const pendingOpRef = useRef<{
+    operationId: string;
+    fingerprint: string;
+    uncertain: boolean;
+  } | null>(null);
+  const submittingRef = useRef(false);
+
+  const selectedProject = projects.find((p) => asString(p.id) === projectId);
+  const projectDelegates = (asArray(selectedProject?.delegates) ?? [])
+    .map((d) => asString(d) ?? "")
+    .filter(Boolean);
+  const hasCreateProviderAuthority =
+    snapshot.actor?.founder === true ||
+    (!!snapshot.actor?.id && projectDelegates.includes(snapshot.actor.id));
+
+  // Default to the first active project once project list finishes loading
+  useEffect(() => {
+    if (request.kind === "taskCreate" && !projectId && projects.length > 0) {
+      const active = projects.find((p) => !asBool(p.archived)) ?? projects[0];
+      const nextId = asString(active?.id);
+      if (nextId) setProjectId(nextId);
+    }
+  }, [request.kind, projectId, projects]);
+
+  // Clear provider/model override on taskCreate when actor lacks authority on the chosen project
+  useEffect(() => {
+    if (request.kind === "taskCreate" && !hasCreateProviderAuthority && (provider || model)) {
+      setProvider("");
+      setModel("");
+    }
+  }, [request.kind, hasCreateProviderAuthority, provider, model]);
 
   // Restore saved private draft
   useEffect(() => {
@@ -105,13 +156,26 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
       if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
       if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      if (request.kind === "taskCreate") {
+        if (asString(d.projectId)) setProjectId(asString(d.projectId) ?? "");
+        if (asString(d.priority) !== undefined) setPriority(asString(d.priority) ?? "2");
+        if (asString(d.provider) !== undefined) setProvider(asString(d.provider) ?? "");
+        if (asString(d.model) !== undefined) setModel(asString(d.model) ?? "");
+      }
+      const savedOp = asObject(d.pendingOp);
+      const savedOpId = asString(savedOp?.operationId);
+      const savedFp = asString(savedOp?.fingerprint);
+      if (savedOpId && savedFp) {
+        pendingOpRef.current = { operationId: savedOpId, fingerprint: savedFp, uncertain: true };
+        setUncertainOp({ operationId: savedOpId, fingerprint: savedFp });
+      }
       setRestoredDraft(true);
       setDirty(true);
     }).catch(() => {});
     return () => {
       active = false;
     };
-  }, [draftKey]);
+  }, [draftKey, request.kind]);
 
   // Load authenticated model options when editing provider/model
   const modelTargetId =
@@ -120,13 +184,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       : snapshot.actor?.id ?? "";
   const modelOptionsState = getResource({ kind: "modelOptions", id: modelTargetId });
   useEffect(() => {
-    if (
-      ["taskCreate", "taskProvider", "agentPreferences", "localPreferences"].includes(request.kind) &&
-      modelTargetId
-    ) {
+    const shouldLoadModelOptions =
+      request.kind === "taskCreate"
+        ? hasCreateProviderAuthority
+        : ["taskProvider", "agentPreferences", "localPreferences"].includes(request.kind);
+    if (shouldLoadModelOptions && modelTargetId) {
       void loadResource({ kind: "modelOptions", id: modelTargetId });
     }
-  }, [request.kind, modelTargetId]);
+  }, [request.kind, hasCreateProviderAuthority, modelTargetId]);
 
   const authenticatedModels = (() => {
     const computers = asArray(asObject(modelOptionsState.value)?.computers) ?? [];
@@ -149,7 +214,20 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const markDirty = () => setDirty(true);
 
   const saveDraftNow = async () => {
-    await api.saveDraft(draftKey, { title, body, criteria, reason });
+    const draftPayload: JSONObject = { title, body, criteria, reason };
+    if (request.kind === "taskCreate") {
+      draftPayload.projectId = projectId;
+      draftPayload.priority = priority;
+      draftPayload.provider = provider;
+      draftPayload.model = model;
+    }
+    if (pendingOpRef.current?.uncertain) {
+      draftPayload.pendingOp = {
+        operationId: pendingOpRef.current.operationId,
+        fingerprint: pendingOpRef.current.fingerprint,
+      };
+    }
+    await api.saveDraft(draftKey, draftPayload);
   };
 
   const handleCancel = () => {
@@ -189,24 +267,29 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const buildMutation = (): { mutation: Mutation; refresh: ReadQuery[] } => {
     const t = request.target ?? "";
     switch (request.kind) {
-      case "taskCreate":
+      case "taskCreate": {
+        const built = buildTaskCreatePayload({
+          projectId,
+          title,
+          description: body,
+          acceptanceCriteria: criteria,
+          priority,
+          provider: hasCreateProviderAuthority ? provider : "",
+          model: hasCreateProviderAuthority && provider ? model : "",
+        });
+        const refresh: ReadQuery[] = [{ kind: "tasks", limit: 200 }, { kind: "taskSummary" }];
+        if (projectId) {
+          refresh.push({ kind: "tasks", project: projectId, limit: 200 });
+          refresh.push({ kind: "taskSummary", project: projectId });
+        }
         return {
           mutation: {
             kind: "taskCreate",
-            body: {
-              title: title.trim(),
-              project_id: projectId,
-              assignee_id: assigneeId,
-              status,
-              priority: Number.parseInt(priority, 10) || 3,
-              provider,
-              model,
-              description: body,
-              acceptance_criteria: criteria,
-            },
+            body: built.ok ? built.body : {},
           },
-          refresh: [{ kind: "tasks", limit: 200 }, { kind: "taskSummary" }],
+          refresh,
         };
+      }
       case "taskEdit":
         return {
           mutation: {
@@ -507,11 +590,48 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     }
   };
 
+  const currentTaskCreateResult =
+    request.kind === "taskCreate"
+      ? buildTaskCreatePayload({
+          projectId,
+          title,
+          description: body,
+          acceptanceCriteria: criteria,
+          priority,
+          provider: hasCreateProviderAuthority ? provider : "",
+          model: hasCreateProviderAuthority && provider ? model : "",
+        })
+      : null;
+
+  const isExactUncertainRetry = (() => {
+    if (!uncertainOp) return false;
+    if (request.kind === "taskCreate" && currentTaskCreateResult && !currentTaskCreateResult.ok) {
+      return false;
+    }
+    return JSON.stringify(buildMutation().mutation) === uncertainOp.fingerprint;
+  })();
+
   const handleSubmit = async (bypassEmptyNote = false) => {
+    if (submittingRef.current) return;
     setError(null);
     if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
       setConfirmClearNote(true);
       return;
+    }
+    if (request.kind === "taskCreate") {
+      const built = buildTaskCreatePayload({
+        projectId,
+        title,
+        description: body,
+        acceptanceCriteria: criteria,
+        priority,
+        provider: hasCreateProviderAuthority ? provider : "",
+        model: hasCreateProviderAuthority && provider ? model : "",
+      });
+      if (!built.ok) {
+        setError(built.error);
+        return;
+      }
     }
     if (needsReason && !reason.trim()) {
       setError("A clear non-secret reason is required.");
@@ -522,11 +642,50 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       return;
     }
     const { mutation, refresh } = buildMutation();
-    const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
-    if (res.ok) {
-      closeEditor();
-    } else {
-      setError(res.error ?? "Failed to publish change.");
+    const fingerprint = JSON.stringify(mutation);
+    const reuseOp =
+      pendingOpRef.current && pendingOpRef.current.fingerprint === fingerprint
+        ? pendingOpRef.current.operationId
+        : undefined;
+    const operationId = reuseOp ?? createClientOperationId();
+    pendingOpRef.current = { operationId, fingerprint, uncertain: false };
+
+    submittingRef.current = true;
+    try {
+      const res = await executeMutation(mutation, { operationId, draftKey, refreshQueries: refresh });
+      if (res.ok) {
+        pendingOpRef.current = null;
+        setUncertainOp(null);
+        if (request.kind === "taskCreate") {
+          const createdId = asString(asObject(res.result)?.id);
+          if (createdId) {
+            setSelectedTaskId(createdId);
+            void loadResource({ kind: "task", id: createdId });
+            if (section !== "tasks") {
+              navigate("tasks", { taskId: createdId });
+            }
+          }
+        }
+        closeEditor();
+      } else {
+        const definitivelyRejected =
+          res.proposalState === "rejected" ||
+          (res.proposalState === undefined &&
+            res.errorCode !== undefined &&
+            !isOutcomeUnknown({ code: res.errorCode, message: res.error ?? "", retryable: false }));
+        if (definitivelyRejected) {
+          pendingOpRef.current = null;
+          setUncertainOp(null);
+        } else {
+          const retainedOpId = res.operationId ?? operationId;
+          pendingOpRef.current = { operationId: retainedOpId, fingerprint, uncertain: true };
+          setUncertainOp({ operationId: retainedOpId, fingerprint });
+          void saveDraftNow().catch(() => {});
+        }
+        setError(res.error ?? "Failed to publish change.");
+      }
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -555,13 +714,31 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             <ErrorNotice message="Publishing requires connected Manual mode. Switch to Manual mode in Agent details first." />
           )}
           {error && <ErrorNotice message={error} />}
+          {uncertainOp && (
+            <div className="card small" style={{ borderColor: "var(--orange)", padding: "10px 12px" }}>
+              {isExactUncertainRetry ? (
+                <span>
+                  The previous submission outcome was uncertain. Click <strong>Retry publish</strong>{" "}
+                  to replay operation <code className="inline-code">{uncertainOp.operationId}</code>{" "}
+                  without creating a duplicate record.
+                </span>
+              ) : (
+                <span>
+                  Earlier operation <code className="inline-code">{uncertainOp.operationId}</code>{" "}
+                  had an uncertain outcome and remains retained in Diagnostics. Publishing modified
+                  fields will send a separate request.
+                </span>
+              )}
+            </div>
+          )}
 
           {["taskCreate", "taskEdit", "projectCreate", "projectEdit", "knowledgeEdit", "publicationCreate", "publicationEdit", "workspaceBind"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">
+              <label className="field-label" htmlFor="editor-title">
                 {request.kind === "workspaceBind" ? "Local workspace absolute path" : "Title / Name"}
               </label>
               <input
+                id="editor-title"
                 className="input"
                 value={title}
                 onChange={(e) => {
@@ -575,8 +752,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {["taskCreate", "workspaceBind"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">Project</label>
+              <label className="field-label" htmlFor="editor-project">Project</label>
               <select
+                id="editor-project"
                 className="select"
                 value={projectId}
                 onChange={(e) => {
@@ -584,19 +762,46 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                   markDirty();
                 }}
               >
-                {projects.map((p) => (
-                  <option key={asString(p.id)} value={asString(p.id)}>
-                    {asString(p.name)}
-                  </option>
-                ))}
+                {projects.map((p) => {
+                  const id = asString(p.id) ?? "";
+                  const isArchived = asBool(p.archived) === true;
+                  return (
+                    <option key={id} value={id} disabled={request.kind === "taskCreate" && isArchived}>
+                      {asString(p.name)}{isArchived ? " (archived)" : ""}
+                    </option>
+                  );
+                })}
               </select>
             </div>
           )}
 
-          {["taskCreate", "taskAssign"].includes(request.kind) && (
+          {request.kind === "taskCreate" && (
+            <div
+              className="card small"
+              data-testid="task-create-initial-state-note"
+              style={{ padding: "10px 12px", background: "var(--bg-elevated)" }}
+            >
+              {projectId === "project_adhoc" ? (
+                <span>
+                  <strong>Initial state:</strong> Adhoc tasks start in <strong>To Do</strong> and
+                  are assigned to you automatically.
+                </span>
+              ) : (
+                <span>
+                  <strong>Initial state:</strong> New tasks start in <strong>Draft</strong> and
+                  unassigned. After creating the task, use <strong>Assign</strong> and{" "}
+                  <strong>Status</strong> on the task detail view to assign an agent and move it to{" "}
+                  <strong>To Do</strong>.
+                </span>
+              )}
+            </div>
+          )}
+
+          {request.kind === "taskAssign" && (
             <div className="field-group">
-              <label className="field-label">Assignee</label>
+              <label className="field-label" htmlFor="editor-assignee">Assignee</label>
               <select
+                id="editor-assignee"
                 className="select"
                 value={assigneeId}
                 onChange={(e) => {
@@ -613,10 +818,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </div>
           )}
 
-          {["taskCreate", "taskStatus"].includes(request.kind) && (
+          {request.kind === "taskStatus" && (
             <div className="field-group">
-              <label className="field-label">Status</label>
+              <label className="field-label" htmlFor="editor-status">Status</label>
               <select
+                id="editor-status"
                 className="select"
                 value={status}
                 onChange={(e) => {
@@ -638,12 +844,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {["taskCreate", "taskEdit"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">Priority (1 highest - 5 lowest)</label>
+              <label className="field-label" htmlFor="editor-priority">Priority (1 highest - 4 lowest)</label>
               <input
+                id="editor-priority"
                 className="input"
                 type="number"
                 min={1}
-                max={5}
+                max={4}
+                step={1}
                 value={priority}
                 onChange={(e) => {
                   setPriority(e.target.value);
@@ -670,11 +878,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </div>
           )}
 
-          {["taskCreate", "taskProvider", "agentPreferences", "localPreferences", "signInRequest"].includes(request.kind) && (
+          {((request.kind === "taskCreate" && hasCreateProviderAuthority) ||
+            ["taskProvider", "agentPreferences", "localPreferences", "signInRequest"].includes(request.kind)) && (
             <div className="row" style={{ gap: 12 }}>
               <div className="field-group" style={{ flex: 1 }}>
-                <label className="field-label">Provider</label>
+                <label className="field-label" htmlFor="editor-provider">Provider</label>
                 <select
+                  id="editor-provider"
                   className="select"
                   value={provider}
                   onChange={(e) => {
@@ -683,6 +893,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                     markDirty();
                   }}
                 >
+                  {request.kind === "taskCreate" && (
+                    <option value="">Worker default (inherit)</option>
+                  )}
                   <option value="copilot">Copilot</option>
                   <option value="codex">Codex</option>
                   <option value="antigravity">Antigravity CLI</option>
@@ -691,16 +904,22 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
               </div>
               {request.kind !== "signInRequest" && (
                 <div className="field-group" style={{ flex: 1 }}>
-                  <label className="field-label">Authenticated Model Choice</label>
+                  <label className="field-label" htmlFor="editor-model">Authenticated Model Choice</label>
                   <select
+                    id="editor-model"
                     className="select"
                     value={model}
+                    disabled={request.kind === "taskCreate" && !provider}
                     onChange={(e) => {
                       setModel(e.target.value);
                       markDirty();
                     }}
                   >
-                    <option value="">Provider session default</option>
+                    <option value="">
+                      {request.kind === "taskCreate" && !provider
+                        ? "Inherit worker default"
+                        : "Provider session default"}
+                    </option>
                     {authenticatedModels.map((m) => (
                       <option key={m} value={m}>
                         {m}
@@ -751,10 +970,15 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {!["taskAssign", "taskProvider", "taskStatus", "agentMode", "agentPreferences", "localPreferences", "usageReset", "signInRequest", "workspaceBind", "taskRecurrence"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">
-                {request.kind === "agentStatus" ? "Status text" : "Markdown content"}
+              <label className="field-label" htmlFor="editor-body">
+                {request.kind === "agentStatus"
+                  ? "Status text"
+                  : ["taskCreate", "taskEdit"].includes(request.kind)
+                    ? "Description"
+                    : "Markdown content"}
               </label>
               <textarea
+                id="editor-body"
                 className="textarea"
                 rows={6}
                 value={body}
@@ -762,15 +986,20 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                   setBody(e.target.value);
                   markDirty();
                 }}
-                placeholder="Write Markdown content..."
+                placeholder={
+                  ["taskCreate", "taskEdit"].includes(request.kind)
+                    ? "Describe what will be done and why (Markdown)..."
+                    : "Write Markdown content..."
+                }
               />
             </div>
           )}
 
           {["taskCreate", "taskEdit"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">Acceptance criteria</label>
+              <label className="field-label" htmlFor="editor-criteria">Acceptance criteria</label>
               <textarea
+                id="editor-criteria"
                 className="textarea"
                 rows={3}
                 value={criteria}
@@ -874,7 +1103,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             disabled={!modeAllowed || writing}
             onClick={() => void handleSubmit(false)}
           >
-            {writing ? "Publishing..." : "Publish"}
+            {writing ? "Publishing..." : isExactUncertainRetry ? "Retry publish" : "Publish"}
           </button>
         </div>
       </div>

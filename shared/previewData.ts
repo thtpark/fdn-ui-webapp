@@ -7,7 +7,7 @@ import type {
   ReadQuery,
 } from "./types.js";
 import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
-import { queryKey } from "./commands.js";
+import { queryKey, validateTaskAssignBody } from "./commands.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -42,6 +42,7 @@ export class PreviewCLIEngine {
   private agents: JSONObject[] = [];
   private projects: JSONObject[] = [];
   private tasks: JSONObject[] = [];
+  private taskHistories: Record<string, JSONObject[]> = {};
   private rooms: JSONObject[] = [];
   private roomMessages: JSONObject[] = [];
   private messages: JSONObject[] = [];
@@ -1196,14 +1197,17 @@ function encodeUtf8Base64(text: string): string {
               : [],
           next_cursor: null,
         });
-      case "taskHistory":
+      case "taskHistory": {
+        const taskId = q.id ?? PREVIEW_IDS.taskOnboarding;
+        const defaultHistory: JSONObject[] = [
+          { revision: 5, actor_id: PREVIEW_IDS.atlas, summary: "Submitted result for verification.", created_at: now - 420 },
+          { revision: 4, actor_id: PREVIEW_IDS.atlas, summary: "Moved status to in-progress.", created_at: now - 3600 },
+          { revision: 1, actor_id: PREVIEW_IDS.mira, summary: "Created task specification.", created_at: now - 86400 * 3 },
+        ];
         return ok({
-          items: [
-            { revision: 5, actor_id: PREVIEW_IDS.atlas, summary: "Submitted result for verification.", created_at: now - 420 },
-            { revision: 4, actor_id: PREVIEW_IDS.atlas, summary: "Moved status to in-progress.", created_at: now - 3600 },
-            { revision: 1, actor_id: PREVIEW_IDS.mira, summary: "Created task specification.", created_at: now - 86400 * 3 },
-          ],
+          items: this.taskHistories[taskId] ?? defaultHistory,
         });
+      }
       case "runs":
         return ok({
           items: [
@@ -1567,10 +1571,69 @@ function encodeUtf8Base64(text: string): string {
       case "taskChange": {
         const idx = this.tasks.findIndex((t) => t.id === mutation.target);
         if (idx === -1) throw { code: "not-found", message: "Task not found.", retryable: false };
+        validateTaskAssignBody(body);
+        const existing = this.tasks[idx];
+        const currentRev = asNumber(existing.revision) ?? 1;
+        const expectedRev = mutation.revision ?? asNumber(body.expected_revision) ?? 0;
+        if (expectedRev > 0 && expectedRev !== currentRev) {
+          throw {
+            code: "conflict",
+            message: "expected revision does not match current task revision",
+            retryable: false,
+          };
+        }
+        if (asString(body.kind) === "assign") {
+          const nextAgentId = asString(body.agent_id) ?? "";
+          if (nextAgentId) {
+            const targetAgent = this.agents.find((a) => asString(a.id) === nextAgentId);
+            if (!targetAgent) {
+              throw { code: "not-found", message: "agent not found", retryable: false };
+            }
+            if (asBool(targetAgent.active) === false || asBool(targetAgent.banned) === true) {
+              throw { code: "permission-denied", message: "agent is revoked or banned", retryable: false };
+            }
+          }
+          const reason = (asString(body.reason) ?? "").trim();
+          const changedAssignee = asString(existing.assignee_id) !== nextAgentId;
+          const nextRev = currentRev + 1;
+          const updated: JSONObject = {
+            ...existing,
+            assignee_id: nextAgentId,
+            provider: asString(body.provider) ?? "",
+            model: asString(body.model) ?? "",
+            revision: nextRev,
+            spec_generation: (asNumber(existing.spec_generation) ?? 1) + 1,
+            updated_at: now,
+          };
+          if (changedAssignee) {
+            updated.workspace_ref = "";
+            delete updated.workspace;
+          }
+          this.tasks[idx] = updated;
+          const taskId = asString(existing.id) ?? "";
+          const prior = this.taskHistories[taskId] ?? [
+            { revision: 5, actor_id: PREVIEW_IDS.atlas, summary: "Submitted result for verification.", created_at: now - 420 },
+            { revision: 4, actor_id: PREVIEW_IDS.atlas, summary: "Moved status to in-progress.", created_at: now - 3600 },
+            { revision: 1, actor_id: PREVIEW_IDS.mira, summary: "Created task specification.", created_at: now - 86400 * 3 },
+          ];
+          this.taskHistories[taskId] = [
+            {
+              revision: nextRev,
+              actor_id: PREVIEW_IDS.mira,
+              action: "assign",
+              reason,
+              summary: reason,
+              created_at: now,
+            },
+            ...prior,
+          ];
+          result = updated;
+          break;
+        }
         const updated: JSONObject = {
-          ...this.tasks[idx],
+          ...existing,
           ...body,
-          revision: (asNumber(this.tasks[idx].revision) ?? 1) + 1,
+          revision: currentRev + 1,
           updated_at: now,
         };
         this.tasks[idx] = updated;

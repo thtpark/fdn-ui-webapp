@@ -2,7 +2,92 @@ import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./t
 import { asArray, asBool, asNumber, asString } from "./types.js";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
+export const MAX_CHANGE_REASON_BYTES = 8192;
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
+
+export const TASK_ASSIGN_ALLOWED_FIELDS = new Set([
+  "kind",
+  "agent_id",
+  "provider",
+  "model",
+  "catalog",
+  "reason",
+  "operation_id",
+  "expected_revision",
+]);
+
+function invalidCommandError(message: string): Error & { code: string; retryable: boolean } {
+  const err = new Error(message) as Error & { code: string; retryable: boolean };
+  err.code = "invalid";
+  err.retryable = false;
+  return err;
+}
+
+export function utf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).length;
+}
+
+export function validateChangeReason(reason: string): string | null {
+  if (!reason.trim()) {
+    return "A clear non-secret reason is required.";
+  }
+  if (reason.includes("\0")) {
+    return "Change reason must not contain NUL bytes.";
+  }
+  if (utf8ByteLength(reason) > MAX_CHANGE_REASON_BYTES) {
+    return `Change reason must be at most ${MAX_CHANGE_REASON_BYTES} bytes.`;
+  }
+  return null;
+}
+
+export function buildTaskAssignPayload(
+  agentId: string,
+  reason: string,
+): { kind: "assign"; agent_id: string; reason: string } {
+  const trimmedAgentId = agentId.trim();
+  if (!trimmedAgentId || trimmedAgentId.startsWith("-") || trimmedAgentId.includes("\0")) {
+    throw invalidCommandError("Select a valid assignee agent before publishing.");
+  }
+  const trimmedReason = reason.trim();
+  const reasonErr = validateChangeReason(trimmedReason);
+  if (reasonErr) {
+    throw invalidCommandError(reasonErr);
+  }
+  return {
+    kind: "assign",
+    agent_id: trimmedAgentId,
+    reason: trimmedReason,
+  };
+}
+
+export function validateTaskAssignBody(body: Record<string, unknown>): void {
+  if ("assignee_id" in body) {
+    throw invalidCommandError(
+      "Task assignment must send kind 'assign', 'agent_id', and a nonblank 'reason' instead of 'assignee_id'.",
+    );
+  }
+  if (asString(body.kind as never) !== "assign") {
+    return;
+  }
+  for (const key of Object.keys(body)) {
+    if (!TASK_ASSIGN_ALLOWED_FIELDS.has(key)) {
+      throw invalidCommandError(`Field '${key}' is not valid for assign.`);
+    }
+  }
+  if (body.agent_id !== undefined) {
+    if (typeof body.agent_id !== "string") {
+      throw invalidCommandError("Assignee agent_id must be a string.");
+    }
+    if (body.agent_id && (body.agent_id.startsWith("-") || body.agent_id.includes("\0"))) {
+      throw invalidCommandError("Choose a valid assignee agent ID.");
+    }
+  }
+  const reason = typeof body.reason === "string" ? body.reason : "";
+  const reasonErr = validateChangeReason(reason);
+  if (reasonErr) {
+    throw invalidCommandError(reasonErr);
+  }
+}
 
 export const PAGED_QUERY_KINDS = new Set<ReadQueryKind>([
   "tasks",
@@ -488,6 +573,9 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
   const spec = table[mutation.kind];
   if (!spec) {
     throw new Error(`Unsupported mutation kind: ${mutation.kind}`);
+  }
+  if (mutation.kind === "taskChange") {
+    validateTaskAssignBody(body);
   }
   const args = [...spec.prefix];
   if (spec.needsTarget) {

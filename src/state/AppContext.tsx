@@ -20,6 +20,7 @@ import { asNumber, asString, extractItems } from "@shared/types";
 import { queryKey } from "@shared/commands";
 import {
   DEFAULT_TASK_FILTERS,
+  taskSummaryQuery,
   type SavedTaskFilter,
   type TaskFilters,
   type WorkspaceRoute,
@@ -468,12 +469,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (opts?.refreshQueries) {
           await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
         }
-        await Promise.all([
-          loadResource({ kind: "agents" }),
-          loadResource({ kind: "rooms" }),
-          loadResource({ kind: "tasks", limit: 200 }),
-          loadResource({ kind: "taskSummary" }),
-        ]);
+        const filteredTasksQ: ReadQuery = {
+          kind: "tasks",
+          project: taskFilters.project || undefined,
+          assignee: taskFilters.mine ? snapshot.actor?.id : taskFilters.assignee || undefined,
+          status: taskFilters.status || undefined,
+          archived: taskFilters.archived,
+          limit: 200,
+        };
+        const filteredSummaryQ = taskSummaryQuery(taskFilters, snapshot.actor?.id, false);
+        const coreQueries: ReadQuery[] = [
+          { kind: "agents" },
+          { kind: "rooms" },
+          { kind: "tasks", limit: 200 },
+          { kind: "taskSummary" },
+        ];
+        if (queryKey(filteredTasksQ) !== queryKey({ kind: "tasks", limit: 200 })) {
+          coreQueries.push(filteredTasksQ);
+        }
+        if (queryKey(filteredSummaryQ) !== queryKey({ kind: "taskSummary" })) {
+          coreQueries.push(filteredSummaryQ);
+        }
+        await Promise.all(coreQueries.map((q) => loadResource(q)));
         return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -484,7 +501,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setWriting(false);
       }
     },
-    [loadResource, refreshProposals],
+    [loadResource, refreshProposals, taskFilters, snapshot.actor?.id],
   );
 
   const saveTaskFilter = useCallback(

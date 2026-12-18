@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import { buildTaskAssignPayload, validateChangeReason } from "@shared/commands";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
@@ -70,7 +71,10 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     asString(init.project_id) ?? asString(projects[0]?.id) ?? "",
   );
   const [assigneeId, setAssigneeId] = useState(
-    asString(init.assignee_id) ?? snapshot.actor?.id ?? "",
+    asString(init.assignee_id)?.trim() ||
+      snapshot.actor?.id ||
+      asString(agents[0]?.id) ||
+      "",
   );
   const [status, setStatus] = useState(asString(init.status) ?? "todo");
   const [priority, setPriority] = useState(String(asNumber(init.priority) ?? 3));
@@ -105,13 +109,24 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
       if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
       if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      if (request.kind === "taskAssign" && asString(d.assignee_id)?.trim()) {
+        setAssigneeId(asString(d.assignee_id)?.trim() ?? "");
+      }
       setRestoredDraft(true);
       setDirty(true);
     }).catch(() => {});
     return () => {
       active = false;
     };
-  }, [draftKey]);
+  }, [draftKey, request.kind]);
+
+  useEffect(() => {
+    if (request.kind !== "taskAssign") return;
+    if (!assigneeId && agents.length > 0) {
+      const firstId = asString(agents[0]?.id) ?? "";
+      if (firstId) setAssigneeId(firstId);
+    }
+  }, [request.kind, assigneeId, agents]);
 
   // Load authenticated model options when editing provider/model
   const modelTargetId =
@@ -149,7 +164,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const markDirty = () => setDirty(true);
 
   const saveDraftNow = async () => {
-    await api.saveDraft(draftKey, { title, body, criteria, reason });
+    await api.saveDraft(draftKey, {
+      title,
+      body,
+      criteria,
+      reason,
+      ...(request.kind === "taskAssign" ? { assignee_id: assigneeId } : {}),
+    });
   };
 
   const handleCancel = () => {
@@ -179,9 +200,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     "usageReset",
   ].includes(request.kind);
 
-  const needsReason = ["usageReset", "signInRequest", "taskStop", "taskArchive"].includes(
-    request.kind,
-  );
+  const needsReason = [
+    "taskAssign",
+    "usageReset",
+    "signInRequest",
+    "taskStop",
+    "taskArchive",
+  ].includes(request.kind);
 
   const modeAllowed =
     request.kind === "agentMode" || request.kind === "knowledgeEdit" ? true : manualAvailable;
@@ -228,9 +253,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             kind: "taskChange",
             target: t,
             revision: request.revision,
-            body: { assignee_id: assigneeId },
+            body: buildTaskAssignPayload(assigneeId, reason),
           },
-          refresh: [{ kind: "task", id: t }],
+          refresh: [{ kind: "task", id: t }, { kind: "taskHistory", id: t }],
         };
       case "taskProvider":
         return {
@@ -513,9 +538,16 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       setConfirmClearNote(true);
       return;
     }
-    if (needsReason && !reason.trim()) {
-      setError("A clear non-secret reason is required.");
+    if (request.kind === "taskAssign" && !assigneeId.trim()) {
+      setError("Select an assignee before publishing.");
       return;
+    }
+    if (needsReason) {
+      const reasonErr = validateChangeReason(reason);
+      if (reasonErr) {
+        setError(reasonErr);
+        return;
+      }
     }
     if (needsAcknowledgement && !acknowledged) {
       setError("Please confirm the acknowledgement checkbox before publishing.");
@@ -595,8 +627,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {["taskCreate", "taskAssign"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">Assignee</label>
+              <label className="field-label" htmlFor="editor-assignee">
+                Assignee
+              </label>
               <select
+                id="editor-assignee"
                 className="select"
                 value={assigneeId}
                 onChange={(e) => {
@@ -604,6 +639,10 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                   markDirty();
                 }}
               >
+                {assigneeId &&
+                  !agents.some((a) => asString(a.id) === assigneeId) && (
+                    <option value={assigneeId}>{assigneeId}</option>
+                  )}
                 {agents.map((a) => (
                   <option key={asString(a.id)} value={asString(a.id)}>
                     {asString(a.name)} ({asString(a.mode)})
@@ -799,12 +838,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {(needsReason || ["agentMode", "taskVerify", "publicationEdit"].includes(request.kind)) && (
             <div className="field-group">
-              <label className="field-label">
+              <label className="field-label" htmlFor="editor-reason">
                 Non-secret reason {needsReason ? "(required)" : "(optional)"}
               </label>
               <input
+                id="editor-reason"
                 className="input"
                 value={reason}
+                required={needsReason}
                 onChange={(e) => {
                   setReason(e.target.value);
                   markDirty();

@@ -216,7 +216,12 @@ export const TaskWorkspace: React.FC = () => {
         <div className="row wrap small muted">
           <StateBadge text={status === "completed" ? "Awaiting verification" : status} />
           <span>{resolveEntityLabel(asString(task.project_id) ?? "")}</span>
-          <span>· {resolveEntityLabel(asString(task.assignee_id) ?? "")}</span>
+          <span>
+            ·{" "}
+            {asString(task.assignee_id)
+              ? resolveEntityLabel(asString(task.assignee_id) ?? "")
+              : "Unassigned"}
+          </span>
           <span style={{ marginLeft: "auto" }}>{formatRelative(asNumber(task.updated_at))}</span>
         </div>
       </button>
@@ -318,6 +323,7 @@ export const TaskWorkspace: React.FC = () => {
                   target: tid,
                   revision: rev,
                   initial: selectedTask,
+                  contextTitle: asString(selectedTask.title),
                 })
               }
             >
@@ -597,7 +603,11 @@ export const TaskWorkspace: React.FC = () => {
               </div>
               <div className="field-group">
                 <span className="field-label">Assignee</span>
-                <EntityLinkButton reference={{ kind: "agent", id: asString(selectedTask.assignee_id) ?? "" }} />
+                {asString(selectedTask.assignee_id) ? (
+                  <EntityLinkButton reference={{ kind: "agent", id: asString(selectedTask.assignee_id) ?? "" }} />
+                ) : (
+                  <span className="small muted">Unassigned</span>
+                )}
               </div>
               <div className="field-group">
                 <span className="field-label">Priority / Importance</span>
@@ -844,7 +854,11 @@ export const TaskWorkspace: React.FC = () => {
                               <span>P{asNumber(t.priority) ?? 3}</span>
                             </div>
                             <div className="row-between small muted">
-                              <span>{resolveEntityLabel(asString(t.assignee_id) ?? "")}</span>
+                              <span>
+                                {asString(t.assignee_id)
+                                  ? resolveEntityLabel(asString(t.assignee_id) ?? "")
+                                  : "Unassigned"}
+                              </span>
                               <span>{formatRelative(asNumber(t.updated_at))}</span>
                             </div>
                           </button>

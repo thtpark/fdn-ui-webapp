@@ -1,9 +1,50 @@
-import type { AgentSnapshot, Mutation } from "./types.js";
+import type { AgentSnapshot, ConnectionSnapshot, Mutation } from "./types.js";
 import { asString } from "./types.js";
 
 export interface PolicyCheckResult {
   allowed: boolean;
   reason?: string;
+}
+
+export interface WriteEligibility {
+  eligible: boolean;
+  reason?: string;
+}
+
+export function getManualWriteEligibility(
+  snapshot: Pick<ConnectionSnapshot, "connected" | "actor">,
+  options?: {
+    actionLabel?: string;
+    allowInAiMode?: boolean;
+    requireFounder?: boolean;
+  },
+): WriteEligibility {
+  const action = options?.actionLabel ?? "Publishing";
+  if (!snapshot.connected || !snapshot.actor) {
+    return {
+      eligible: false,
+      reason: `${action} requires a connected Foundation session. Connect to Foundation first.`,
+    };
+  }
+  if (!snapshot.actor.active) {
+    return {
+      eligible: false,
+      reason: `${action} is unavailable because the current agent account is not active.`,
+    };
+  }
+  if (options?.requireFounder && !snapshot.actor.founder) {
+    return {
+      eligible: false,
+      reason: `${action} requires an authenticated Founder account.`,
+    };
+  }
+  if (!options?.allowInAiMode && snapshot.actor.mode !== "manual") {
+    return {
+      eligible: false,
+      reason: `${action} requires connected Manual mode. Switch to Manual mode in Agent details first.`,
+    };
+  }
+  return { eligible: true };
 }
 
 const FOUNDER_ONLY_KINDS = new Set<Mutation["kind"]>([

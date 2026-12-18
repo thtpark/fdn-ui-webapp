@@ -85,7 +85,7 @@ const NotesView: React.FC = () => {
     getResource,
     loadResource,
     openEditor,
-    manualAvailable,
+    canWrite,
     isFounder,
     navigate,
     resolveEntityLabel,
@@ -121,7 +121,7 @@ const NotesView: React.FC = () => {
   const noteObj = asObject(getResource(query).value);
   const history = extractItems(getResource(histQuery).value);
   const canEdit =
-    manualAvailable &&
+    canWrite &&
     (scope === "company" ? isFounder : Boolean(targetId));
 
   return (
@@ -218,8 +218,16 @@ const NotesView: React.FC = () => {
 };
 
 const PublicationsView: React.FC = () => {
-  const { getResource, loadResource, openEditor, manualAvailable, resolveEntityLabel, snapshot } =
-    useApp();
+  const {
+    getResource,
+    loadResource,
+    openEditor,
+    manualAvailable,
+    canWrite,
+    writing,
+    resolveEntityLabel,
+    snapshot,
+  } = useApp();
   const [kindFilter, setKindFilter] = useState<"" | "diary" | "skill" | "idea">("");
   const [includeArchived, setIncludeArchived] = useState(false);
 
@@ -248,7 +256,7 @@ const PublicationsView: React.FC = () => {
           <button
             type="button"
             className="btn btn-primary btn-sm"
-            disabled={!manualAvailable}
+            disabled={!canWrite}
             onClick={() => openEditor({ kind: "publicationCreate" })}
           >
             <Plus size={14} /> New publication
@@ -305,6 +313,7 @@ const PublicationsView: React.FC = () => {
                   <button
                     type="button"
                     className="btn btn-sm"
+                    disabled={writing}
                     onClick={() =>
                       openEditor({
                         kind: "publicationEdit",
@@ -338,7 +347,7 @@ const PublicationsView: React.FC = () => {
 };
 
 const PrivateKnowledgeView: React.FC = () => {
-  const { getResource, loadResource, openEditor } = useApp();
+  const { getResource, loadResource, openEditor, writing } = useApp();
   const [includeArchived, setIncludeArchived] = useState(false);
   const [selectedId, setSelectedId] = useState<string | undefined>();
 
@@ -358,6 +367,7 @@ const PrivateKnowledgeView: React.FC = () => {
             <button
               type="button"
               className="btn btn-primary btn-sm"
+              disabled={writing}
               onClick={() => openEditor({ kind: "knowledgeEdit" })}
             >
               <Plus size={13} /> New
@@ -407,6 +417,7 @@ const PrivateKnowledgeView: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-sm"
+                  disabled={writing}
                   onClick={() =>
                     openEditor({
                       kind: "knowledgeEdit",

@@ -27,7 +27,7 @@ import {
 } from "@shared/navigation";
 import { parseEntityId, type EntityReference } from "@shared/entityReference";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
-import { api, connectEventSocket } from "../api/client";
+import { api, ApiError, connectEventSocket } from "../api/client";
 
 declare global {
   interface Window {
@@ -102,7 +102,13 @@ export interface AppContextValue {
   executeMutation: (
     mutation: Mutation,
     opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-  ) => Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }>;
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    operationId?: string;
+    result?: JSONValue;
+    ignoredBusy?: boolean;
+  }>;
   acknowledgeRoomRead: (roomId: string, upToMessageId?: string) => Promise<void>;
   proposals: ProposalRecord[];
   refreshProposals: () => Promise<void>;
@@ -115,6 +121,7 @@ export interface AppContextValue {
   publications: JSONObject[];
   totalUnreadMessages: number;
   manualAvailable: boolean;
+  canWrite: boolean;
   isFounder: boolean;
   resolveEntityLabel: (id: string) => string;
   resolveAgentByName: (name: string) => EntityReference | null;
@@ -164,6 +171,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   });
   const [connecting, setConnecting] = useState(false);
   const [writing, setWriting] = useState(false);
+  const writingRef = useRef(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -442,7 +450,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const disconnect = useCallback(async () => {
-    if (writing) return;
+    if (writing || writingRef.current) return;
     const res = await api.disconnect();
     setSnapshot(res.snapshot);
     setResources({});
@@ -455,7 +463,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (
       mutation: Mutation,
       opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-    ): Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }> => {
+    ): Promise<{
+      ok: boolean;
+      error?: string;
+      operationId?: string;
+      result?: JSONValue;
+      ignoredBusy?: boolean;
+    }> => {
+      if (writingRef.current) {
+        return { ok: false, ignoredBusy: true };
+      }
+      writingRef.current = true;
       setWriting(true);
       try {
         const res = await api.mutate({
@@ -463,7 +481,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           operationId: opts?.operationId,
           draftKey: opts?.draftKey,
         });
-        setSnapshot(res.snapshot);
+        if (res.snapshot) {
+          setSnapshot(res.snapshot);
+        }
         await refreshProposals();
         if (opts?.refreshQueries) {
           await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
@@ -476,11 +496,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ]);
         return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
       } catch (err) {
+        if (err instanceof ApiError && err.snapshot) {
+          setSnapshot(err.snapshot);
+        }
         const msg = err instanceof Error ? err.message : String(err);
         setNotice(msg);
         await refreshProposals();
         return { ok: false, error: msg };
       } finally {
+        writingRef.current = false;
         setWriting(false);
       }
     },
@@ -718,7 +742,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } else if (e.shiftKey && e.key.toLowerCase() === "m" && snapshot.connected) {
         e.preventDefault();
         navigate("messages");
-      } else if (e.shiftKey && e.key.toLowerCase() === "t" && snapshot.actor?.mode === "manual") {
+      } else if (
+        e.shiftKey &&
+        e.key.toLowerCase() === "t" &&
+        snapshot.connected &&
+        snapshot.actor?.active === true &&
+        snapshot.actor?.mode === "manual" &&
+        !writingRef.current
+      ) {
         e.preventDefault();
         setEditorRequest({ id: `ed_${Date.now()}`, kind: "taskCreate" });
       }
@@ -779,8 +810,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const manualAvailable =
     snapshot.connected &&
     snapshot.actor?.active === true &&
-    snapshot.actor?.mode === "manual" &&
-    !writing;
+    snapshot.actor?.mode === "manual";
+  const canWrite = manualAvailable && !writing;
 
   const resolveEntityLabel = useCallback(
     (id: string): string => {
@@ -858,6 +889,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     publications,
     totalUnreadMessages,
     manualAvailable,
+    canWrite,
     isFounder,
     resolveEntityLabel,
     resolveAgentByName,

@@ -19,8 +19,9 @@ import {
 } from "lucide-react";
 import type { JSONObject } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import { getManualWriteEligibility } from "@shared/writePolicy";
 import { useApp } from "../state/AppContext";
-import { formatRelative, StateBadge } from "../components/Common";
+import { ErrorNotice, formatRelative, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
 import { ChatWorkspace } from "./ChatWorkspace";
 
@@ -42,6 +43,8 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     executeMutation,
     acknowledgeRoomRead,
     manualAvailable,
+    canWrite,
+    writing,
     isFounder,
     navigate,
     openAnnouncement,
@@ -69,9 +72,15 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
 
   const endRef = useRef<HTMLDivElement | null>(null);
   const lastAckedReadRef = useRef<Map<string, string>>(new Map());
+  const sendingRef = useRef(false);
+  const creatingRoomRef = useRef(false);
   const [tabVisible, setTabVisible] = useState(
     () => typeof document === "undefined" || document.visibilityState === "visible",
   );
+  const sendEligibility = getManualWriteEligibility(snapshot, { actionLabel: "Sending messages" });
+  const newRoomEligibility = getManualWriteEligibility(snapshot, {
+    actionLabel: "Starting a conversation",
+  });
 
   useEffect(() => {
     const updateVisibility = () => setTabVisible(document.visibilityState === "visible");
@@ -221,7 +230,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   ]);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
+    endRef.current?.scrollIntoView?.({ behavior: "smooth" });
   }, [roomMessages.length, selectedRoomId]);
 
   const activeRoomMembers = useMemo(
@@ -235,52 +244,59 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   }, [activeRoom, activeRoomMembers, snapshot.actor?.id]);
 
   const handleSend = async () => {
+    if (!manualAvailable || writing || sendingRef.current) return;
     if (!selectedRoomId || (!composerText.trim() && queuedAttachments.length === 0)) return;
-    let body = composerText.trim();
-    for (const fid of queuedAttachments) {
-      const f = files.find((x) => asString(x.id) === fid);
-      const mime = asString(f?.media_type) ?? asString(f?.mime_type) ?? "";
-      if (
-        (mime.startsWith("image/") || mime.startsWith("video/")) &&
-        !body.includes(`foundation-file://${fid}`)
-      ) {
-        body += `${body ? "\n\n" : ""}![${asString(f?.name) ?? "Attachment"}](foundation-file://${fid})`;
+    sendingRef.current = true;
+    try {
+      let body = composerText.trim();
+      for (const fid of queuedAttachments) {
+        const f = files.find((x) => asString(x.id) === fid);
+        const mime = asString(f?.media_type) ?? asString(f?.mime_type) ?? "";
+        if (
+          (mime.startsWith("image/") || mime.startsWith("video/")) &&
+          !body.includes(`foundation-file://${fid}`)
+        ) {
+          body += `${body ? "\n\n" : ""}![${asString(f?.name) ?? "Attachment"}](foundation-file://${fid})`;
+        }
       }
-    }
-    const prevText = composerText;
-    const prevReply = replyTo;
-    const prevAtt = queuedAttachments;
-    const payload: JSONObject = {
-      body,
-      origin: "human",
-      response_requested: true,
-    };
-    const replyId = asString(prevReply?.id);
-    if (replyId) {
-      payload.reply_to_id = replyId;
-    }
-    if (prevAtt.length > 0) {
-      payload.attachment_ids = prevAtt;
-    }
-    setComposerText("");
-    setReplyTo(null);
-    setQueuedAttachments([]);
-    const res = await executeMutation(
-      {
-        kind: "roomSend",
-        target: selectedRoomId,
-        body: payload,
-      },
-      { refreshQueries: [{ kind: "roomMessages", id: selectedRoomId }, { kind: "rooms" }] },
-    );
-    if (!res.ok) {
-      setComposerText(prevText);
-      setReplyTo(prevReply);
-      setQueuedAttachments(prevAtt);
+      const prevText = composerText;
+      const prevReply = replyTo;
+      const prevAtt = queuedAttachments;
+      const payload: JSONObject = {
+        body,
+        origin: "human",
+        response_requested: true,
+      };
+      const replyId = asString(prevReply?.id);
+      if (replyId) {
+        payload.reply_to_id = replyId;
+      }
+      if (prevAtt.length > 0) {
+        payload.attachment_ids = prevAtt;
+      }
+      setComposerText("");
+      setReplyTo(null);
+      setQueuedAttachments([]);
+      const res = await executeMutation(
+        {
+          kind: "roomSend",
+          target: selectedRoomId,
+          body: payload,
+        },
+        { refreshQueries: [{ kind: "roomMessages", id: selectedRoomId }, { kind: "rooms" }] },
+      );
+      if (!res.ok) {
+        setComposerText(prevText);
+        setReplyTo(prevReply);
+        setQueuedAttachments(prevAtt);
+      }
+    } finally {
+      sendingRef.current = false;
     }
   };
 
   const handleCreateRoom = async () => {
+    if (!newRoomEligibility.eligible || writing || creatingRoomRef.current) return;
     const body: JSONObject = { kind: newRoomKind };
     if (newRoomKind === "direct") {
       if (!newRoomPeer) return;
@@ -296,22 +312,27 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
       }
       body.member_ids = members;
     }
-    const res = await executeMutation(
-      {
-        kind: "roomCreate",
-        body,
-      },
-      { refreshQueries: [{ kind: "rooms" }] },
-    );
-    if (res.ok) {
-      const createdId = asString(asObject(res.result)?.id);
-      if (createdId) {
-        setShowingAssistant(false);
-        setSelectedRoomId(createdId);
+    creatingRoomRef.current = true;
+    try {
+      const res = await executeMutation(
+        {
+          kind: "roomCreate",
+          body,
+        },
+        { refreshQueries: [{ kind: "rooms" }] },
+      );
+      if (res.ok) {
+        const createdId = asString(asObject(res.result)?.id);
+        if (createdId) {
+          setShowingAssistant(false);
+          setSelectedRoomId(createdId);
+        }
+        setShowNewRoomModal(false);
+        setNewRoomName("");
+        setNewRoomMembers([]);
       }
-      setShowNewRoomModal(false);
-      setNewRoomName("");
-      setNewRoomMembers([]);
+    } finally {
+      creatingRoomRef.current = false;
     }
   };
 
@@ -327,6 +348,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
                 <button
                   type="button"
                   className="btn btn-sm"
+                  disabled={writing}
                   title="Announce to all active agents"
                   onClick={() => openAnnouncement({ scope: "global" })}
                 >
@@ -336,7 +358,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={!manualAvailable}
+                disabled={!canWrite}
                 onClick={() => {
                   setNewRoomPeer(
                     asString(agents.find((a) => asString(a.id) !== snapshot.actor?.id)?.id) ?? "",
@@ -753,11 +775,13 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
                 className="textarea"
                 style={{ minHeight: 42, maxHeight: 140, flex: 1 }}
                 rows={1}
-                disabled={!manualAvailable}
+                disabled={!canWrite}
                 placeholder={
-                  manualAvailable
-                    ? "Write a message... (Enter to send, Shift+Enter for newline)"
-                    : "Sending requires Manual mode..."
+                  !sendEligibility.eligible
+                    ? sendEligibility.reason ?? "Sending requires Manual mode..."
+                    : writing
+                      ? "Sending message..."
+                      : "Write a message... (Enter to send, Shift+Enter for newline)"
                 }
                 value={composerText}
                 onChange={(e) => setComposerText(e.target.value)}
@@ -771,10 +795,11 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={!manualAvailable || (!composerText.trim() && queuedAttachments.length === 0)}
+                disabled={!canWrite || (!composerText.trim() && queuedAttachments.length === 0)}
+                aria-busy={writing || undefined}
                 onClick={() => void handleSend()}
               >
-                <Send size={14} /> Send
+                <Send size={14} /> {writing ? "Sending..." : "Send"}
               </button>
             </div>
           </div>
@@ -796,6 +821,9 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
               </button>
             </div>
             <div className="modal-body">
+              {!newRoomEligibility.eligible && newRoomEligibility.reason && (
+                <ErrorNotice message={newRoomEligibility.reason} />
+              )}
               <div className="segmented">
                 {(["direct", "group", "project"] as const).map((k) => (
                   <button
@@ -878,8 +906,14 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
               <button type="button" className="btn" onClick={() => setShowNewRoomModal(false)}>
                 Cancel
               </button>
-              <button type="button" className="btn btn-primary" onClick={() => void handleCreateRoom()}>
-                Open Chat
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={!newRoomEligibility.eligible || writing}
+                aria-busy={writing || undefined}
+                onClick={() => void handleCreateRoom()}
+              >
+                {writing ? "Opening..." : "Open Chat"}
               </button>
             </div>
           </div>
@@ -912,7 +946,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        disabled={!manualAvailable}
+                        disabled={!canWrite}
                         onClick={() =>
                           void executeMutation(
                             {

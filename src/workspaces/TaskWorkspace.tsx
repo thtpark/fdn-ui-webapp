@@ -49,7 +49,7 @@ export const TaskWorkspace: React.FC = () => {
     openEditor,
     navigate,
     executeMutation,
-    manualAvailable,
+    canWrite,
     resolveEntityLabel,
   } = useApp();
 
@@ -263,7 +263,7 @@ export const TaskWorkspace: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={!manualAvailable}
+                disabled={!canWrite}
                 onClick={() =>
                   openEditor({
                     kind: "taskVerify",
@@ -279,7 +279,7 @@ export const TaskWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm"
-              disabled={!manualAvailable}
+              disabled={!canWrite}
               onClick={() =>
                 openEditor({
                   kind: "taskEdit",
@@ -295,7 +295,7 @@ export const TaskWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm"
-              disabled={!manualAvailable}
+              disabled={!canWrite}
               onClick={() =>
                 openEditor({
                   kind: "taskStatus",
@@ -311,7 +311,7 @@ export const TaskWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm"
-              disabled={!manualAvailable}
+              disabled={!canWrite}
               onClick={() =>
                 openEditor({
                   kind: "taskAssign",
@@ -326,7 +326,7 @@ export const TaskWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm"
-              disabled={!manualAvailable}
+              disabled={!canWrite}
               onClick={() =>
                 openEditor({
                   kind: "taskProvider",
@@ -342,7 +342,7 @@ export const TaskWorkspace: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={!manualAvailable}
+                disabled={!canWrite}
                 onClick={() =>
                   openEditor({ kind: "taskStop", target: tid, revision: rev, initial: selectedTask })
                 }
@@ -353,7 +353,7 @@ export const TaskWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm btn-danger"
-              disabled={!manualAvailable}
+              disabled={!canWrite}
               onClick={() =>
                 openEditor({
                   kind: "taskArchive",
@@ -431,7 +431,7 @@ export const TaskWorkspace: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={!manualAvailable}
+                      disabled={!canWrite}
                       onClick={() => openEditor({ kind: "taskRecurrence", target: tid, revision: rev })}
                     >
                       Configure schedule
@@ -488,7 +488,7 @@ export const TaskWorkspace: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={!manualAvailable}
+                      disabled={!canWrite}
                       onClick={() => openEditor({ kind: "commentAdd", target: tid })}
                     >
                       <MessageSquare size={12} /> Add comment
@@ -496,7 +496,7 @@ export const TaskWorkspace: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={!manualAvailable}
+                      disabled={!canWrite}
                       onClick={() => openEditor({ kind: "worklogAdd", target: tid })}
                     >
                       <Clock size={12} /> Add worklog
@@ -536,7 +536,7 @@ export const TaskWorkspace: React.FC = () => {
                             <button
                               type="button"
                               className="btn btn-sm btn-ghost"
-                              disabled={!manualAvailable}
+                              disabled={!canWrite}
                               onClick={() =>
                                 openEditor({
                                   kind: "commentAdd",
@@ -552,7 +552,7 @@ export const TaskWorkspace: React.FC = () => {
                               <button
                                 type="button"
                                 className="btn btn-sm btn-ghost"
-                                disabled={!manualAvailable}
+                                disabled={!canWrite}
                                 onClick={() =>
                                   openEditor({
                                     kind: "commentEdit",
@@ -659,7 +659,7 @@ export const TaskWorkspace: React.FC = () => {
           <button
             type="button"
             className="btn btn-sm"
-            disabled={!manualAvailable}
+            disabled={!canWrite}
             onClick={() => openEditor({ kind: "projectCreate" })}
           >
             New project...
@@ -696,7 +696,7 @@ export const TaskWorkspace: React.FC = () => {
         <button
           type="button"
           className="btn btn-primary btn-sm"
-          disabled={!manualAvailable}
+          disabled={!canWrite}
           onClick={() => openEditor({ kind: "taskCreate" })}
         >
           <Plus size={14} /> New task
@@ -780,7 +780,7 @@ export const TaskWorkspace: React.FC = () => {
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={!manualAvailable}
+                          disabled={!canWrite}
                           onClick={() =>
                             void executeMutation(
                               { kind: "mentionAcknowledge", target: mid },

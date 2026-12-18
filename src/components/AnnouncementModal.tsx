@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Megaphone, RefreshCw, X } from "lucide-react";
 import type { AnnouncementRequest } from "@shared/types";
 import { asArray, asNumber, asObject, asString } from "@shared/types";
+import { getManualWriteEligibility } from "@shared/writePolicy";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice, StateBadge } from "./Common";
 
@@ -11,12 +12,25 @@ const UPGRADE_TEMPLATE = `Please prepare for a Foundation software upgrade:
 3. Reply in your private thread once readiness checks are complete.`;
 
 export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ request }) => {
-  const { closeAnnouncement, getResource, loadResource, executeMutation, manualAvailable, writing } =
+  const { closeAnnouncement, getResource, loadResource, executeMutation, snapshot, writing } =
     useApp();
   const [kind, setKind] = useState<"request" | "notice" | "upgrade-request">("request");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const writeEligibility = getManualWriteEligibility(snapshot, {
+    actionLabel: "Sending announcements",
+  });
 
   const audienceQuery = {
     kind: "announcementAudience" as const,
@@ -26,8 +40,10 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
   const audienceState = getResource(audienceQuery);
 
   useEffect(() => {
-    void loadResource(audienceQuery);
-  }, [request.scope, request.projectId]);
+    if (snapshot.connected) {
+      void loadResource(audienceQuery);
+    }
+  }, [request.scope, request.projectId, snapshot.connected]);
 
   const audienceObj = asObject(audienceState.value);
   const recipients = (asArray(audienceObj?.recipients) ?? [])
@@ -51,29 +67,38 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
   };
 
   const handleSend = async () => {
+    if (!writeEligibility.eligible || writing || submittingRef.current || recipients.length === 0) {
+      return;
+    }
     setError(null);
     if (!title.trim() || !body.trim()) {
       setError("Title and message body are required.");
       return;
     }
-    const res = await executeMutation(
-      {
-        kind: "announcementSend",
-        body: {
-          scope: asString(audienceObj?.scope) ?? request.scope,
-          project_id: asString(audienceObj?.project_id) ?? request.projectId ?? "",
-          project_epoch: epoch,
-          kind,
-          title: title.trim(),
-          body: body.trim(),
-          recipient_ids: recipients.map((r) => r.id),
-          attachment_ids: [],
+    submittingRef.current = true;
+    try {
+      const res = await executeMutation(
+        {
+          kind: "announcementSend",
+          body: {
+            scope: asString(audienceObj?.scope) ?? request.scope,
+            project_id: asString(audienceObj?.project_id) ?? request.projectId ?? "",
+            project_epoch: epoch,
+            kind,
+            title: title.trim(),
+            body: body.trim(),
+            recipient_ids: recipients.map((r) => r.id),
+            attachment_ids: [],
+          },
         },
-      },
-      { refreshQueries: [{ kind: "inbox" }] },
-    );
-    if (res.ok) closeAnnouncement();
-    else setError(res.error ?? "Failed to send announcement.");
+        { refreshQueries: [{ kind: "inbox" }] },
+      );
+      if (!mountedRef.current) return;
+      if (res.ok) closeAnnouncement();
+      else if (!res.ignoredBusy) setError(res.error ?? "Failed to send announcement.");
+    } finally {
+      submittingRef.current = false;
+    }
   };
 
   return (
@@ -94,10 +119,10 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
         </div>
 
         <div className="modal-body">
-          {!manualAvailable && (
-            <ErrorNotice message="Sending announcements requires connected Manual mode." />
+          {!writeEligibility.eligible && writeEligibility.reason && (
+            <ErrorNotice message={writeEligibility.reason} />
           )}
-          {error && <ErrorNotice message={error} />}
+          {error && error !== writeEligibility.reason && <ErrorNotice message={error} />}
 
           <div className="card" style={{ padding: 12 }}>
             <div className="row-between">
@@ -105,6 +130,7 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
               <button
                 type="button"
                 className="btn btn-sm"
+                disabled={!snapshot.connected || writing}
                 onClick={() => void loadResource(audienceQuery)}
               >
                 <RefreshCw size={12} /> Refresh audience
@@ -182,7 +208,8 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
           <button
             type="button"
             className="btn btn-primary"
-            disabled={!manualAvailable || writing || recipients.length === 0}
+            disabled={!writeEligibility.eligible || writing || recipients.length === 0}
+            aria-busy={writing || undefined}
             onClick={() => void handleSend()}
           >
             {writing ? "Sending..." : `Send to ${recipients.length} recipient(s)`}

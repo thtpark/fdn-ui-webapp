@@ -550,6 +550,7 @@ export class FoundationLocalServer {
         return sendJson(res, 400, {
           ok: false,
           error: { code: "prerequisite", message: "Connect to Foundation before publishing changes.", retryable: false },
+          snapshot: this.getConnectionSnapshot(),
         });
       }
       const body = await readJsonBody<{
@@ -563,9 +564,12 @@ export class FoundationLocalServer {
       this.actor = parseAgentSnapshot(statusRes.data);
       const policy = checkWritePolicy(this.actor, body.mutation);
       if (!policy.allowed) {
+        const snapshot = this.getConnectionSnapshot();
+        this.broadcastWs({ type: "connection_snapshot", snapshot });
         return sendJson(res, 403, {
           ok: false,
           error: { code: "permission-denied", message: policy.reason ?? "Write policy denied.", retryable: false },
+          snapshot,
         });
       }
 

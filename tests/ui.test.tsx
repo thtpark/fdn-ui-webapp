@@ -258,7 +258,8 @@ describe("Foundation React UI", () => {
     fireEvent.click(publishBtn); // rapid double-click must not submit twice
 
     await waitFor(() => {
-      expect(screen.queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+      // The button changes its label to "Publishing..." until the editor closes.
+      expect(publishBtn).not.toBeInTheDocument();
     });
 
     expect(backend.mutateCalls).toHaveLength(1);

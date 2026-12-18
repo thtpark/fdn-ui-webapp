@@ -150,6 +150,7 @@ export type ReadQueryKind =
   | "additionStatus"
   | "assistanceStatus"
   | "environment"
+  | "agentPreferences"
   | "modelOptions"
   | "usage"
   | "usageQuery"

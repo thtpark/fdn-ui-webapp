@@ -416,7 +416,13 @@ export class LocalCLIAdapter implements AgentCLIAdapter {
   }
 
   public async query(q: ReadQuery): Promise<CLIResponse> {
-    const direct = ["additionStatus", "assistanceStatus", "sharingStatus", "provider"].includes(q.kind);
+    const direct = [
+      "additionStatus",
+      "assistanceStatus",
+      "sharingStatus",
+      "provider",
+      "agentPreferences",
+    ].includes(q.kind);
     const offline = ["version", "help", "guides", "guide"].includes(q.kind);
     if (!direct && (!offline || this.observer.started)) {
       try {

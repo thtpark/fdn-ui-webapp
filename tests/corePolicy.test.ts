@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
+import {
+  buildAgentPreferencesPayload,
+  buildGlobalArgs,
+  buildMutationArguments,
+  buildReadArguments,
+  extractAgentPreferences,
+  isSubscribableQuery,
+  queryKey,
+  validateAgentPreferencesMutation,
+} from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
 import { checkWritePolicy } from "../shared/writePolicy";
@@ -174,6 +183,136 @@ describe("CLI commands, policies, and entity references", () => {
         body: { recipient_id: manualWorker.id, body: "hi" },
       }).allowed,
     ).toBe(false);
+    expect(
+      checkWritePolicy(manualWorker, {
+        kind: "agentPreferences",
+        target: "agent_22222222222222222222222222222222",
+        revision: 1,
+        body: { provider: "codex", model: "", reason: "Unauthorized edit" },
+      }).allowed,
+    ).toBe(false);
+    expect(
+      checkWritePolicy(manualWorker, {
+        kind: "agentPreferences",
+        target: manualWorker.id,
+        revision: 1,
+        body: { provider: "codex", model: "", reason: "Self preference update" },
+      }).allowed,
+    ).toBe(true);
+    const manualFounder: AgentSnapshot = { ...aiFounder, mode: "manual", founder: true };
+    expect(
+      checkWritePolicy(manualFounder, {
+        kind: "agentPreferences",
+        target: "agent_22222222222222222222222222222222",
+        revision: 1,
+        body: { provider: "codex", model: "", reason: "Founder preference update" },
+      }).allowed,
+    ).toBe(true);
+  });
+
+  it("validates agentPreferences queries, extraction, payloads, and revisions", () => {
+    const targetId = "agent_22222222222222222222222222222222";
+    expect(buildReadArguments({ kind: "agentPreferences", id: targetId })).toEqual([
+      "agent",
+      "preferences",
+      targetId,
+    ]);
+    expect(isSubscribableQuery("agentPreferences")).toBe(false);
+    expect(
+      buildMutationArguments({
+        kind: "agentPreferences",
+        target: targetId,
+        revision: 1,
+        body: buildAgentPreferencesPayload({
+          provider: "antigravity",
+          model: "",
+          reason: "  Switch default provider  ",
+        }),
+      }),
+    ).toEqual({
+      args: ["agent", "preferences", targetId, "--input", "-"],
+      usesStdin: true,
+    });
+    expect(
+      buildAgentPreferencesPayload({
+        provider: "",
+        model: "stale-model",
+        reason: "  Restore worker defaults  ",
+      }),
+    ).toEqual({
+      provider: "",
+      model: "",
+      reason: "Restore worker defaults",
+    });
+
+    // Never uses agent.revision (4) when agent.preferences is absent or unset
+    expect(extractAgentPreferences({ id: targetId, revision: 4 })).toEqual({
+      provider: "",
+      model: "",
+      revision: 1,
+      loadedFromPreferences: false,
+    });
+    // Picks fresher revision between agent.preferences and dedicated query
+    expect(
+      extractAgentPreferences(
+        {
+          id: targetId,
+          revision: 4,
+          preferences: { provider: "codex", model: "gpt-5.3-codex", revision: 3, reason: "Newer" },
+        },
+        { provider: "antigravity", model: "", revision: 2, reason: "Older" },
+      ),
+    ).toMatchObject({
+      provider: "codex",
+      model: "gpt-5.3-codex",
+      revision: 3,
+      reason: "Newer",
+      loadedFromPreferences: true,
+    });
+
+    // Strict contract validations
+    expect(
+      validateAgentPreferencesMutation({
+        target: targetId,
+        revision: 1,
+        body: { provider: "antigravity", model: "", reason: "Valid reason" },
+      }),
+    ).toBeNull();
+    expect(
+      validateAgentPreferencesMutation({
+        target: targetId,
+        revision: 1,
+        body: { provider: "", model: "", reason: "Clear to worker default" },
+      }),
+    ).toBeNull();
+    expect(
+      validateAgentPreferencesMutation({
+        target: targetId,
+        revision: 1,
+        body: { provider: "antigravity", model: "", reason: "   " },
+      }),
+    ).toMatch(/reason/i);
+    expect(
+      validateAgentPreferencesMutation({
+        target: targetId,
+        revision: 0,
+        body: { provider: "antigravity", model: "", reason: "Zero rev" },
+      }),
+    ).toMatch(/revision/i);
+    expect(
+      validateAgentPreferencesMutation({
+        target: targetId,
+        revision: 1,
+        body: { provider: "", model: "orphan-model", reason: "Model without provider" },
+      }),
+    ).toMatch(/explicit provider/i);
+    expect(
+      validateAgentPreferencesMutation({
+        target: targetId,
+        revision: 1,
+        body: { provider: "antigravity", model: "", reason: "Forged", updated_by: "agent_x" },
+      }),
+    ).toMatch(/Unsupported/i);
   });
 
   it("parses named entity references and foundation://entity URLs", () => {

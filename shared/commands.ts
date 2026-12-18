@@ -1,8 +1,200 @@
-import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
-import { asArray, asBool, asNumber, asString } from "./types.js";
+import type { ConnectionSettings, JSONObject, JSONValue, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
+import { asArray, asBool, asNumber, asObject, asString } from "./types.js";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
+
+export const SUPPORTED_AGENT_PROVIDERS = ["codex", "copilot", "antigravity", "local"] as const;
+export const INITIAL_AGENT_PREFERENCES_REVISION = 1;
+export const MAX_AGENT_PREFERENCES_MODEL_BYTES = 256;
+export const MAX_AGENT_PREFERENCES_REASON_BYTES = 8192;
+
+const ALLOWED_AGENT_PREFERENCES_KEYS = new Set(["provider", "model", "reason", "catalog"]);
+const ALLOWED_CATALOG_BINDING_KEYS = new Set(["binding_id", "generation"]);
+const utf8Encoder = new TextEncoder();
+
+export interface AgentPreferencesSnapshot {
+  provider: string;
+  model: string;
+  revision: number;
+  updatedBy?: string;
+  updatedAt?: number;
+  reason?: string;
+  loadedFromPreferences: boolean;
+}
+
+function parsePreferenceObject(
+  obj: JSONObject | undefined,
+): AgentPreferencesSnapshot | null {
+  if (!obj) return null;
+  const rawRev = asNumber(obj.revision);
+  const revision =
+    rawRev !== undefined && Number.isInteger(rawRev) && rawRev >= 1
+      ? rawRev
+      : INITIAL_AGENT_PREFERENCES_REVISION;
+  return {
+    provider: asString(obj.provider) ?? "",
+    model: asString(obj.model) ?? "",
+    revision,
+    updatedBy: asString(obj.updated_by),
+    updatedAt: asNumber(obj.updated_at),
+    reason: asString(obj.reason),
+    loadedFromPreferences: true,
+  };
+}
+
+export function extractAgentPreferences(
+  agent?: JSONObject,
+  fetchedPreferences?: JSONValue,
+): AgentPreferencesSnapshot {
+  const fromFetched = parsePreferenceObject(asObject(fetchedPreferences));
+  const fromAgent = parsePreferenceObject(asObject(agent?.preferences));
+  if (fromFetched && fromAgent) {
+    return fromAgent.revision > fromFetched.revision ? fromAgent : fromFetched;
+  }
+  if (fromFetched) return fromFetched;
+  if (fromAgent) return fromAgent;
+  return {
+    provider: "",
+    model: "",
+    revision: INITIAL_AGENT_PREFERENCES_REVISION,
+    loadedFromPreferences: false,
+  };
+}
+
+export function validateAgentPreferencesReason(reason: string): string | null {
+  if (!reason.trim()) {
+    return "A clear non-secret reason is required.";
+  }
+  if (reason.includes("\0")) {
+    return "Preference change reason cannot contain NUL bytes.";
+  }
+  if (utf8Encoder.encode(reason).length > MAX_AGENT_PREFERENCES_REASON_BYTES) {
+    return `Preference change reason must be at most ${MAX_AGENT_PREFERENCES_REASON_BYTES} bytes.`;
+  }
+  return null;
+}
+
+export function validateAgentPreferencesProviderModel(
+  provider: string,
+  model: string,
+): string | null {
+  if (
+    provider !== "" &&
+    !(SUPPORTED_AGENT_PROVIDERS as readonly string[]).includes(provider)
+  ) {
+    return "Provider must be codex, copilot, antigravity, local, or empty to inherit.";
+  }
+  if (model !== "" && provider === "") {
+    return "A model preference requires an explicit provider.";
+  }
+  if (model.includes("\0")) {
+    return "Preferred model cannot contain NUL bytes.";
+  }
+  if (utf8Encoder.encode(model).length > MAX_AGENT_PREFERENCES_MODEL_BYTES) {
+    return `Preferred model must be at most ${MAX_AGENT_PREFERENCES_MODEL_BYTES} bytes.`;
+  }
+  return null;
+}
+
+export function buildAgentPreferencesPayload(input: {
+  provider: string;
+  model: string;
+  reason: string;
+  catalog?: { binding_id: string; generation: number };
+}): JSONObject {
+  const provider = input.provider;
+  const model = provider === "" ? "" : input.model;
+  const payload: JSONObject = {
+    provider,
+    model,
+    reason: input.reason.trim(),
+  };
+  if (input.catalog) {
+    payload.catalog = {
+      binding_id: input.catalog.binding_id,
+      generation: input.catalog.generation,
+    };
+  }
+  return payload;
+}
+
+export function validateAgentPreferencesMutation(
+  mutation: Pick<Mutation, "target" | "revision" | "body">,
+): string | null {
+  try {
+    assertEntityId(mutation.target, "agent ID");
+  } catch (err) {
+    return err instanceof Error ? err.message : "Choose a valid agent ID.";
+  }
+  if (
+    mutation.revision === undefined ||
+    !Number.isInteger(mutation.revision) ||
+    mutation.revision < 1
+  ) {
+    return "Expected preference revision (>= 1) is required.";
+  }
+  const body = asObject(mutation.body);
+  if (!body) {
+    return "Agent preferences payload must be a JSON object.";
+  }
+  for (const key of Object.keys(body)) {
+    if (!ALLOWED_AGENT_PREFERENCES_KEYS.has(key)) {
+      return `Unsupported agent preferences field '${key}'.`;
+    }
+  }
+  const hasProvider = body.provider !== undefined;
+  const hasModel = body.model !== undefined;
+  if (!hasProvider && !hasModel) {
+    return "Provide a provider or model preference.";
+  }
+  if (hasProvider && typeof body.provider !== "string") {
+    return "Provider must be a string.";
+  }
+  if (hasModel && typeof body.model !== "string") {
+    return "Preferred model must be a string.";
+  }
+  const providerVal = typeof body.provider === "string" ? body.provider : undefined;
+  const modelVal = typeof body.model === "string" ? body.model : "";
+  if (providerVal !== undefined) {
+    const pmErr = validateAgentPreferencesProviderModel(providerVal, modelVal);
+    if (pmErr) return pmErr;
+  } else {
+    if (modelVal.includes("\0")) {
+      return "Preferred model cannot contain NUL bytes.";
+    }
+    if (utf8Encoder.encode(modelVal).length > MAX_AGENT_PREFERENCES_MODEL_BYTES) {
+      return `Preferred model must be at most ${MAX_AGENT_PREFERENCES_MODEL_BYTES} bytes.`;
+    }
+  }
+  if (typeof body.reason !== "string") {
+    return "A clear non-secret reason is required.";
+  }
+  const reasonErr = validateAgentPreferencesReason(body.reason);
+  if (reasonErr) return reasonErr;
+
+  if (body.catalog !== undefined) {
+    const catalog = asObject(body.catalog);
+    if (!catalog) {
+      return "Catalog binding must be an object.";
+    }
+    for (const key of Object.keys(catalog)) {
+      if (!ALLOWED_CATALOG_BINDING_KEYS.has(key)) {
+        return `Unsupported catalog binding field '${key}'.`;
+      }
+    }
+    const bindingId = asString(catalog.binding_id);
+    const generation = asNumber(catalog.generation);
+    if (!bindingId || bindingId.includes("\0")) {
+      return "Catalog binding requires a valid binding_id.";
+    }
+    if (generation === undefined || !Number.isInteger(generation) || generation < 1) {
+      return "Catalog binding requires a positive generation.";
+    }
+  }
+
+  return null;
+}
 
 export const PAGED_QUERY_KINDS = new Set<ReadQueryKind>([
   "tasks",
@@ -31,6 +223,7 @@ export const NON_SUBSCRIBABLE_QUERY_KINDS = new Set<ReadQueryKind>([
   "fileChunk",
   "publicationVersion",
   "sharingStatus",
+  "agentPreferences",
 ]);
 
 export function isPagedQuery(kind: ReadQueryKind): boolean {
@@ -106,6 +299,8 @@ export function buildReadArguments(query: ReadQuery): string[] {
       return ["agent", "show", assertEntityId(query.id, "agent ID")];
     case "environment":
       return ["agent", "environment", assertEntityId(query.id, "agent ID")];
+    case "agentPreferences":
+      return ["agent", "preferences", assertEntityId(query.id, "agent ID")];
     case "modelOptions":
       return ["agent", "model-options", assertEntityId(query.id, "agent ID")];
     case "usage":

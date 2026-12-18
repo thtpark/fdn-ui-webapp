@@ -6,8 +6,13 @@ import type {
   ObservationEvent,
   ReadQuery,
 } from "./types.js";
-import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
-import { queryKey } from "./commands.js";
+import { asArray, asBool, asNumber, asObject, asString, entityIdOf } from "./types.js";
+import {
+  INITIAL_AGENT_PREFERENCES_REVISION,
+  queryKey,
+  validateAgentPreferencesMutation,
+  validateAgentPreferencesProviderModel,
+} from "./commands.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -113,8 +118,14 @@ export class PreviewCLIEngine {
         mode: "manual",
         revision: 2,
         last_seen: now - 5,
-        preferred_provider: "copilot",
-        preferred_model: "claude-sonnet-4.5",
+        preferences: {
+          provider: "copilot",
+          model: "claude-sonnet-4.5",
+          revision: 2,
+          updated_by: PREVIEW_IDS.mira,
+          updated_at: now - 3600,
+          reason: "Initial preview defaults",
+        },
         status: { text: "Manual mode · Reviewing Ubuntu Linux desktop build", stale: false },
       },
       {
@@ -125,8 +136,6 @@ export class PreviewCLIEngine {
         mode: "ai",
         revision: 4,
         last_seen: now - 14,
-        preferred_provider: "copilot",
-        preferred_model: "claude-sonnet-4.5",
         status: { text: "Running latency benchmark on Fieldwork API", stale: false },
       },
       {
@@ -137,8 +146,14 @@ export class PreviewCLIEngine {
         mode: "ai",
         revision: 3,
         last_seen: now - 42,
-        preferred_provider: "codex",
-        preferred_model: "gpt-5.3-codex",
+        preferences: {
+          provider: "codex",
+          model: "gpt-5.3-codex",
+          revision: 2,
+          updated_by: PREVIEW_IDS.mira,
+          updated_at: now - 1800,
+          reason: "Assign Codex default for Ember",
+        },
         status: { text: "Waiting for verification on review checklist", stale: false },
       },
     ];
@@ -978,6 +993,19 @@ function encodeUtf8Base64(text: string): string {
         if (!found) throw { code: "not-found", message: `Agent ${q.id} not found.`, retryable: false };
         return ok(found);
       }
+      case "agentPreferences": {
+        const found = this.agents.find((a) => a.id === q.id);
+        if (!found) throw { code: "not-found", message: `Agent ${q.id} not found.`, retryable: false };
+        const prefs = asObject(found.preferences);
+        if (!prefs) {
+          return ok({
+            provider: "",
+            model: "",
+            revision: INITIAL_AGENT_PREFERENCES_REVISION,
+          });
+        }
+        return ok({ ...prefs });
+      }
       case "environment": {
         const isAtlas = q.id === PREVIEW_IDS.atlas;
         const isEmber = q.id === PREVIEW_IDS.ember;
@@ -1809,10 +1837,43 @@ function encodeUtf8Base64(text: string): string {
       case "agentPreferences": {
         const agent = this.agents.find((a) => a.id === mutation.target);
         if (!agent) throw { code: "not-found", message: "Agent not found.", retryable: false };
-        if (body.provider !== undefined) agent.preferred_provider = body.provider;
-        if (body.model !== undefined) agent.preferred_model = body.model;
-        agent.revision = (asNumber(agent.revision) ?? 1) + 1;
-        result = agent;
+        const validationError = validateAgentPreferencesMutation(mutation);
+        if (validationError) {
+          throw { code: "invalid", message: validationError, retryable: false };
+        }
+        const existingPrefs = asObject(agent.preferences);
+        const currentRev =
+          asNumber(existingPrefs?.revision) ?? INITIAL_AGENT_PREFERENCES_REVISION;
+        if (mutation.revision !== currentRev) {
+          throw {
+            code: "conflict",
+            message: "revision changed; read current state before deciding again",
+            retryable: false,
+          };
+        }
+        let nextProvider = asString(existingPrefs?.provider) ?? "";
+        let nextModel = asString(existingPrefs?.model) ?? "";
+        if (typeof body.provider === "string" && body.provider !== nextProvider) {
+          nextProvider = body.provider;
+          nextModel = "";
+        }
+        if (typeof body.model === "string") {
+          nextModel = body.model;
+        }
+        const pmErr = validateAgentPreferencesProviderModel(nextProvider, nextModel);
+        if (pmErr) {
+          throw { code: "invalid", message: pmErr, retryable: false };
+        }
+        const nextPrefs: JSONObject = {
+          provider: nextProvider,
+          model: nextModel,
+          revision: currentRev + 1,
+          updated_by: PREVIEW_IDS.mira,
+          updated_at: now,
+          reason: asString(body.reason) ?? "",
+        };
+        agent.preferences = nextPrefs;
+        result = { ...nextPrefs };
         break;
       }
       case "preferences": {

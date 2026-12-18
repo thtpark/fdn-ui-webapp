@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { JSONObject } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import { extractAgentPreferences } from "@shared/commands";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, JSONInspector, StateBadge } from "../components/Common";
 import { EnvironmentSection } from "../components/EnvironmentSection";
@@ -171,16 +172,37 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
 };
 
 const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
-  const { isFounder, manualAvailable, openEditor, navigate, snapshot } = useApp();
+  const { isFounder, manualAvailable, openEditor, navigate, snapshot, getResource, loadResource } = useApp();
   const id = asString(agent.id) ?? "";
-  const name = asString(agent.name) ?? id;
-  const rev = asNumber(agent.revision) ?? 1;
-  const statusObj = asObject(agent.status);
-  const usageObj = asObject(agent.usage);
+
+  useEffect(() => {
+    if (id) {
+      void loadResource({ kind: "agentPreferences", id });
+    }
+  }, [id, loadResource]);
+
+  const agentDetailObj = asObject(getResource({ kind: "agent", id }).value);
+  const effectiveAgent = (() => {
+    if (!agentDetailObj || asString(agentDetailObj.id) !== id) return agent;
+    const listRev = asNumber(agent.revision) ?? 0;
+    const detailRev = asNumber(agentDetailObj.revision) ?? 0;
+    const listPrefRev = asNumber(asObject(agent.preferences)?.revision) ?? 0;
+    const detailPrefRev = asNumber(asObject(agentDetailObj.preferences)?.revision) ?? 0;
+    if (detailPrefRev > listPrefRev || detailRev > listRev) {
+      return agentDetailObj;
+    }
+    return agent;
+  })();
+
+  const name = asString(effectiveAgent.name) ?? id;
+  const rev = asNumber(effectiveAgent.revision) ?? 1;
+  const statusObj = asObject(effectiveAgent.status);
+  const usageObj = asObject(effectiveAgent.usage);
   const usageTotals = asObject(usageObj?.totals) ?? usageObj;
-  const prefsObj = asObject(agent.preferences);
-  const prefProvider = asString(prefsObj?.provider) ?? asString(agent.preferred_provider);
-  const prefModel = asString(prefsObj?.model) ?? asString(agent.preferred_model);
+  const agentPrefsState = getResource({ kind: "agentPreferences", id });
+  const prefs = extractAgentPreferences(effectiveAgent, agentPrefsState.value);
+  const prefProvider = prefs.provider;
+  const prefModel = prefs.model;
   const isSelf = id === snapshot.actor?.id;
 
   return (
@@ -285,8 +307,14 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
                       openEditor({
                         kind: "agentPreferences",
                         target: id,
-                        revision: rev,
-                        initial: agent,
+                        revision: prefs.revision,
+                        initial: {
+                          provider: prefs.provider,
+                          model: prefs.model,
+                          revision: prefs.revision,
+                          preferences_loaded: prefs.loadedFromPreferences,
+                          ...(prefs.reason ? { last_reason: prefs.reason } : {}),
+                        },
                         contextTitle: name,
                       })
                     }
@@ -315,6 +343,10 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
             <div className="mono" style={{ fontWeight: 600 }}>
               {prefProvider || "Worker default"} /{" "}
               {prefModel || "Session default"}
+            </div>
+            <div className="small muted" style={{ marginTop: 4 }}>
+              Preference revision {prefs.revision}
+              {prefs.reason ? ` · Last reason: ${prefs.reason}` : ""}
             </div>
             <div className="small muted" style={{ marginTop: 6 }}>
               Only fresh authenticated model choices reported by this computer are selectable.

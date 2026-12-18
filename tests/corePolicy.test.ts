@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
+import {
+  buildGlobalArgs,
+  buildMutationArguments,
+  buildReadArguments,
+  buildTaskAssignPayload,
+  MAX_CHANGE_REASON_BYTES,
+  queryKey,
+} from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
 import { checkWritePolicy } from "../shared/writePolicy";
@@ -198,5 +205,63 @@ describe("CLI commands, policies, and entity references", () => {
     expect(entities).toHaveLength(2);
     expect(entities[0].ref.kind).toBe("agent");
     expect(entities[1].ref.kind).toBe("task");
+  });
+
+  it("builds strict typed task assign payloads and rejects legacy assignee_id or blank reasons", () => {
+    const taskId = "task_55555555555555555555555555555555";
+    const agentId = "agent_33333333333333333333333333333333";
+    const payload = buildTaskAssignPayload(` ${agentId} `, "  Reassign to Ember for follow-up  ");
+    expect(payload).toEqual({
+      kind: "assign",
+      agent_id: agentId,
+      reason: "Reassign to Ember for follow-up",
+    });
+    expect(Object.keys(payload).sort()).toEqual(["agent_id", "kind", "reason"]);
+    expect("assignee_id" in payload).toBe(false);
+
+    expect(
+      buildMutationArguments({
+        kind: "taskChange",
+        target: taskId,
+        revision: 3,
+        body: payload,
+      }),
+    ).toEqual({
+      args: ["task", "change", taskId, "--input", "-"],
+      usesStdin: true,
+    });
+
+    expect(() => buildTaskAssignPayload(agentId, "")).toThrow(/reason/i);
+    expect(() => buildTaskAssignPayload(agentId, "   \t\n  ")).toThrow(/reason/i);
+    expect(() => buildTaskAssignPayload(agentId, "bad\0reason")).toThrow(/NUL/i);
+    expect(() => buildTaskAssignPayload(agentId, "x".repeat(MAX_CHANGE_REASON_BYTES + 1))).toThrow(
+      /8192/i,
+    );
+    expect(() => buildTaskAssignPayload("", "Valid reason")).toThrow(/assignee/i);
+    expect(() => buildTaskAssignPayload("--flag", "Valid reason")).toThrow(/assignee/i);
+
+    expect(() =>
+      buildMutationArguments({
+        kind: "taskChange",
+        target: taskId,
+        body: { assignee_id: agentId },
+      }),
+    ).toThrow(/assign/i);
+
+    expect(() =>
+      buildMutationArguments({
+        kind: "taskChange",
+        target: taskId,
+        body: { kind: "assign", agent_id: agentId, reason: "   " },
+      }),
+    ).toThrow(/reason/i);
+
+    expect(() =>
+      buildMutationArguments({
+        kind: "taskChange",
+        target: taskId,
+        body: { kind: "assign", agent_id: agentId, reason: "Valid reason", extra_field: true },
+      }),
+    ).toThrow(/extra_field/i);
   });
 });

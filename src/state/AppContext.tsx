@@ -88,6 +88,11 @@ export interface AppContextValue {
   deleteTaskFilter: (id: string) => Promise<void>;
   roomFilter: "all" | "direct" | "group" | "project";
   setRoomFilter: (f: "all" | "direct" | "group" | "project") => void;
+  publicationKindFilter: "" | "diary" | "skill" | "idea";
+  setPublicationKindFilter: (f: "" | "diary" | "skill" | "idea") => void;
+  publicationIncludeArchived: boolean;
+  setPublicationIncludeArchived: (v: boolean) => void;
+  activePublicationsQuery: ReadQuery;
   usageAgentId: string;
   setUsageAgentId: (id: string) => void;
   diagnosticsAgentId: string;
@@ -207,6 +212,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [taskFilters, setTaskFilters] = useState<TaskFilters>(DEFAULT_TASK_FILTERS);
   const [savedFilters, setSavedFilters] = useState<SavedTaskFilter[]>([]);
   const [roomFilter, setRoomFilter] = useState<"all" | "direct" | "group" | "project">("all");
+  const [publicationKindFilter, setPublicationKindFilter] = useState<"" | "diary" | "skill" | "idea">("");
+  const [publicationIncludeArchived, setPublicationIncludeArchived] = useState(false);
   const [usageAgentId, setUsageAgentId] = useState<string>("");
   const [diagnosticsAgentId, setDiagnosticsAgentId] = useState<string>("");
 
@@ -332,6 +339,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
+  const activePublicationsQuery = useMemo<ReadQuery>(
+    () => ({
+      kind: "publications",
+      publication_kind: publicationKindFilter || undefined,
+      archived: publicationIncludeArchived || undefined,
+    }),
+    [publicationKindFilter, publicationIncludeArchived],
+  );
+  const activePublicationsQueryRef = useRef<ReadQuery>(activePublicationsQuery);
+  activePublicationsQueryRef.current = activePublicationsQuery;
+
   const activeSubscriptions = useMemo<ReadQuery[]>(() => {
     const list: ReadQuery[] = [
       { kind: "status" },
@@ -346,6 +364,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       { kind: "work" },
       { kind: "inbox", limit: 50 },
     ];
+    if (queryKey(activePublicationsQuery) !== queryKey({ kind: "publications" })) {
+      list.push(activePublicationsQuery);
+    }
     if (selectedRoomId) {
       list.push({ kind: "room", id: selectedRoomId });
       list.push({ kind: "roomMessages", id: selectedRoomId });
@@ -365,7 +386,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       list.push({ kind: "file", id: selectedFileId });
     }
     return list;
-  }, [selectedRoomId, selectedTaskId, selectedAgentId, selectedProjectId, selectedFileId]);
+  }, [activePublicationsQuery, selectedRoomId, selectedTaskId, selectedAgentId, selectedProjectId, selectedFileId]);
 
   const activeSubscriptionsRef = useRef<ReadQuery[]>(activeSubscriptions);
   activeSubscriptionsRef.current = activeSubscriptions;
@@ -659,6 +680,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           void loadResource({ kind: "room", id: roomId });
           void loadResource({ kind: "roomMessages", id: roomId });
         }
+        if (currentRouteRef.current.section === "publications") {
+          void loadResource(activePublicationsQueryRef.current);
+        }
       },
     );
   }, [navigate, loadResource]);
@@ -674,6 +698,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (roomId) {
         void loadResource({ kind: "room", id: roomId });
         void loadResource({ kind: "roomMessages", id: roomId });
+      }
+      if (currentRouteRef.current.section === "publications") {
+        void loadResource(activePublicationsQueryRef.current);
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
@@ -838,6 +865,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     deleteTaskFilter,
     roomFilter,
     setRoomFilter,
+    publicationKindFilter,
+    setPublicationKindFilter,
+    publicationIncludeArchived,
+    setPublicationIncludeArchived,
+    activePublicationsQuery,
     usageAgentId,
     setUsageAgentId,
     diagnosticsAgentId,

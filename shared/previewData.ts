@@ -8,6 +8,7 @@ import type {
 } from "./types.js";
 import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
 import { queryKey } from "./commands.js";
+import { canEditPublication, isPublicationCreator } from "./publicationPolicy.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -49,6 +50,7 @@ export class PreviewCLIEngine {
   private mentions: JSONObject[] = [];
   private files: JSONObject[] = [];
   private publications: JSONObject[] = [];
+  private publicationVersions: Record<string, JSONObject[]> = {};
   private notes: Record<string, JSONObject> = {};
   private noteHistories: Record<string, JSONObject[]> = {};
   private knowledge: JSONObject[] = [];
@@ -561,65 +563,62 @@ function encodeUtf8Base64(text: string): string {
       },
     ];
 
-    this.publications = [
-      {
-        id: PREVIEW_IDS.pub1,
-        kind: "diary",
-        title: "Fieldwork Onboarding Diary",
-        scope: "project",
-        target_id: PREVIEW_IDS.project,
-        body: "### Summary\n\nWe streamlined the onboarding flow and kept private local storage isolated per identity binding.\n\n- Zero automatic connections on launch\n- Explicit preview banner",
-        creator_id: PREVIEW_IDS.mira,
-        updater_id: PREVIEW_IDS.atlas,
-        allow_project_delegates: true,
-        archived: false,
-        revision: 2,
-        latest_version_id: PREVIEW_IDS.pubVer1,
-        created_at: now - 86400 * 2,
-        updated_at: now - 1500,
-        versions: [
-          {
-            id: PREVIEW_IDS.pubVer1,
-            revision: 2,
-            author_id: PREVIEW_IDS.atlas,
-            created_at: now - 1500,
-            summary: "Added localhost-only verification notes.",
-          },
-          {
-            id: makeHexId("pubver", 1),
-            revision: 1,
-            author_id: PREVIEW_IDS.mira,
-            created_at: now - 86400 * 2,
-            summary: "Initial diary entry.",
-          },
-        ],
-      },
-      {
-        id: PREVIEW_IDS.pub2,
-        kind: "skill",
-        title: "Safe Release & Verification Checklist",
-        scope: "company",
-        target_id: "",
-        body: "### Principle\n\nVerify checksums, keep old binaries until the replacement boots cleanly, and never rotate keys automatically.",
-        creator_id: PREVIEW_IDS.mira,
-        updater_id: PREVIEW_IDS.mira,
-        allow_project_delegates: false,
-        archived: false,
-        revision: 1,
-        latest_version_id: makeHexId("pubver", 2),
-        created_at: now - 86400 * 5,
-        updated_at: now - 86400 * 5,
-        versions: [
-          {
-            id: makeHexId("pubver", 2),
-            revision: 1,
-            author_id: PREVIEW_IDS.mira,
-            created_at: now - 86400 * 5,
-            summary: "Published baseline release skill.",
-          },
-        ],
-      },
-    ];
+    const pub1V1: JSONObject = {
+      id: PREVIEW_IDS.pub1,
+      version_id: makeHexId("pubver", 1),
+      kind: "diary",
+      scope: "project",
+      target_id: PREVIEW_IDS.project,
+      title: "Fieldwork Onboarding Diary",
+      body: "### Summary\n\nInitial onboarding diary capturing the local-only connection setup.",
+      attachments: [],
+      sha256: "preview_sha256_pub1_v1",
+      created_by: PREVIEW_IDS.mira,
+      created_at: now - 86400 * 2,
+      updated_by: PREVIEW_IDS.mira,
+      updated_at: now - 86400 * 2,
+      revision: 1,
+      archived: false,
+      allow_project_edits: true,
+    };
+    const pub1V2: JSONObject = {
+      ...pub1V1,
+      version_id: PREVIEW_IDS.pubVer1,
+      body: "### Summary\n\nWe streamlined the onboarding flow and kept private local storage isolated per identity binding.\n\n- Zero automatic connections on launch\n- Explicit preview banner",
+      sha256: "preview_sha256_pub1_v2",
+      updated_by: PREVIEW_IDS.atlas,
+      updated_at: now - 1500,
+      revision: 2,
+    };
+    const pub2V1: JSONObject = {
+      id: PREVIEW_IDS.pub2,
+      version_id: makeHexId("pubver", 2),
+      kind: "skill",
+      scope: "company",
+      target_id: "",
+      title: "Safe Release & Verification Checklist",
+      body: "### Principle\n\nVerify checksums, keep old binaries until the replacement boots cleanly, and never rotate keys automatically.",
+      attachments: [],
+      sha256: "preview_sha256_pub2_v1",
+      created_by: PREVIEW_IDS.mira,
+      created_at: now - 86400 * 5,
+      updated_by: PREVIEW_IDS.mira,
+      updated_at: now - 86400 * 5,
+      revision: 1,
+      archived: false,
+      allow_project_edits: false,
+    };
+
+    this.publications = [pub1V2, pub2V1];
+    this.publicationVersions = {
+      [PREVIEW_IDS.pub1]: [
+        { id: PREVIEW_IDS.pubVer1, publication_id: PREVIEW_IDS.pub1, publication: { ...pub1V2 } },
+        { id: makeHexId("pubver", 1), publication_id: PREVIEW_IDS.pub1, publication: { ...pub1V1 } },
+      ],
+      [PREVIEW_IDS.pub2]: [
+        { id: makeHexId("pubver", 2), publication_id: PREVIEW_IDS.pub2, publication: { ...pub2V1 } },
+      ],
+    };
 
     this.notes = {
       company: {
@@ -1353,7 +1352,9 @@ function encodeUtf8Base64(text: string): string {
       case "publications": {
         let list = this.publications.filter((p) => (q.archived ? true : !asBool(p.archived)));
         if (q.publication_kind) list = list.filter((p) => p.kind === q.publication_kind);
-        return ok({ items: list, next_cursor: null });
+        if (q.scope) list = list.filter((p) => p.scope === q.scope);
+        if (q.id) list = list.filter((p) => p.target_id === q.id);
+        return ok({ items: list, next_cursor: "" });
       }
       case "publication": {
         const found = this.publications.find((p) => p.id === q.id);
@@ -1362,7 +1363,22 @@ function encodeUtf8Base64(text: string): string {
       }
       case "publicationVersions": {
         const found = this.publications.find((p) => p.id === q.id);
-        return ok({ items: (found?.versions as JSONValue[]) ?? [], next_cursor: null });
+        if (!found) throw { code: "not-found", message: `Publication ${q.id} not found.`, retryable: false };
+        return ok({
+          items: this.publicationVersions[asString(found.id) ?? ""] ?? [],
+          next_cursor: "",
+        });
+      }
+      case "publicationVersion": {
+        for (const list of Object.values(this.publicationVersions)) {
+          const found = list.find((v) => v.id === q.id);
+          if (found) return ok(found);
+        }
+        throw {
+          code: "not-found",
+          message: `Publication version ${q.id} not found.`,
+          retryable: false,
+        };
       }
       case "workspaces":
         return ok({ items: this.workspaces });
@@ -1910,26 +1926,37 @@ function encodeUtf8Base64(text: string): string {
       case "publicationCreate": {
         const id = makeHexId("pub", 85000 + this.seq++);
         const verId = makeHexId("pubver", 85000 + this.seq++);
+        const pubScope = asString(body.scope) || "company";
+        const allowProjectEdits = asBool(body.allow_project_edits) ?? false;
+        if (allowProjectEdits && pubScope !== "project") {
+          throw {
+            code: "invalid",
+            message: "delegated editing is limited to an explicit project scope",
+            retryable: false,
+          };
+        }
         const pub: JSONObject = {
           id,
+          version_id: verId,
           kind: asString(body.kind) || "diary",
-          title: asString(body.title) || "Untitled Publication",
-          scope: asString(body.scope) || "company",
+          scope: pubScope,
           target_id: asString(body.target_id) || "",
+          title: asString(body.title) || "Untitled Publication",
           body: asString(body.body) || "",
-          creator_id: PREVIEW_IDS.mira,
-          updater_id: PREVIEW_IDS.mira,
-          allow_project_delegates: asBool(body.allow_project_delegates) ?? false,
-          archived: false,
-          revision: 1,
-          latest_version_id: verId,
+          attachments: [],
+          sha256: `preview_sha256_create_${this.seq}`,
+          created_by: PREVIEW_IDS.mira,
           created_at: now,
+          updated_by: PREVIEW_IDS.mira,
           updated_at: now,
-          versions: [
-            { id: verId, revision: 1, author_id: PREVIEW_IDS.mira, created_at: now, summary: "Initial version." },
-          ],
+          revision: 1,
+          archived: false,
+          allow_project_edits: allowProjectEdits,
         };
         this.publications.unshift(pub);
+        this.publicationVersions[id] = [
+          { id: verId, publication_id: id, publication: { ...pub } },
+        ];
         result = pub;
         break;
       }
@@ -1937,24 +1964,102 @@ function encodeUtf8Base64(text: string): string {
         const idx = this.publications.findIndex((p) => p.id === mutation.target);
         if (idx === -1) throw { code: "not-found", message: "Publication not found.", retryable: false };
         const prev = this.publications[idx];
-        const nextRev = (asNumber(prev.revision) ?? 1) + 1;
+        const actorId = PREVIEW_IDS.mira;
+        if (!canEditPublication(actorId, prev, this.projects)) {
+          throw {
+            code: "permission-denied",
+            message:
+              "only the creator or an explicitly permitted current delegate of this publication's project may edit or archive it",
+            retryable: false,
+          };
+        }
+        const currentRev = asNumber(prev.revision) ?? 1;
+        if (mutation.revision === undefined || mutation.revision < 1) {
+          throw { code: "invalid", message: "expected_revision is required", retryable: false };
+        }
+        if (mutation.revision !== currentRev) {
+          throw {
+            code: "conflict",
+            message: "revision changed; read current state before deciding again",
+            retryable: false,
+          };
+        }
+        const changeReason = (asString(body.reason) ?? "").trim();
+        if (!changeReason) {
+          throw {
+            code: "invalid",
+            message: "publication change reason is required",
+            retryable: false,
+          };
+        }
+        if (
+          body.title === undefined &&
+          body.body === undefined &&
+          body.attachment_ids === undefined &&
+          body.archived === undefined &&
+          body.allow_project_edits === undefined
+        ) {
+          throw {
+            code: "invalid",
+            message: "publication change requires an editable field",
+            retryable: false,
+          };
+        }
+        let nextAllowProjectEdits = asBool(prev.allow_project_edits) ?? false;
+        if (body.allow_project_edits !== undefined) {
+          if (!isPublicationCreator(actorId, prev)) {
+            throw {
+              code: "permission-denied",
+              message: "only the creator may change delegated editing permission",
+              retryable: false,
+            };
+          }
+          nextAllowProjectEdits = asBool(body.allow_project_edits) ?? false;
+          if (nextAllowProjectEdits && asString(prev.scope) !== "project") {
+            throw {
+              code: "invalid",
+              message: "delegated editing is limited to an explicit project scope",
+              retryable: false,
+            };
+          }
+        }
+        const nextTitle =
+          body.title !== undefined ? asString(body.title) ?? "" : asString(prev.title) ?? "";
+        if (!nextTitle.trim()) {
+          throw { code: "invalid", message: "publication title is required", retryable: false };
+        }
+        const nextBody =
+          body.body !== undefined ? asString(body.body) ?? "" : asString(prev.body) ?? "";
+        const attachments = asArray(prev.attachments) ?? [];
+        if (attachments.length === 0 && !nextBody.trim()) {
+          throw {
+            code: "invalid",
+            message: "publication Markdown is required",
+            retryable: false,
+          };
+        }
+        const nextRev = currentRev + 1;
         const verId = makeHexId("pubver", 86000 + this.seq++);
-        const versions = [
-          { id: verId, revision: nextRev, author_id: PREVIEW_IDS.mira, created_at: now, summary: asString(body.reason) || "Updated publication." },
-          ...((asArray(prev.versions) as JSONObject[]) ?? []),
-        ];
-        this.publications[idx] = {
+        const nextPub: JSONObject = {
           ...prev,
-          title: asString(body.title) ?? prev.title,
-          body: asString(body.body) ?? prev.body,
-          archived: body.archived !== undefined ? asBool(body.archived) ?? false : prev.archived,
+          version_id: verId,
+          title: nextTitle,
+          body: nextBody,
+          archived:
+            body.archived !== undefined ? asBool(body.archived) ?? false : asBool(prev.archived) ?? false,
+          allow_project_edits: nextAllowProjectEdits,
           revision: nextRev,
-          latest_version_id: verId,
-          updater_id: PREVIEW_IDS.mira,
+          updated_by: actorId,
           updated_at: now,
-          versions,
+          sha256: `preview_sha256_${nextRev}_${this.seq}`,
         };
-        result = this.publications[idx];
+        const pubId = asString(prev.id) ?? "";
+        this.publications[idx] = nextPub;
+        this.publicationVersions[pubId] = [
+          { id: verId, publication_id: pubId, publication: { ...nextPub } },
+          ...(this.publicationVersions[pubId] ?? []),
+        ];
+        result = nextPub;
         break;
       }
       case "assistanceGrant": {

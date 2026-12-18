@@ -359,21 +359,30 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           },
           refresh: [{ kind: "projects" }, { kind: "project", id: t }],
         };
-      case "noteEdit":
+      case "noteEdit": {
+        const noteScope = asString(init.scope) ?? scope;
+        const noteTarget =
+          noteScope === "company" ? "" : (asString(init.target_id) ?? t).trim();
+        const noteBody: Record<string, string> = {
+          scope: noteScope,
+          content: body,
+        };
+        if (noteScope !== "company") {
+          noteBody.target_id = noteTarget;
+        }
+        const refreshId = noteScope === "company" ? undefined : noteTarget;
         return {
           mutation: {
             kind: "noteSet",
             revision: request.revision,
-            body: {
-              scope: asString(init.scope) ?? scope,
-              target_id: asString(init.target_id) ?? t,
-              content: body,
-            },
+            body: noteBody,
           },
           refresh: [
-            { kind: "note", scope: asString(init.scope) ?? scope, id: asString(init.target_id) ?? t },
+            { kind: "note", scope: noteScope, id: refreshId },
+            { kind: "noteHistory", scope: noteScope, id: refreshId },
           ],
         };
+      }
       case "knowledgeEdit":
         return {
           mutation: {
@@ -509,6 +518,15 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
   const handleSubmit = async (bypassEmptyNote = false) => {
     setError(null);
+    if (request.kind === "noteEdit") {
+      const noteScope = asString(init.scope) ?? scope;
+      const noteTarget =
+        noteScope === "company" ? "" : (asString(init.target_id) ?? request.target ?? "").trim();
+      if (noteScope !== "company" && !noteTarget) {
+        setError(`Select a ${noteScope} before publishing shared notes.`);
+        return;
+      }
+    }
     if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
       setConfirmClearNote(true);
       return;
@@ -555,6 +573,24 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             <ErrorNotice message="Publishing requires connected Manual mode. Switch to Manual mode in Agent details first." />
           )}
           {error && <ErrorNotice message={error} />}
+          {request.kind === "noteEdit" && (
+            <div className="small muted" data-testid="note-edit-target">
+              Target:{" "}
+              <strong>
+                {request.contextTitle ||
+                  ((asString(init.scope) ?? scope) === "company"
+                    ? "Company Note"
+                    : `${asString(init.scope) ?? scope}: ${(asString(init.target_id) ?? request.target ?? "").trim()}`)}
+              </strong>
+              {(asString(init.scope) ?? scope) !== "company" &&
+                (asString(init.target_id) ?? request.target) && (
+                  <span className="mono">
+                    {" "}
+                    ({(asString(init.target_id) ?? request.target ?? "").trim()})
+                  </span>
+                )}
+            </div>
+          )}
 
           {["taskCreate", "taskEdit", "projectCreate", "projectEdit", "knowledgeEdit", "publicationCreate", "publicationEdit", "workspaceBind"].includes(request.kind) && (
             <div className="field-group">

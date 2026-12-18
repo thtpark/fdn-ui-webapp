@@ -1,4 +1,5 @@
 import type {
+  CLIFailure,
   CLIResponse,
   JSONObject,
   JSONValue,
@@ -640,6 +641,15 @@ function encodeUtf8Base64(text: string): string {
         updated_by: PREVIEW_IDS.atlas,
         updated_at: now - 3600,
       },
+      [`project:${PREVIEW_IDS.foundationProject}`]: {
+        scope: "project",
+        target_id: PREVIEW_IDS.foundationProject,
+        content:
+          "## Foundation Project Notes\n\nTrack platform reliability, packaging checks, and release verification.",
+        revision: 1,
+        updated_by: PREVIEW_IDS.mira,
+        updated_at: now - 5400,
+      },
       [`agent:${PREVIEW_IDS.mira}`]: {
         scope: "agent",
         target_id: PREVIEW_IDS.mira,
@@ -648,11 +658,31 @@ function encodeUtf8Base64(text: string): string {
         updated_by: PREVIEW_IDS.mira,
         updated_at: now - 14400,
       },
+      [`agent:${PREVIEW_IDS.atlas}`]: {
+        scope: "agent",
+        target_id: PREVIEW_IDS.atlas,
+        content: "## Atlas's Public Agent Note\n\nHandling verification runs and checklist reviews.",
+        revision: 1,
+        updated_by: PREVIEW_IDS.atlas,
+        updated_at: now - 10800,
+      },
     };
     this.noteHistories = {
       company: [
         { revision: 3, updated_by: PREVIEW_IDS.mira, updated_at: now - 7200, summary: "Added destructive confirmation reminder." },
         { revision: 2, updated_by: PREVIEW_IDS.mira, updated_at: now - 86400, summary: "Clarified autonomy principles." },
+      ],
+      [`project:${PREVIEW_IDS.project}`]: [
+        { revision: 2, updated_by: PREVIEW_IDS.atlas, updated_at: now - 3600, summary: "Added deterministic preview guidance for Fieldwork." },
+      ],
+      [`project:${PREVIEW_IDS.foundationProject}`]: [
+        { revision: 1, updated_by: PREVIEW_IDS.mira, updated_at: now - 5400, summary: "Initial Foundation project notes." },
+      ],
+      [`agent:${PREVIEW_IDS.mira}`]: [
+        { revision: 1, updated_by: PREVIEW_IDS.mira, updated_at: now - 14400, summary: "Recorded Mira verification mode." },
+      ],
+      [`agent:${PREVIEW_IDS.atlas}`]: [
+        { revision: 1, updated_by: PREVIEW_IDS.atlas, updated_at: now - 10800, summary: "Recorded Atlas verification responsibilities." },
       ],
     };
 
@@ -1751,7 +1781,14 @@ function encodeUtf8Base64(text: string): string {
       }
       case "noteSet": {
         const scope = asString(body.scope) || "company";
-        const targetId = asString(body.target_id) || "";
+        const targetId = scope === "company" ? "" : (asString(body.target_id) || "").trim();
+        if (scope !== "company" && !targetId) {
+          throw {
+            code: "invalid",
+            message: `Notes scope '${scope}' requires a target_id.`,
+            retryable: false,
+          } satisfies CLIFailure;
+        }
         const key = scope === "company" ? "company" : `${scope}:${targetId}`;
         const prevRev = asNumber(this.notes[key]?.revision) ?? 0;
         const note: JSONObject = {

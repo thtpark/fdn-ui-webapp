@@ -1,6 +1,7 @@
 import React from "react";
 import { KeyRound, Monitor, Stethoscope, Terminal, X } from "lucide-react";
 import type { HumanHelpRequest } from "@shared/types";
+import { createVncOperationId } from "@shared/vncInputState";
 import { useApp } from "../state/AppContext";
 
 export const HumanHelpModal: React.FC<{ request: HumanHelpRequest }> = ({ request }) => {
@@ -13,7 +14,7 @@ export const HumanHelpModal: React.FC<{ request: HumanHelpRequest }> = ({ reques
       subtitle: "Protected 5-minute Founder session · Credentials stay out of transcripts",
       mode: mode === "vnc" ? "vnc" : "pty",
       command: ["share", "open", request.agentId, "--mode", mode],
-      operationId: `ui_share_${Date.now()}`,
+      operationId: createVncOperationId("ui_share"),
       targetAgentId: request.agentId,
       targetAgentName: request.agentName,
       sessionPurpose: "sharing",

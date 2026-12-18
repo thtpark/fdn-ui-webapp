@@ -26,13 +26,31 @@ export interface VncInputAction {
 
 export interface VncRequestContext {
   isVnc: boolean;
-  commandKind: "sharing" | "assistance" | "other";
+  commandKind: "sharing" | "assistance" | "session" | "other";
   operationId?: string;
   targetAgentId?: string;
   sessionId?: string;
   grantId?: string;
   sessionPurpose: "sharing" | "authentication" | "terminal" | "unknown";
   explicitProtected: boolean;
+  bindingConflict?: string;
+}
+
+export type VncSessionBindingSource = "explicit_session" | "operation_status" | "unbound";
+
+let vncOperationSeq = 0;
+
+export function createVncOperationId(prefix = "ui_share"): string {
+  const safePrefix = prefix.replace(/[^A-Za-z0-9._-]/g, "_") || "ui_share";
+  const webCrypto = typeof globalThis !== "undefined" ? globalThis.crypto : undefined;
+  if (webCrypto && typeof webCrypto.randomUUID === "function") {
+    return `${safePrefix}_${webCrypto.randomUUID().replace(/-/g, "")}`;
+  }
+  vncOperationSeq += 1;
+  const rand = Math.floor(Math.random() * 0xffffffff)
+    .toString(16)
+    .padStart(8, "0");
+  return `${safePrefix}_${Date.now()}_${vncOperationSeq}_${rand}`;
 }
 
 export interface VncInputDerivedState {
@@ -58,6 +76,8 @@ export interface DeriveVncInputStateInput {
   preview: boolean;
   connectionState: VncConnectionState;
   exitedCode?: number | null;
+  bindingConfirmed?: boolean;
+  bindingError?: string | null;
   session: JSONObject | null;
   sessionObservedAtMs?: number;
   sessionError?: string | null;
@@ -113,9 +133,10 @@ export function parseVncRequestContext(request: ProtectedTerminalRequest): VncRe
   const leaf = args[idx + 1];
   const rest = args.slice(idx + 2);
 
-  let commandKind: "sharing" | "assistance" | "other" = "other";
+  let commandKind: "sharing" | "assistance" | "session" | "other" = "other";
   let cmdTargetAgentId: string | undefined;
   let cmdGrantId: string | undefined;
+  let cmdSessionId: string | undefined;
 
   if (group === "share" && (leaf === "open" || leaf === "request")) {
     commandKind = "sharing";
@@ -145,6 +166,25 @@ export function parseVncRequestContext(request: ProtectedTerminalRequest): VncRe
         cmdGrantId = tok;
       }
     }
+  } else if (group === "session" && leaf === "open") {
+    commandKind = "session";
+    for (let i = 0; i < rest.length; i++) {
+      const tok = rest[i];
+      if (tok.startsWith("--")) {
+        if (!tok.includes("=") && i + 1 < rest.length && !rest[i + 1].startsWith("-")) {
+          i += 1;
+        }
+      } else if (!cmdSessionId) {
+        cmdSessionId = tok;
+      }
+    }
+  }
+
+  let bindingConflict: string | undefined;
+  if (request.sessionId && cmdSessionId && request.sessionId !== cmdSessionId) {
+    bindingConflict = `Conflicting session IDs in launch request (${request.sessionId} vs ${cmdSessionId}).`;
+  } else if (request.operationId && cmdOperationId && request.operationId !== cmdOperationId) {
+    bindingConflict = `Conflicting open operation IDs in launch request (${request.operationId} vs ${cmdOperationId}).`;
   }
 
   const sessionPurpose: "sharing" | "authentication" | "terminal" | "unknown" =
@@ -165,10 +205,11 @@ export function parseVncRequestContext(request: ProtectedTerminalRequest): VncRe
     commandKind,
     operationId: request.operationId ?? cmdOperationId,
     targetAgentId: request.targetAgentId ?? cmdTargetAgentId,
-    sessionId: request.sessionId,
+    sessionId: request.sessionId ?? cmdSessionId,
     grantId: request.grantId ?? cmdGrantId,
     sessionPurpose,
     explicitProtected,
+    bindingConflict,
   };
 }
 
@@ -192,6 +233,29 @@ export function isSessionRecordExpired(
   return expiresAt <= Math.floor(nowMs / 1000);
 }
 
+export function isMatchingOperationSession(
+  record: JSONObject | null | undefined,
+  context: VncRequestContext,
+): boolean {
+  if (!record) return false;
+  const id = asString(record.id);
+  if (!id) return false;
+  const purpose = asString(record.purpose) ?? "";
+  if (purpose === "sharing-input") return false;
+  if (context.commandKind === "sharing" && purpose && purpose !== "sharing") {
+    return false;
+  }
+  if (context.targetAgentId) {
+    const recordTarget = asString(record.target_id);
+    if (recordTarget && recordTarget !== context.targetAgentId) return false;
+  }
+  if (context.grantId) {
+    const recordGrant = asString(record.grant_id);
+    if (recordGrant && recordGrant !== context.grantId) return false;
+  }
+  return true;
+}
+
 export function pickFresherSessionRecord(
   direct: JSONObject | null | undefined,
   listed: JSONObject | null | undefined,
@@ -199,6 +263,12 @@ export function pickFresherSessionRecord(
   if (!direct && !listed) return null;
   if (!direct) return listed ?? null;
   if (!listed) return direct;
+
+  const directId = asString(direct.id);
+  const listedId = asString(listed.id);
+  if (directId && listedId && directId !== listedId) {
+    return direct;
+  }
 
   const directRev = asNumber(direct.revision) ?? 0;
   const listedRev = asNumber(listed.revision) ?? 0;
@@ -225,7 +295,12 @@ export interface ResolveVncSessionParams {
   context: VncRequestContext;
   actorId?: string;
   isFounder?: boolean;
-  pinnedSessionId?: string;
+  /** Session ID previously confirmed via operationStatus for this exact launch operation. */
+  boundOperationSessionId?: string;
+  /** Direct response from sharingStatus / assistanceStatus for context.operationId. */
+  operationSession?: JSONObject | null;
+  operationSessionObservedAtMs?: number;
+  /** Direct response from `session show <id>` for the bound session ID. */
   directSession?: JSONObject | null;
   directSessionObservedAtMs?: number;
   trackedLeaseId?: string;
@@ -238,6 +313,9 @@ export interface ResolveVncSessionParams {
 }
 
 export interface ResolvedVncSessionPair {
+  bindingConfirmed: boolean;
+  bindingSource: VncSessionBindingSource;
+  bindingMismatch?: string;
   session: JSONObject | null;
   sessionId?: string;
   sessionObservedAtMs?: number;
@@ -265,9 +343,9 @@ function pickFresherTimestamped(
 export function resolveVncSessionAndLease(params: ResolveVncSessionParams): ResolvedVncSessionPair {
   const {
     context,
-    actorId,
-    isFounder,
-    pinnedSessionId,
+    boundOperationSessionId,
+    operationSession,
+    operationSessionObservedAtMs,
     directSession,
     directSessionObservedAtMs,
     trackedLeaseId,
@@ -278,6 +356,16 @@ export function resolveVncSessionAndLease(params: ResolveVncSessionParams): Reso
     sharingSessionsList,
     sharingSessionsListObservedAtMs,
   } = params;
+
+  if (context.bindingConflict) {
+    return {
+      bindingConfirmed: false,
+      bindingSource: "unbound",
+      bindingMismatch: context.bindingConflict,
+      session: null,
+      lease: null,
+    };
+  }
 
   const byId = new Map<string, TimestampedSession>();
   const addEntry = (item: JSONObject, observedAtMs?: number) => {
@@ -291,108 +379,133 @@ export function resolveVncSessionAndLease(params: ResolveVncSessionParams): Reso
   for (const item of sessionsList) addEntry(item, sessionsListObservedAtMs);
   for (const item of sharingSessionsList) addEntry(item, sharingSessionsListObservedAtMs);
 
-  const targetSessionId = context.sessionId ?? pinnedSessionId;
-  let pickedSession: TimestampedSession | null = null;
+  let boundSessionId: string | undefined;
+  let bindingSource: VncSessionBindingSource = "unbound";
 
-  if (targetSessionId) {
-    const fromDirect =
-      directSession && asString(directSession.id) === targetSessionId
-        ? { record: directSession, observedAtMs: directSessionObservedAtMs }
-        : null;
-    const fromList = byId.get(targetSessionId) ?? null;
-    pickedSession = pickFresherTimestamped(fromDirect, fromList);
-  } else if (directSession && asString(directSession.id)) {
-    const directId = asString(directSession.id)!;
-    pickedSession = pickFresherTimestamped(
-      { record: directSession, observedAtMs: directSessionObservedAtMs },
-      byId.get(directId) ?? null,
-    );
-  } else {
-    const candidates = Array.from(byId.values()).filter(({ record: s }) => {
-      if (asString(s.mode) !== "vnc") return false;
-      const purpose = asString(s.purpose) ?? "";
-      if (purpose === "sharing-input") return false;
-      const state = asString(s.state) ?? "";
-      if (TERMINAL_SESSION_STATES.has(state)) return false;
-
-      if (context.commandKind === "assistance" || context.sessionPurpose === "authentication") {
-        if (purpose !== "authentication" && purpose !== "terminal") return false;
-        if (context.grantId && asString(s.grant_id) !== context.grantId) return false;
-      } else {
-        if (purpose !== "sharing") return false;
-        if (context.grantId) {
-          if (asString(s.grant_id) !== context.grantId) return false;
-        } else if (isFounder) {
-          if (asString(s.grant_id)) return false;
-        }
+  // Bind ONLY to an explicit session ID or the exact open operation's confirmed session.
+  // Never guess or fall back to another same-target session from session lists.
+  if (context.sessionId) {
+    boundSessionId = context.sessionId;
+    bindingSource = "explicit_session";
+  } else if (context.operationId) {
+    const rawOpId = asString(operationSession?.id);
+    if (operationSession && rawOpId) {
+      if (!isMatchingOperationSession(operationSession, context)) {
+        return {
+          bindingConfirmed: false,
+          bindingSource: "unbound",
+          bindingMismatch:
+            "Open operation returned a session that does not match this viewer's target or scope.",
+          session: null,
+          lease: null,
+        };
       }
-
-      if (context.targetAgentId && asString(s.target_id) !== context.targetAgentId) return false;
-      if (actorId && asString(s.requester_id) && asString(s.requester_id) !== actorId) return false;
-      return true;
-    });
-
-    candidates.sort((aEntry, bEntry) => {
-      const a = aEntry.record;
-      const b = bEntry.record;
-      const aOpen = asBool(a.open_requested) ? 1 : 0;
-      const bOpen = asBool(b.open_requested) ? 1 : 0;
-      if (aOpen !== bOpen) return bOpen - aOpen;
-      const aCreated = asNumber(a.created_at) ?? 0;
-      const bCreated = asNumber(b.created_at) ?? 0;
-      if (aCreated !== bCreated) return bCreated - aCreated;
-      const aRev = asNumber(a.revision) ?? 0;
-      const bRev = asNumber(b.revision) ?? 0;
-      if (aRev !== bRev) return bRev - aRev;
-      return (asString(a.id) ?? "").localeCompare(asString(b.id) ?? "");
-    });
-
-    pickedSession = candidates[0] ?? null;
+      boundSessionId = rawOpId;
+      bindingSource = "operation_status";
+    } else if (boundOperationSessionId) {
+      boundSessionId = boundOperationSessionId;
+      bindingSource = "operation_status";
+    }
   }
 
-  const session = pickedSession?.record ?? null;
-  const resolvedSessionId = asString(session?.id) ?? targetSessionId;
-  const currentLeaseId = asString(session?.input_lease_id) || undefined;
+  if (!boundSessionId) {
+    return {
+      bindingConfirmed: false,
+      bindingSource: "unbound",
+      session: null,
+      lease: null,
+    };
+  }
 
+  const fromOp =
+    operationSession &&
+    asString(operationSession.id) === boundSessionId &&
+    isMatchingOperationSession(operationSession, context)
+      ? { record: operationSession, observedAtMs: operationSessionObservedAtMs }
+      : null;
+  const fromDirect =
+    directSession && asString(directSession.id) === boundSessionId
+      ? { record: directSession, observedAtMs: directSessionObservedAtMs }
+      : null;
+  const fromList = byId.get(boundSessionId) ?? null;
+  const pickedSession = pickFresherTimestamped(
+    pickFresherTimestamped(fromDirect, fromOp),
+    fromList,
+  );
+
+  const session = pickedSession?.record ?? null;
+  if (!session) {
+    return {
+      bindingConfirmed: true,
+      bindingSource,
+      session: null,
+      sessionId: boundSessionId,
+      lease: null,
+    };
+  }
+
+  const currentLeaseId = asString(session.input_lease_id) || undefined;
   let pickedLease: TimestampedSession | null = null;
   let resolvedLeaseId = currentLeaseId;
 
   if (currentLeaseId) {
-    const fromDirect =
+    const fromDirectLease =
       directLease && asString(directLease.id) === currentLeaseId
         ? { record: directLease, observedAtMs: directLeaseObservedAtMs }
         : null;
-    const fromList = byId.get(currentLeaseId) ?? null;
-    pickedLease = pickFresherTimestamped(fromDirect, fromList);
-  } else if (resolvedSessionId) {
-    const linked = Array.from(byId.values()).find(
+    const fromListLease = byId.get(currentLeaseId) ?? null;
+    pickedLease = pickFresherTimestamped(fromDirectLease, fromListLease);
+  } else {
+    const linkedCandidates = Array.from(byId.values()).filter(
       ({ record: s }) =>
         asString(s.purpose) === "sharing-input" &&
-        asString(s.parent_session_id) === resolvedSessionId &&
+        asString(s.parent_session_id) === boundSessionId &&
         !TERMINAL_SESSION_STATES.has(asString(s.state) ?? ""),
     );
+    linkedCandidates.sort((aEntry, bEntry) => {
+      const aCreated = asNumber(aEntry.record.created_at) ?? 0;
+      const bCreated = asNumber(bEntry.record.created_at) ?? 0;
+      if (aCreated !== bCreated) return bCreated - aCreated;
+      const aRev = asNumber(aEntry.record.revision) ?? 0;
+      const bRev = asNumber(bEntry.record.revision) ?? 0;
+      return bRev - aRev;
+    });
+    const linked = linkedCandidates[0] ?? null;
     if (linked) {
       resolvedLeaseId = asString(linked.record.id);
-      const fromDirect =
+      const fromDirectLease =
         directLease && asString(directLease.id) === resolvedLeaseId
           ? { record: directLease, observedAtMs: directLeaseObservedAtMs }
           : null;
-      pickedLease = pickFresherTimestamped(fromDirect, linked);
-    } else if (
-      trackedLeaseId &&
-      directLease &&
-      asString(directLease.id) === trackedLeaseId &&
-      asString(directLease.purpose) === "sharing-input" &&
-      asString(directLease.parent_session_id) === resolvedSessionId
-    ) {
-      resolvedLeaseId = trackedLeaseId;
-      pickedLease = { record: directLease, observedAtMs: directLeaseObservedAtMs };
+      pickedLease = pickFresherTimestamped(fromDirectLease, linked);
+    } else if (trackedLeaseId) {
+      const directTracked =
+        directLease &&
+        asString(directLease.id) === trackedLeaseId &&
+        asString(directLease.purpose) === "sharing-input" &&
+        asString(directLease.parent_session_id) === boundSessionId
+          ? { record: directLease, observedAtMs: directLeaseObservedAtMs }
+          : null;
+      const listedTrackedEntry = byId.get(trackedLeaseId) ?? null;
+      const listedTracked =
+        listedTrackedEntry &&
+        asString(listedTrackedEntry.record.purpose) === "sharing-input" &&
+        asString(listedTrackedEntry.record.parent_session_id) === boundSessionId
+          ? listedTrackedEntry
+          : null;
+      const tracked = pickFresherTimestamped(directTracked, listedTracked);
+      if (tracked) {
+        resolvedLeaseId = trackedLeaseId;
+        pickedLease = tracked;
+      }
     }
   }
 
   return {
+    bindingConfirmed: true,
+    bindingSource,
     session,
-    sessionId: resolvedSessionId,
+    sessionId: boundSessionId,
     sessionObservedAtMs: pickedSession?.observedAtMs,
     lease: pickedLease?.record ?? null,
     leaseId: resolvedLeaseId,
@@ -453,10 +566,12 @@ export function deriveVncInputState(input: DeriveVncInputStateInput): VncInputDe
     preview,
     connectionState,
     exitedCode,
-    session,
+    bindingConfirmed,
+    bindingError = null,
+    session: rawSession,
     sessionObservedAtMs,
     sessionError,
-    lease,
+    lease: rawLease,
     leaseObservedAtMs,
     leaseError,
     sharing,
@@ -483,7 +598,25 @@ export function deriveVncInputState(input: DeriveVncInputStateInput): VncInputDe
     };
   }
 
-  const sessionId = asString(session?.id) ?? context.sessionId;
+  const rawSessionId = asString(rawSession?.id);
+  const explicitSessionMismatch = Boolean(
+    context.sessionId && rawSession && rawSessionId !== context.sessionId,
+  );
+  const hasExplicitSessionMatch = Boolean(
+    context.sessionId && rawSession && rawSessionId === context.sessionId,
+  );
+  const hasConfirmedOperationBinding = Boolean(
+    context.operationId && bindingConfirmed === true && rawSession && rawSessionId,
+  );
+  const sessionBound =
+    !context.bindingConflict &&
+    bindingConfirmed !== false &&
+    (hasExplicitSessionMatch || hasConfirmedOperationBinding);
+
+  const session = sessionBound ? rawSession : null;
+  const lease = sessionBound ? rawLease : null;
+
+  const sessionId = asString(session?.id) ?? (!context.bindingConflict ? context.sessionId : undefined);
   const sessionState = asString(session?.state) ?? "";
   const sessionPurpose = asString(session?.purpose) ?? context.sessionPurpose;
   const sessionTargetId = asString(session?.target_id) ?? context.targetAgentId;
@@ -668,14 +801,55 @@ export function deriveVncInputState(input: DeriveVncInputStateInput): VncInputDe
     );
   }
 
-  if (!session) {
+  if (context.bindingConflict) {
+    return disabledRequest(
+      "unavailable",
+      "View-only · Session unbound",
+      "Viewer launch identifiers conflict; input stays disabled until bound to one exact session.",
+      context.bindingConflict,
+      { viewerActive: true },
+    );
+  }
+
+  if (explicitSessionMismatch) {
+    return disabledRequest(
+      "unavailable",
+      "View-only · Session mismatch",
+      "Observed session does not match this viewer's explicit session ID. Input stays disabled.",
+      `Observed session does not match bound session ${context.sessionId}.`,
+      { viewerActive: true },
+    );
+  }
+
+  if (!sessionBound || !session) {
+    if (!context.sessionId && !context.operationId) {
+      return disabledRequest(
+        "unavailable",
+        "View-only · Session unbound",
+        "Viewer is not bound to an explicit session ID or open operation. Input stays disabled.",
+        bindingError || "Bind this viewer to an explicit session ID or open operation before requesting input.",
+        { viewerActive: true },
+      );
+    }
+    if (context.operationId && !context.sessionId) {
+      const reason =
+        bindingError ||
+        `Waiting for open operation ${context.operationId} to bind to its exact VNC sharing session.`;
+      return disabledRequest(
+        "unavailable",
+        "View-only · Binding session",
+        "Waiting to confirm this viewer's exact sharing session from its open operation. Input stays disabled until binding is confirmed.",
+        reason,
+        { viewerActive: true },
+      );
+    }
     const reason = sessionError
       ? `Cannot inspect sharing session: ${sessionError}`
-      : "Waiting for an active VNC sharing session before requesting input.";
+      : `Waiting to load bound VNC sharing session ${context.sessionId}.`;
     return disabledRequest(
       "unavailable",
       "View-only · Session pending",
-      "No active unified sharing session is bound yet. Input remains unavailable until session state is loaded.",
+      "Bound sharing session state has not loaded yet. Input remains unavailable until confirmed.",
       reason,
       { viewerActive: true },
     );

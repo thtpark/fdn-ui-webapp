@@ -98,7 +98,7 @@ export interface AppContextValue {
   disconnect: () => Promise<void>;
   getResource: (query: ReadQuery) => ResourceState;
   loadResource: (query: ReadQuery) => Promise<ResourceState>;
-  setExtraSubscriptions: (queries: ReadQuery[]) => void;
+  setExtraSubscriptions: (queries: ReadQuery[], ownerId?: string) => void;
   refreshCore: () => Promise<void>;
   executeMutation: (
     mutation: Mutation,
@@ -225,14 +225,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [showAgentAddition, setShowAgentAddition] = useState(false);
   const [humanHelpRequest, setHumanHelpRequest] = useState<HumanHelpRequest | null>(null);
   const [terminalRequest, setTerminalRequest] = useState<ProtectedTerminalRequest | null>(null);
-  const [extraSubscriptions, setExtraSubscriptionsState] = useState<ReadQuery[]>([]);
+  const terminalReqSeqRef = useRef(0);
+  const [extraSubscriptionsByOwner, setExtraSubscriptionsByOwner] = useState<
+    Record<string, ReadQuery[]>
+  >({});
 
-  const setExtraSubscriptions = useCallback((queries: ReadQuery[]) => {
+  const setExtraSubscriptions = useCallback((queries: ReadQuery[], ownerId = "default") => {
     const filtered = queries.filter((q) => isSubscribableQuery(q.kind));
     const nextSignature = filtered.map((q) => queryKey(q)).sort().join("|");
-    setExtraSubscriptionsState((prev) => {
-      const prevSignature = prev.map((q) => queryKey(q)).sort().join("|");
-      return prevSignature === nextSignature ? prev : filtered;
+    setExtraSubscriptionsByOwner((prev) => {
+      const current = prev[ownerId] ?? [];
+      const prevSignature = current.map((q) => queryKey(q)).sort().join("|");
+      if (prevSignature === nextSignature) return prev;
+      if (filtered.length === 0) {
+        if (!(ownerId in prev)) return prev;
+        const next = { ...prev };
+        delete next[ownerId];
+        return next;
+      }
+      return { ...prev, [ownerId]: filtered };
     });
   }, []);
 
@@ -376,12 +387,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       list.push({ kind: "file", id: selectedFileId });
     }
     const seen = new Set(list.map((q) => queryKey(q)));
-    for (const extra of extraSubscriptions) {
-      if (!isSubscribableQuery(extra.kind)) continue;
-      const key = queryKey(extra);
-      if (!seen.has(key)) {
-        seen.add(key);
-        list.push(extra);
+    for (const ownerQueries of Object.values(extraSubscriptionsByOwner)) {
+      for (const extra of ownerQueries) {
+        if (!isSubscribableQuery(extra.kind)) continue;
+        const key = queryKey(extra);
+        if (!seen.has(key)) {
+          seen.add(key);
+          list.push(extra);
+        }
       }
     }
     return list;
@@ -391,7 +404,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     selectedAgentId,
     selectedProjectId,
     selectedFileId,
-    extraSubscriptions,
+    extraSubscriptionsByOwner,
   ]);
 
   const activeSubscriptionsRef = useRef<ReadQuery[]>(activeSubscriptions);
@@ -908,7 +921,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     openHumanHelp: (req) => setHumanHelpRequest({ ...req, id: `help_${Date.now()}` }),
     closeHumanHelp: () => setHumanHelpRequest(null),
     terminalRequest,
-    openProtectedTerminal: (req) => setTerminalRequest({ ...req, id: `term_${Date.now()}` }),
+    openProtectedTerminal: (req) => {
+      terminalReqSeqRef.current += 1;
+      setTerminalRequest({ ...req, id: `term_${Date.now()}_${terminalReqSeqRef.current}` });
+    },
     closeProtectedTerminal: () => setTerminalRequest(null),
   };
 

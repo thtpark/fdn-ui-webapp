@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AgentSnapshot, JSONObject, ProtectedTerminalRequest } from "../shared/types";
 import {
+  createVncOperationId,
   deriveVncInputState,
   isSessionRecordExpired,
   parseVncRequestContext,
@@ -39,6 +40,7 @@ function makeShareRequest(overrides: Partial<ProtectedTerminalRequest> = {}): Pr
     mode: "vnc",
     command: ["share", "open", TARGET_ID, "--mode", "vnc"],
     targetAgentId: TARGET_ID,
+    sessionId: SESSION_ID,
     sessionPurpose: "sharing",
     ...overrides,
   };
@@ -122,6 +124,40 @@ describe("VNC input request & lease state machine", () => {
     expect(assistance.commandKind).toBe("assistance");
     expect(assistance.grantId).toBe(GRANT_ID);
     expect(assistance.explicitProtected).toBe(true);
+
+    const sessionOpen = parseVncRequestContext({
+      id: "term_req_3",
+      title: "Screen Session (noVNC) · Worker",
+      mode: "vnc",
+      command: ["session", "open", SESSION_ID, "--viewer", "browser"],
+    });
+    expect(sessionOpen.commandKind).toBe("session");
+    expect(sessionOpen.sessionId).toBe(SESSION_ID);
+    expect(sessionOpen.bindingConflict).toBeUndefined();
+
+    const conflictedSession = parseVncRequestContext({
+      id: "term_req_4",
+      title: "Screen Session (noVNC) · Worker",
+      mode: "vnc",
+      command: ["session", "open", "session_other"],
+      sessionId: SESSION_ID,
+    });
+    expect(conflictedSession.bindingConflict).toMatch(/conflicting session/i);
+
+    const conflictedOp = parseVncRequestContext({
+      id: "term_req_5",
+      title: "Screen Session (noVNC) · Worker",
+      mode: "vnc",
+      command: ["--operation-id", "op_cmd_other", "share", "open", TARGET_ID, "--mode", "vnc"],
+      operationId: "op_prop_1",
+    });
+    expect(conflictedOp.bindingConflict).toMatch(/conflicting open operation/i);
+
+    const opA = createVncOperationId("ui_share");
+    const opB = createVncOperationId("ui_share");
+    expect(opA).not.toBe(opB);
+    expect(opA).toMatch(/^ui_share_[A-Za-z0-9._-]+$/);
+    expect(opA.length).toBeLessThanOrEqual(80);
   });
 
   it("keeps Founder request view-only pending native target acknowledgement and fails closed on partial proofs", () => {
@@ -608,11 +644,171 @@ describe("VNC input request & lease state machine", () => {
       sessionsListObservedAtMs: 1000,
       sharingSessionsList: [],
     });
+    expect(resolved.bindingConfirmed).toBe(true);
+    expect(resolved.bindingSource).toBe("explicit_session");
     expect(resolved.sessionId).toBe(SESSION_ID);
     expect(resolved.session?.revision).toBe(3);
     expect(resolved.sessionObservedAtMs).toBe(2000);
     expect(resolved.leaseId).toBe(LEASE_ID);
     expect(resolved.lease?.state).toBe("active");
     expect(resolved.leaseObservedAtMs).toBe(2500);
+  });
+
+  it("never binds to an older same-target granted session when open operation or explicit session ID is unconfirmed", () => {
+    const OLD_SESSION_ID = "session_old1111111111111111111111111111";
+    const OLD_LEASE_ID = "handoff_old2222222222222222222222222222";
+    const NEW_SESSION_ID = "session_new3333333333333333333333333333";
+
+    const olderGrantedSession = makeSharingSession({
+      id: OLD_SESSION_ID,
+      revision: 9,
+      input_requested_by: FOUNDER.id,
+      input_granted: true,
+      input_lease_id: OLD_LEASE_ID,
+    });
+    const olderGrantedLease = makeInputLease({
+      id: OLD_LEASE_ID,
+      parent_session_id: OLD_SESSION_ID,
+      revision: 4,
+      state: "active",
+      input_granted: true,
+    });
+    const newUngrantedSession = makeSharingSession({
+      id: NEW_SESSION_ID,
+      revision: 2,
+      input_requested_by: "",
+      input_granted: false,
+      input_lease_id: "",
+    });
+
+    // 1. Open operation pending: must stay unbound and disabled even while older session is granted in lists
+    const pendingOpReq = makeShareRequest({
+      sessionId: undefined,
+      operationId: "ui_share_viewer_2",
+    });
+    const pendingOpContext = parseVncRequestContext(pendingOpReq);
+    const unresolved = resolveVncSessionAndLease({
+      context: pendingOpContext,
+      actorId: FOUNDER.id,
+      isFounder: true,
+      operationSession: null,
+      directSession: null,
+      sessionsList: [olderGrantedSession, olderGrantedLease],
+      sharingSessionsList: [olderGrantedSession],
+    });
+    expect(unresolved.bindingConfirmed).toBe(false);
+    expect(unresolved.bindingSource).toBe("unbound");
+    expect(unresolved.session).toBeNull();
+    expect(unresolved.sessionId).toBeUndefined();
+    expect(unresolved.lease).toBeNull();
+    expect(unresolved.leaseId).toBeUndefined();
+
+    const pendingDerived = deriveVncInputState({
+      request: pendingOpReq,
+      actor: FOUNDER,
+      connected: true,
+      preview: false,
+      connectionState: "connected",
+      bindingConfirmed: unresolved.bindingConfirmed,
+      session: unresolved.session,
+      lease: unresolved.lease,
+      nowMs: 1_800_000_020_000,
+    });
+    expect(pendingDerived.controlGranted).toBe(false);
+    expect(pendingDerived.viewOnly).toBe(true);
+    expect(pendingDerived.phase).toBe("unavailable");
+    expect(pendingDerived.action?.kind).toBe("request");
+    expect(pendingDerived.action?.enabled).toBe(false);
+    expect(pendingDerived.action?.disabledReason).toMatch(/ui_share_viewer_2/i);
+
+    // 2. Open operation resolves to the new ungranted session: must bind strictly to NEW_SESSION_ID with no lease
+    const bound = resolveVncSessionAndLease({
+      context: pendingOpContext,
+      actorId: FOUNDER.id,
+      isFounder: true,
+      operationSession: newUngrantedSession,
+      operationSessionObservedAtMs: 3000,
+      sessionsList: [olderGrantedSession, olderGrantedLease, newUngrantedSession],
+      sharingSessionsList: [olderGrantedSession, newUngrantedSession],
+    });
+    expect(bound.bindingConfirmed).toBe(true);
+    expect(bound.bindingSource).toBe("operation_status");
+    expect(bound.sessionId).toBe(NEW_SESSION_ID);
+    expect(bound.session?.id).toBe(NEW_SESSION_ID);
+    expect(bound.lease).toBeNull();
+    expect(bound.leaseId).toBeUndefined();
+
+    const boundDerived = deriveVncInputState({
+      request: pendingOpReq,
+      actor: FOUNDER,
+      connected: true,
+      preview: false,
+      connectionState: "connected",
+      bindingConfirmed: bound.bindingConfirmed,
+      session: bound.session,
+      lease: bound.lease,
+      nowMs: 1_800_000_020_000,
+    });
+    expect(boundDerived.phase).toBe("view_only");
+    expect(boundDerived.controlGranted).toBe(false);
+    expect(boundDerived.viewOnly).toBe(true);
+    expect(boundDerived.action).toEqual({ kind: "request", label: "Request input", enabled: true });
+    expect(boundDerived.sessionId).toBe(NEW_SESSION_ID);
+    expect(boundDerived.leaseId).toBeUndefined();
+
+    // 3. No sessionId and no operationId: must stay unbound and fail closed even if a granted session is passed
+    const unkeyedReq = makeShareRequest({ sessionId: undefined, operationId: undefined });
+    const unkeyedResolved = resolveVncSessionAndLease({
+      context: parseVncRequestContext(unkeyedReq),
+      actorId: FOUNDER.id,
+      isFounder: true,
+      sessionsList: [olderGrantedSession, olderGrantedLease],
+      sharingSessionsList: [olderGrantedSession],
+    });
+    expect(unkeyedResolved.bindingConfirmed).toBe(false);
+    expect(unkeyedResolved.session).toBeNull();
+
+    const unkeyedDerived = deriveVncInputState({
+      request: unkeyedReq,
+      actor: FOUNDER,
+      connected: true,
+      preview: false,
+      connectionState: "connected",
+      session: olderGrantedSession,
+      lease: olderGrantedLease,
+      nowMs: 1_800_000_020_000,
+    });
+    expect(unkeyedDerived.controlGranted).toBe(false);
+    expect(unkeyedDerived.viewOnly).toBe(true);
+    expect(unkeyedDerived.action?.enabled).toBe(false);
+    expect(unkeyedDerived.action?.disabledReason).toMatch(/explicit session ID or open operation/i);
+
+    // 4. Explicit session ID mismatch fails closed
+    const mismatchedDerived = deriveVncInputState({
+      request: makeShareRequest({ sessionId: NEW_SESSION_ID }),
+      actor: FOUNDER,
+      connected: true,
+      preview: false,
+      connectionState: "connected",
+      session: olderGrantedSession,
+      lease: olderGrantedLease,
+      nowMs: 1_800_000_020_000,
+    });
+    expect(mismatchedDerived.controlGranted).toBe(false);
+    expect(mismatchedDerived.action?.enabled).toBe(false);
+    expect(mismatchedDerived.action?.disabledReason).toContain(NEW_SESSION_ID);
+
+    // 5. Operation returning a mismatched target or sharing-input lease is rejected
+    const wrongTargetOp = resolveVncSessionAndLease({
+      context: pendingOpContext,
+      actorId: FOUNDER.id,
+      isFounder: true,
+      operationSession: makeSharingSession({ id: "session_wrong_target", target_id: "agent_other" }),
+      sessionsList: [olderGrantedSession, olderGrantedLease],
+      sharingSessionsList: [olderGrantedSession],
+    });
+    expect(wrongTargetOp.bindingConfirmed).toBe(false);
+    expect(wrongTargetOp.bindingMismatch).toMatch(/does not match/i);
+    expect(wrongTargetOp.session).toBeNull();
   });
 });

@@ -4,14 +4,23 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import type { JSONObject, ProtectedTerminalRequest, ReadQuery } from "@shared/types";
-import { asNumber, asObject, asString, extractItems } from "@shared/types";
 import {
+  asBool,
+  asNumber,
+  asObject,
+  asString,
+  extractItems,
+} from "@shared/types";
+import {
+  createVncOperationId,
   deriveVncInputState,
+  isMatchingOperationSession,
   parseVncRequestContext,
   pickFresherSessionRecord,
   resolveVncSessionAndLease,
   type VncConnectionState,
   type VncInputPhase,
+  type VncRequestContext,
 } from "@shared/vncInputState";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
@@ -50,16 +59,26 @@ function badgeIconForPhase(phase: VncInputPhase): React.ReactNode {
   }
 }
 
-function buildLaunchCommand(request: ProtectedTerminalRequest, operationId?: string): string[] {
+function buildLaunchCommand(
+  request: ProtectedTerminalRequest,
+  commandKind: VncRequestContext["commandKind"],
+  operationId?: string,
+): string[] {
   const args = request.command ?? [];
   if (!operationId || args.length === 0) return args;
   const hasOpFlag = args.some((a) => a === "--operation-id" || a.startsWith("--operation-id="));
   if (hasOpFlag) return args;
-  const group = args[0];
-  if (group === "share" || group === "assistance") {
+  if (commandKind === "sharing" || commandKind === "assistance") {
     return ["--operation-id", operationId, ...args];
   }
   return args;
+}
+
+function isPendingOpenOperationError(message: string | undefined): boolean {
+  if (!message) return false;
+  return /no retained (?:sharing|assistance) launch exists|creation outcome is unknown|has no acknowledged session reference|not found/i.test(
+    message,
+  );
 }
 
 export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalRequest }> = ({
@@ -77,32 +96,77 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
   } = useApp();
 
   const termContainerRef = useRef<HTMLDivElement | null>(null);
-  const vncContext = useMemo(() => parseVncRequestContext(request), [request]);
+  const rawContext = useMemo(() => parseVncRequestContext(request), [request]);
+  const generatedOpRef = useRef<{ requestId: string; operationId: string } | null>(null);
+  let effectiveOperationId = rawContext.operationId;
+  if (
+    rawContext.isVnc &&
+    !rawContext.sessionId &&
+    !effectiveOperationId &&
+    !rawContext.bindingConflict &&
+    (rawContext.commandKind === "sharing" || rawContext.commandKind === "assistance")
+  ) {
+    if (!generatedOpRef.current || generatedOpRef.current.requestId !== request.id) {
+      generatedOpRef.current = {
+        requestId: request.id,
+        operationId: createVncOperationId(
+          rawContext.commandKind === "assistance" ? "ui_assist" : "ui_share",
+        ),
+      };
+    }
+    effectiveOperationId = generatedOpRef.current.operationId;
+  }
+
+  const effectiveRequest = useMemo<ProtectedTerminalRequest>(
+    () =>
+      effectiveOperationId && !rawContext.operationId
+        ? { ...request, operationId: effectiveOperationId }
+        : request,
+    [request, effectiveOperationId, rawContext.operationId],
+  );
+  const vncContext = useMemo(() => parseVncRequestContext(effectiveRequest), [effectiveRequest]);
   const isVnc = vncContext.isVnc;
 
+  const [stateRequestId, setStateRequestId] = useState<string>(request.id);
   const [terminalSessionId, setTerminalSessionId] = useState<string | null>(null);
   const [vncUrl, setVncUrl] = useState<string | null>(request.vncUrl ?? null);
   const [exitedCode, setExitedCode] = useState<number | null>(null);
   const [connectionState, setConnectionState] = useState<VncConnectionState>("connecting");
-  const [pinnedSessionId, setPinnedSessionId] = useState<string | undefined>(vncContext.sessionId);
-  const [trackedLeaseId, setTrackedLeaseId] = useState<string | undefined>(undefined);
+  const [boundOpSession, setBoundOpSession] = useState<{
+    requestId: string;
+    operationId: string;
+    sessionId: string;
+  } | null>(null);
+  const [trackedLease, setTrackedLease] = useState<{
+    requestId: string;
+    sessionId: string;
+    leaseId: string;
+  } | null>(null);
   const [actionPending, setActionPending] = useState<"request" | "release" | null>(null);
   const [lastRejection, setLastRejection] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const expiryRefreshedRef = useRef(false);
 
+  const sameRequest = stateRequestId === request.id;
+  const activeVncUrl = sameRequest ? vncUrl : (request.vncUrl ?? null);
+  const activeExitedCode = sameRequest ? exitedCode : null;
+  const activeConnectionState: VncConnectionState = sameRequest ? connectionState : "connecting";
+  const activeActionPending = sameRequest ? actionPending : null;
+  const activeLastRejection = sameRequest ? lastRejection : null;
+
   // Reset per-request VNC state when a new modal request opens
   useEffect(() => {
+    setStateRequestId(request.id);
     setVncUrl(request.vncUrl ?? null);
     setExitedCode(null);
     setConnectionState("connecting");
-    setPinnedSessionId(vncContext.sessionId);
-    setTrackedLeaseId(undefined);
+    setBoundOpSession(null);
+    setTrackedLease(null);
     setActionPending(null);
     setLastRejection(null);
     setNowMs(Date.now());
     expiryRefreshedRef.current = false;
-  }, [request, vncContext.sessionId]);
+  }, [request]);
 
   // Open protected terminal/VNC relay subprocess and attach WebSocket
   useEffect(() => {
@@ -111,7 +175,11 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
     let term: Terminal | null = null;
     let openedId: string | null = null;
 
-    const launchArgs = buildLaunchCommand(request, vncContext.operationId);
+    const launchArgs = buildLaunchCommand(
+      effectiveRequest,
+      vncContext.commandKind,
+      effectiveOperationId,
+    );
 
     (async () => {
       try {
@@ -207,7 +275,7 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
         void api.closeTerminal(openedId).catch(() => {});
       }
     };
-  }, [request, vncContext.operationId]);
+  }, [effectiveRequest, vncContext.commandKind, effectiveOperationId]);
 
   const liveVncTracking = isVnc && snapshot.connected && !snapshot.preview;
 
@@ -219,7 +287,14 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
   );
 
   const opStatusQuery = useMemo<ReadQuery | null>(() => {
-    if (!liveVncTracking || !vncContext.operationId) return null;
+    if (
+      !liveVncTracking ||
+      vncContext.sessionId ||
+      vncContext.bindingConflict ||
+      !vncContext.operationId
+    ) {
+      return null;
+    }
     if (vncContext.commandKind === "sharing") {
       return { kind: "sharingStatus", id: vncContext.operationId };
     }
@@ -227,27 +302,48 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
       return { kind: "assistanceStatus", id: vncContext.operationId };
     }
     return null;
-  }, [liveVncTracking, vncContext.operationId, vncContext.commandKind]);
+  }, [
+    liveVncTracking,
+    vncContext.sessionId,
+    vncContext.bindingConflict,
+    vncContext.operationId,
+    vncContext.commandKind,
+  ]);
 
   const opStatusRes = opStatusQuery ? getResource(opStatusQuery) : undefined;
   const opStatusSession = asObject(opStatusRes?.value) ?? null;
 
-  const directSessionId = vncContext.sessionId ?? pinnedSessionId ?? asString(opStatusSession?.id);
-  const directSessionRes =
-    liveVncTracking && directSessionId
-      ? getResource({ kind: "session", id: directSessionId })
+  const confirmedOpSessionId =
+    boundOpSession &&
+    boundOpSession.requestId === request.id &&
+    boundOpSession.operationId === vncContext.operationId
+      ? boundOpSession.sessionId
       : undefined;
-  const directSessionRecord = pickFresherSessionRecord(
-    asObject(directSessionRes?.value) ?? null,
-    opStatusSession,
-  );
-  const directSessionObservedAtMs =
-    directSessionRecord === asObject(directSessionRes?.value)
-      ? directSessionRes?.loadedAt
-      : opStatusRes?.loadedAt;
+
+  const validatedOpSession = isMatchingOperationSession(opStatusSession, vncContext)
+    ? opStatusSession
+    : null;
+  const validatedOpSessionId = asString(validatedOpSession?.id);
+
+  // Bind strictly to the explicit session ID or the exact open operation's confirmed session.
+  const boundSessionId = vncContext.bindingConflict
+    ? undefined
+    : vncContext.sessionId ?? validatedOpSessionId ?? confirmedOpSessionId;
+
+  const directSessionRes =
+    liveVncTracking && boundSessionId
+      ? getResource({ kind: "session", id: boundSessionId })
+      : undefined;
+  const directSessionRaw = asObject(directSessionRes?.value) ?? null;
+  const directSessionRecord =
+    directSessionRaw && boundSessionId && asString(directSessionRaw.id) === boundSessionId
+      ? directSessionRaw
+      : null;
 
   const targetAgentId =
-    vncContext.targetAgentId ?? asString(directSessionRecord?.target_id);
+    vncContext.targetAgentId ??
+    asString(directSessionRecord?.target_id) ??
+    asString(validatedOpSession?.target_id);
   const sharingRes =
     liveVncTracking && targetAgentId
       ? getResource({ kind: "sharing", id: targetAgentId })
@@ -263,10 +359,28 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
     [sharingSessionsRes],
   );
 
-  const candidateLeaseId =
-    asString(directSessionRecord?.input_lease_id) ||
-    trackedLeaseId ||
-    undefined;
+  const activeTrackedLeaseId =
+    trackedLease &&
+    trackedLease.requestId === request.id &&
+    trackedLease.sessionId === boundSessionId
+      ? trackedLease.leaseId
+      : undefined;
+
+  const boundSessionFromLists = useMemo(() => {
+    if (!boundSessionId) return null;
+    return pickFresherSessionRecord(
+      sessionsList.find((s) => asString(s.id) === boundSessionId) ?? null,
+      sharingSessionsList.find((s) => asString(s.id) === boundSessionId) ?? null,
+    );
+  }, [boundSessionId, sessionsList, sharingSessionsList]);
+
+  const candidateLeaseId = boundSessionId
+    ? asString(directSessionRecord?.input_lease_id) ||
+      asString(validatedOpSession?.input_lease_id) ||
+      asString(boundSessionFromLists?.input_lease_id) ||
+      activeTrackedLeaseId ||
+      undefined
+    : undefined;
   const directLeaseRes =
     liveVncTracking && candidateLeaseId
       ? getResource({ kind: "session", id: candidateLeaseId })
@@ -279,10 +393,12 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
         context: vncContext,
         actorId: snapshot.actor?.id,
         isFounder,
-        pinnedSessionId,
+        boundOperationSessionId: confirmedOpSessionId,
+        operationSession: opStatusSession,
+        operationSessionObservedAtMs: opStatusRes?.loadedAt,
         directSession: directSessionRecord,
-        directSessionObservedAtMs,
-        trackedLeaseId,
+        directSessionObservedAtMs: directSessionRes?.loadedAt,
+        trackedLeaseId: activeTrackedLeaseId,
         directLease: directLeaseRecord,
         directLeaseObservedAtMs: directLeaseRes?.loadedAt,
         sessionsList,
@@ -294,10 +410,12 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
       vncContext,
       snapshot.actor?.id,
       isFounder,
-      pinnedSessionId,
+      confirmedOpSessionId,
+      opStatusSession,
+      opStatusRes?.loadedAt,
       directSessionRecord,
-      directSessionObservedAtMs,
-      trackedLeaseId,
+      directSessionRes?.loadedAt,
+      activeTrackedLeaseId,
       directLeaseRecord,
       directLeaseRes?.loadedAt,
       sessionsList,
@@ -312,20 +430,42 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
   const effectiveTargetAgentId =
     targetAgentId ?? asString(resolved.session?.target_id);
 
-  // Pin resolved session ID once discovered so terminal transitions stay inspectable via session show
+  // Retain the exact open operation's confirmed session ID once resolved so terminal transitions stay inspectable via session show.
   useEffect(() => {
-    if (effectiveSessionId && effectiveSessionId !== pinnedSessionId) {
-      setPinnedSessionId(effectiveSessionId);
+    if (
+      !vncContext.sessionId &&
+      vncContext.operationId &&
+      validatedOpSessionId &&
+      (boundOpSession?.requestId !== request.id ||
+        boundOpSession?.operationId !== vncContext.operationId ||
+        boundOpSession?.sessionId !== validatedOpSessionId)
+    ) {
+      setBoundOpSession({
+        requestId: request.id,
+        operationId: vncContext.operationId,
+        sessionId: validatedOpSessionId,
+      });
     }
-  }, [effectiveSessionId, pinnedSessionId]);
+  }, [request.id, vncContext.sessionId, vncContext.operationId, validatedOpSessionId, boundOpSession]);
 
-  // Track the paired sharing-input lease ID whenever the session references one
+  // Track the paired sharing-input lease ID whenever the bound session references one.
   useEffect(() => {
     const nextLeaseId = asString(resolved.session?.input_lease_id);
-    if (nextLeaseId && nextLeaseId !== trackedLeaseId) {
-      setTrackedLeaseId(nextLeaseId);
+    if (
+      resolved.bindingConfirmed &&
+      effectiveSessionId &&
+      nextLeaseId &&
+      (trackedLease?.requestId !== request.id ||
+        trackedLease?.sessionId !== effectiveSessionId ||
+        trackedLease?.leaseId !== nextLeaseId)
+    ) {
+      setTrackedLease({
+        requestId: request.id,
+        sessionId: effectiveSessionId,
+        leaseId: nextLeaseId,
+      });
     }
-  }, [resolved.session, trackedLeaseId]);
+  }, [request.id, resolved.bindingConfirmed, resolved.session, effectiveSessionId, trackedLease]);
 
   const allObservedSessions = useMemo<JSONObject[]>(() => {
     const out: JSONObject[] = [...sessionsList, ...sharingSessionsList];
@@ -334,15 +474,29 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
     return out;
   }, [sessionsList, sharingSessionsList, resolved.session, resolved.lease]);
 
+  const bindingError = useMemo(() => {
+    if (resolved.bindingMismatch) return resolved.bindingMismatch;
+    if (
+      !resolved.bindingConfirmed &&
+      opStatusRes?.failure &&
+      !isPendingOpenOperationError(opStatusRes.failure)
+    ) {
+      return `Cannot confirm VNC session for open operation ${vncContext.operationId}: ${opStatusRes.failure}`;
+    }
+    return null;
+  }, [resolved.bindingMismatch, resolved.bindingConfirmed, opStatusRes?.failure, vncContext.operationId]);
+
   const derived = useMemo(
     () =>
       deriveVncInputState({
-        request,
+        request: effectiveRequest,
         actor: snapshot.actor,
         connected: snapshot.connected,
         preview: snapshot.preview,
-        connectionState,
-        exitedCode,
+        connectionState: activeConnectionState,
+        exitedCode: activeExitedCode,
+        bindingConfirmed: resolved.bindingConfirmed,
+        bindingError,
         session: resolved.session,
         sessionObservedAtMs: resolved.sessionObservedAtMs,
         sessionError: directSessionRes?.failure ?? null,
@@ -351,17 +505,19 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
         leaseError: directLeaseRes?.failure ?? null,
         sharing: sharingRecord,
         allSessions: allObservedSessions,
-        actionPending,
-        lastRejection,
+        actionPending: activeActionPending,
+        lastRejection: activeLastRejection,
         nowMs,
       }),
     [
-      request,
+      effectiveRequest,
       snapshot.actor,
       snapshot.connected,
       snapshot.preview,
-      connectionState,
-      exitedCode,
+      activeConnectionState,
+      activeExitedCode,
+      resolved.bindingConfirmed,
+      bindingError,
       resolved.session,
       resolved.sessionObservedAtMs,
       directSessionRes?.failure,
@@ -370,8 +526,8 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
       directLeaseRes?.failure,
       sharingRecord,
       allObservedSessions,
-      actionPending,
-      lastRejection,
+      activeActionPending,
+      activeLastRejection,
       nowMs,
     ],
   );
@@ -379,7 +535,7 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
   // Subscribe to real-time observer updates for active VNC session, lease, and sharing protection state
   useEffect(() => {
     if (!liveVncTracking) {
-      setExtraSubscriptions([]);
+      setExtraSubscriptions([], request.id);
       return;
     }
     const subs: ReadQuery[] = [{ kind: "sessions" }];
@@ -395,12 +551,13 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
     if (effectiveLeaseId) {
       subs.push({ kind: "session", id: effectiveLeaseId });
     }
-    setExtraSubscriptions(subs);
+    setExtraSubscriptions(subs, request.id);
     return () => {
-      setExtraSubscriptions([]);
+      setExtraSubscriptions([], request.id);
     };
   }, [
     liveVncTracking,
+    request.id,
     effectiveTargetAgentId,
     isFounder,
     effectiveSessionId,
@@ -416,6 +573,21 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
       void loadResource(opStatusQuery);
     }
   }, [liveVncTracking, opStatusQuery, loadResource]);
+
+  // Immediately re-check open operation status once the viewer WebSocket connects or emits its loopback URL
+  useEffect(() => {
+    if (!liveVncTracking || !opStatusQuery || effectiveSessionId) return;
+    if (activeConnectionState === "connected" || activeVncUrl) {
+      void loadResource(opStatusQuery);
+    }
+  }, [
+    liveVncTracking,
+    opStatusQuery,
+    effectiveSessionId,
+    activeConnectionState,
+    activeVncUrl,
+    loadResource,
+  ]);
 
   useEffect(() => {
     if (!liveVncTracking || !effectiveTargetAgentId) return;
@@ -435,17 +607,26 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
     void loadResource({ kind: "session", id: effectiveLeaseId });
   }, [liveVncTracking, effectiveLeaseId, loadResource]);
 
-  // Bounded refresh while waiting for initial session binding, pending target acknowledgement, or cleanup
+  const boundSessionState = asString(resolved.session?.state) ?? "";
+  const waitingForSessionReady =
+    resolved.session !== null &&
+    (boundSessionState === "requested" ||
+      ((boundSessionState === "consented" || boundSessionState === "active") &&
+        asBool(resolved.session.open_requested) !== true));
+
+  // Bounded refresh while waiting for initial exact session binding, session open/consent, pending target acknowledgement, or cleanup
   const needsStatusPolling =
     liveVncTracking &&
-    connectionState === "connected" &&
-    (!resolved.session ||
+    activeConnectionState === "connected" &&
+    (((!resolved.bindingConfirmed || !resolved.session) &&
+      Boolean(opStatusQuery || effectiveSessionId)) ||
+      waitingForSessionReady ||
       derived.phase === "pending_ack" ||
       (derived.phase === "unavailable" && Boolean(effectiveLeaseId)));
 
   useEffect(() => {
     if (!needsStatusPolling) return;
-    const intervalMs = derived.phase === "pending_ack" ? 1000 : 1500;
+    const intervalMs = !resolved.session ? 500 : derived.phase === "pending_ack" ? 1000 : 1500;
     const timer = setInterval(() => {
       void loadResource({ kind: "sessions" });
       if (opStatusQuery && !effectiveSessionId) {
@@ -461,6 +642,7 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
     return () => clearInterval(timer);
   }, [
     needsStatusPolling,
+    resolved.session,
     derived.phase,
     opStatusQuery,
     effectiveSessionId,
@@ -500,7 +682,7 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
 
   const handleVncInputAction = async () => {
     if (!derived.offerInputControl || !derived.action || !derived.action.enabled) return;
-    if (!resolved.session || !effectiveSessionId) return;
+    if (!resolved.bindingConfirmed || !resolved.session || !effectiveSessionId) return;
 
     const actionKind = derived.action.kind;
     const refreshQueries: ReadQuery[] = [
@@ -515,7 +697,7 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
 
     if (actionKind === "request") {
       if (!asString(resolved.session.input_lease_id)) {
-        setTrackedLeaseId(undefined);
+        setTrackedLease(null);
       }
       setActionPending("request");
       try {
@@ -534,7 +716,11 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
         } else {
           const updatedLeaseId = asString(asObject(res.result)?.input_lease_id);
           if (updatedLeaseId) {
-            setTrackedLeaseId(updatedLeaseId);
+            setTrackedLease({
+              requestId: request.id,
+              sessionId: effectiveSessionId,
+              leaseId: updatedLeaseId,
+            });
             void loadResource({ kind: "session", id: updatedLeaseId });
           }
         }
@@ -571,7 +757,7 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
     if (terminalSessionId) {
       void api.closeTerminal(terminalSessionId).catch(() => {});
     }
-    setExtraSubscriptions([]);
+    setExtraSubscriptions([], request.id);
     void refreshChatProviders();
     closeProtectedTerminal();
   };
@@ -677,18 +863,18 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
             </ul>
           )}
 
-          {request.mode === "vnc" && vncUrl && derived.viewerActive && (
+          {request.mode === "vnc" && activeVncUrl && derived.viewerActive && (
             <div style={{ border: "1px solid var(--border)", borderRadius: 10, overflow: "hidden", height: 420 }}>
               <iframe
                 title="Foundation Loopback noVNC Viewer"
-                src={vncUrl}
+                src={activeVncUrl}
                 sandbox="allow-scripts allow-same-origin"
                 style={{ width: "100%", height: "100%", border: "none", background: "#000" }}
               />
             </div>
           )}
 
-          {request.mode === "vnc" && vncUrl && !derived.viewerActive && (
+          {request.mode === "vnc" && activeVncUrl && !derived.viewerActive && (
             <div
               data-testid="vnc-viewer-inactive"
               className="row small muted"
@@ -709,7 +895,7 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
           <div
             ref={termContainerRef}
             style={{
-              height: request.mode === "vnc" && vncUrl && derived.viewerActive ? 180 : 380,
+              height: request.mode === "vnc" && activeVncUrl && derived.viewerActive ? 180 : 380,
               background: "#141022",
               borderRadius: 10,
               padding: 8,
@@ -719,9 +905,9 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
         </div>
 
         <div className="modal-footer">
-          {exitedCode !== null && (
+          {activeExitedCode !== null && (
             <span className="small muted" style={{ marginRight: "auto" }}>
-              Session finished (exit code {exitedCode})
+              Session finished (exit code {activeExitedCode})
             </span>
           )}
           <button type="button" className="btn btn-primary" onClick={handleClose}>

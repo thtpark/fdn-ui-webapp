@@ -1,5 +1,5 @@
 import React, { useEffect } from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { queryKey } from "../shared/commands";
 import type {
@@ -91,6 +91,7 @@ interface SyntheticHarnessOptions {
   preview?: boolean;
   connected?: boolean;
   sessions?: JSONObject[];
+  operationSessions?: Record<string, string | JSONObject>;
   grants?: JSONObject[];
   sharing?: JSONObject;
   onMutate?: (mutation: Mutation) => { ok: boolean; status?: number; data?: JSONObject; error?: { code: string; message: string } };
@@ -114,6 +115,10 @@ function createSyntheticHarness(opts: SyntheticHarnessOptions = {}) {
   for (const s of opts.sessions ?? []) {
     if (typeof s.id === "string") sessionsMap.set(s.id, { ...s });
   }
+  const operationSessionsMap = new Map<string, string | JSONObject>();
+  for (const [opId, target] of Object.entries(opts.operationSessions ?? {})) {
+    operationSessionsMap.set(opId, typeof target === "string" ? target : { ...target });
+  }
   const grants = opts.grants ?? [];
   let sharing: JSONObject = opts.sharing ?? {
     agent_id: WORKER_ID,
@@ -126,6 +131,8 @@ function createSyntheticHarness(opts: SyntheticHarnessOptions = {}) {
   };
 
   const mutations: Mutation[] = [];
+  const openedTerminals: Array<{ id: string; title: string; command: string[] }> = [];
+  let termSeq = 0;
 
   const getEventSockets = () => MockWebSocket.instances.filter((ws) => ws.url.endsWith("/ws"));
   const getTerminalSockets = () =>
@@ -150,6 +157,10 @@ function createSyntheticHarness(opts: SyntheticHarnessOptions = {}) {
     if (typeof record.id === "string") {
       sessionsMap.set(record.id, { ...record });
     }
+  };
+
+  const setOperationSession = (opId: string, sessionOrId: string | JSONObject) => {
+    operationSessionsMap.set(opId, typeof sessionOrId === "string" ? sessionOrId : { ...sessionOrId });
   };
 
   const setSharingRecord = (record: JSONObject) => {
@@ -182,13 +193,21 @@ function createSyntheticHarness(opts: SyntheticHarnessOptions = {}) {
       return jsonRes(200, { ok: true, providers: [] });
     }
     if (url === "/api/terminal/open") {
+      termSeq += 1;
+      const termId = `term_synth_${termSeq}`;
+      const command = Array.isArray(body.args) ? body.args.map((v) => String(v)) : [];
+      openedTerminals.push({
+        id: termId,
+        title: String(body.title ?? "VNC"),
+        command,
+      });
       return jsonRes(200, {
         ok: true,
         session: {
-          id: "term_synth_1",
+          id: termId,
           title: String(body.title ?? "VNC"),
           active: true,
-          vncUrl: "http://127.0.0.1:49999/viewer/synth/",
+          vncUrl: `http://127.0.0.1:${49998 + termSeq}/viewer/synth_${termSeq}/`,
         },
       });
     }
@@ -211,6 +230,25 @@ function createSyntheticHarness(opts: SyntheticHarnessOptions = {}) {
               ["consented", "active"].includes(String(s.state ?? "")),
           );
           return jsonRes(200, { ok: true, response: { data: { items: liveSharing }, warnings: [] } });
+        }
+        case "sharingStatus":
+        case "assistanceStatus": {
+          const binding = q.id ? operationSessionsMap.get(q.id) : undefined;
+          const resolved =
+            typeof binding === "string" ? sessionsMap.get(binding) : binding;
+          if (!resolved) {
+            return jsonRes(400, {
+              ok: false,
+              error: {
+                code: "not-found",
+                message:
+                  q.kind === "assistanceStatus"
+                    ? "no retained assistance launch exists for this operation"
+                    : "no retained sharing launch exists for this operation",
+              },
+            });
+          }
+          return jsonRes(200, { ok: true, response: { data: resolved, warnings: [] } });
         }
         case "session": {
           const found = q.id ? sessionsMap.get(q.id) : undefined;
@@ -284,7 +322,9 @@ function createSyntheticHarness(opts: SyntheticHarnessOptions = {}) {
 
   return {
     mutations,
+    openedTerminals,
     setSessionRecord,
+    setOperationSession,
     setSharingRecord,
     pushObservation,
     getEventSockets,
@@ -300,7 +340,12 @@ const ModalHost: React.FC<{ request: Omit<ProtectedTerminalRequest, "id"> }> = (
     }
   }, [snapshot.connected, terminalRequest, openProtectedTerminal, request]);
 
-  return terminalRequest ? <ProtectedTerminalModal request={terminalRequest} /> : null;
+  return terminalRequest ? <ProtectedTerminalModal key={terminalRequest.id} request={terminalRequest} /> : null;
+};
+
+const DirectModalHost: React.FC<{ request: ProtectedTerminalRequest }> = ({ request }) => {
+  const { snapshot } = useApp();
+  return snapshot.connected ? <ProtectedTerminalModal request={request} /> : null;
 };
 
 function makeFounderSession(overrides: JSONObject = {}): JSONObject {
@@ -841,11 +886,13 @@ describe("ProtectedTerminalModal VNC input control with synthetic local sessions
     });
   });
 
-  it("auto-discovers Founder sharing session without explicit sessionId, supports cancelling pending request, handles process exit, and clears input on lease-only expiry", async () => {
+  it("binds Founder sharing session via its exact open operation, supports cancelling pending request, handles process exit, and clears input on lease-only expiry", async () => {
     const permanentSession = makeFounderSession({ expires_at: 0 });
+    const openOpId = "ui_share_op_lifecycle_1";
     const harness = createSyntheticHarness({
       actor: FOUNDER_ACTOR,
       sessions: [permanentSession],
+      operationSessions: { [openOpId]: SESSION_ID },
       onMutate: (mutation) => {
         if (mutation.kind === "sharingInput") {
           const pendingSession = makeFounderSession({
@@ -890,6 +937,7 @@ describe("ProtectedTerminalModal VNC input control with synthetic local sessions
             title: "Screen Session (noVNC) · Worker",
             mode: "vnc",
             command: ["share", "open", WORKER_ID, "--mode", "vnc"],
+            operationId: openOpId,
             targetAgentId: WORKER_ID,
             sessionPurpose: "sharing",
           }}
@@ -897,7 +945,7 @@ describe("ProtectedTerminalModal VNC input control with synthetic local sessions
       </AppProvider>,
     );
 
-    // Discovers SESSION_ID automatically from sessions list
+    // Binds strictly to SESSION_ID via sharingStatus(openOpId)
     await waitFor(() => {
       expect(screen.getByTestId("vnc-input-action")).toBeEnabled();
       expect(screen.getByTestId("vnc-input-action")).toHaveTextContent("Request input");
@@ -979,5 +1027,392 @@ describe("ProtectedTerminalModal VNC input control with synthetic local sessions
       expect(screen.getByTestId("vnc-input-action")).toBeDisabled();
       expect(screen.getByTestId("vnc-input-disabled-reason")).toHaveTextContent(/exit code 2/i);
     });
+  });
+
+  it("two-viewer regression: new viewer stays disabled until its exact open operation binds and never inherits an older same-target granted session or Release input action", async () => {
+    const OLD_SESSION_ID = "session_11111111111111111111111111111111";
+    const OLD_LEASE_ID = "handoff_11111111111111111111111111111111";
+    const NEW_SESSION_ID = "session_22222222222222222222222222222222";
+    const NEW_LEASE_ID = "handoff_22222222222222222222222222222222";
+    const OP_VIEWER_1 = "ui_share_viewer_one";
+    const OP_VIEWER_2 = "ui_share_viewer_two";
+
+    const olderGrantedSession = makeFounderSession({
+      id: OLD_SESSION_ID,
+      revision: 6,
+      input_requested_by: FOUNDER_ID,
+      input_granted: true,
+      input_lease_id: OLD_LEASE_ID,
+    });
+    const olderGrantedLease = makeLease({
+      id: OLD_LEASE_ID,
+      parent_session_id: OLD_SESSION_ID,
+      revision: 3,
+      state: "active",
+      input_granted: true,
+    });
+    const newUngrantedSession = makeFounderSession({
+      id: NEW_SESSION_ID,
+      revision: 2,
+      input_requested_by: "",
+      input_granted: false,
+      input_lease_id: "",
+    });
+
+    const harness = createSyntheticHarness({
+      actor: FOUNDER_ACTOR,
+      sessions: [olderGrantedSession, olderGrantedLease],
+      operationSessions: {
+        [OP_VIEWER_1]: OLD_SESSION_ID,
+        // OP_VIEWER_2 intentionally unresolved at launch while OLD_SESSION_ID is active & granted
+      },
+      onMutate: (mutation) => {
+        if (mutation.kind === "sharingInput" && mutation.target === NEW_SESSION_ID) {
+          const pendingNew = makeFounderSession({
+            id: NEW_SESSION_ID,
+            revision: 3,
+            input_requested_by: FOUNDER_ID,
+            input_granted: false,
+            input_lease_id: NEW_LEASE_ID,
+          });
+          const pendingNewLease = makeLease({
+            id: NEW_LEASE_ID,
+            parent_session_id: NEW_SESSION_ID,
+            state: "consented",
+            input_granted: false,
+          });
+          harness.setSessionRecord(pendingNew);
+          harness.setSessionRecord(pendingNewLease);
+          return { ok: true, data: pendingNew };
+        }
+        if (mutation.kind === "sharingReleaseInput" && mutation.target === OLD_SESSION_ID) {
+          const releasedOld = makeFounderSession({
+            id: OLD_SESSION_ID,
+            revision: 7,
+            input_requested_by: "",
+            input_granted: false,
+            input_lease_id: "",
+            input_epoch: 1,
+          });
+          const closedOldLease = makeLease({
+            id: OLD_LEASE_ID,
+            parent_session_id: OLD_SESSION_ID,
+            revision: 4,
+            state: "closed",
+            input_requested_by: "",
+            input_granted: false,
+          });
+          harness.setSessionRecord(releasedOld);
+          harness.setSessionRecord(closedOldLease);
+          return { ok: true, data: releasedOld };
+        }
+        return { ok: true, data: {} };
+      },
+    });
+
+    const viewer1 = render(
+      <div data-testid="viewer-1">
+        <AppProvider>
+          <ModalHost
+            request={{
+              title: "Screen Session (noVNC) · Worker #1",
+              mode: "vnc",
+              command: ["share", "open", WORKER_ID, "--mode", "vnc"],
+              operationId: OP_VIEWER_1,
+              targetAgentId: WORKER_ID,
+              sessionPurpose: "sharing",
+            }}
+          />
+        </AppProvider>
+      </div>,
+    );
+
+    const v1 = within(viewer1.container);
+    await waitFor(() => {
+      expect(v1.getByTestId("vnc-input-status-badge")).toHaveTextContent("Input granted");
+      expect(v1.getByTestId("vnc-input-action")).toHaveTextContent("Release input");
+      expect(v1.getByTestId("vnc-input-status-panel")).toHaveAttribute("data-control-granted", "true");
+    });
+
+    // Open Viewer 2 for the exact same target while Viewer 1 holds an active granted lease
+    const viewer2 = render(
+      <div data-testid="viewer-2">
+        <AppProvider>
+          <ModalHost
+            request={{
+              title: "Screen Session (noVNC) · Worker #2",
+              mode: "vnc",
+              command: ["share", "open", WORKER_ID, "--mode", "vnc"],
+              operationId: OP_VIEWER_2,
+              targetAgentId: WORKER_ID,
+              sessionPurpose: "sharing",
+            }}
+          />
+        </AppProvider>
+      </div>,
+    );
+
+    const v2 = within(viewer2.container);
+
+    // Before OP_VIEWER_2 resolves: Viewer 2 MUST stay view-only with Request input disabled (never Input granted / Release input)
+    await waitFor(() => {
+      expect(v2.getByTestId("vnc-input-status-badge")).toHaveTextContent(/View-only · Binding session/i);
+      expect(v2.getByTestId("vnc-input-action")).toBeDisabled();
+      expect(v2.getByTestId("vnc-input-action")).toHaveTextContent("Request input");
+      expect(v2.getByTestId("vnc-input-disabled-reason")).toHaveTextContent(OP_VIEWER_2);
+    });
+    expect(v2.getByTestId("vnc-input-status-panel")).toHaveAttribute("data-control-granted", "false");
+    expect(v2.getByTestId("vnc-input-status-panel")).toHaveAttribute("data-view-only", "true");
+    expect(v2.queryByText(new RegExp(OLD_SESSION_ID))).toBeNull();
+    expect(v2.queryByText(new RegExp(OLD_LEASE_ID))).toBeNull();
+
+    // Now OP_VIEWER_2 resolves to NEW_SESSION_ID (ungranted) while OLD_SESSION_ID stays granted
+    harness.setSessionRecord(newUngrantedSession);
+    harness.setOperationSession(OP_VIEWER_2, NEW_SESSION_ID);
+
+    await waitFor(
+      () => {
+        expect(v2.getByTestId("vnc-input-status-badge")).toHaveTextContent(/^View-only$/);
+        expect(v2.getByTestId("vnc-input-action")).toBeEnabled();
+        expect(v2.getByTestId("vnc-input-action")).toHaveTextContent("Request input");
+      },
+      { timeout: 3000 },
+    );
+    expect(v2.getByTestId("vnc-input-status-panel")).toHaveAttribute("data-control-granted", "false");
+    expect(v2.getByTestId("vnc-input-status-panel")).toHaveTextContent(NEW_SESSION_ID);
+    expect(v2.queryByText(new RegExp(OLD_SESSION_ID))).toBeNull();
+    expect(v2.queryByText(new RegExp(OLD_LEASE_ID))).toBeNull();
+
+    // Viewer 1 remains granted on OLD_SESSION_ID
+    expect(v1.getByTestId("vnc-input-status-badge")).toHaveTextContent("Input granted");
+    expect(v1.getByTestId("vnc-input-action")).toHaveTextContent("Release input");
+
+    // Requesting input in Viewer 2 MUST target NEW_SESSION_ID, never OLD_SESSION_ID
+    fireEvent.click(v2.getByTestId("vnc-input-action"));
+    await waitFor(() => {
+      expect(v2.getByTestId("vnc-input-status-badge")).toHaveTextContent(
+        /View-only · Pending acknowledgement/i,
+      );
+      expect(v2.getByTestId("vnc-input-action")).toHaveTextContent("Cancel input request");
+    });
+    expect(harness.mutations[0]).toMatchObject({
+      kind: "sharingInput",
+      target: NEW_SESSION_ID,
+      revision: 2,
+      body: { action: "request-input" },
+    });
+
+    // Releasing input in Viewer 1 targets OLD_SESSION_ID cleanly
+    fireEvent.click(v1.getByTestId("vnc-input-action"));
+    await waitFor(() => {
+      expect(v1.getByTestId("vnc-input-status-badge")).toHaveTextContent(/^View-only$/);
+      expect(v1.getByTestId("vnc-input-action")).toHaveTextContent("Request input");
+    });
+    expect(harness.mutations[1]).toMatchObject({
+      kind: "sharingReleaseInput",
+      target: OLD_SESSION_ID,
+      revision: 6,
+      body: { action: "revoke-input" },
+    });
+  });
+
+  it("two-viewer regression: synthesizes a unique open operation when share open omits operationId and sessionId, keeping input disabled until confirmed", async () => {
+    const OLD_SESSION_ID = "session_old_aaa1111111111111111111111111";
+    const OLD_LEASE_ID = "handoff_old_aaa1111111111111111111111111";
+    const NEW_SESSION_ID = "session_new_bbb2222222222222222222222222";
+
+    const olderGrantedSession = makeFounderSession({
+      id: OLD_SESSION_ID,
+      revision: 5,
+      input_requested_by: FOUNDER_ID,
+      input_granted: true,
+      input_lease_id: OLD_LEASE_ID,
+    });
+    const olderGrantedLease = makeLease({
+      id: OLD_LEASE_ID,
+      parent_session_id: OLD_SESSION_ID,
+      revision: 2,
+      state: "active",
+      input_granted: true,
+    });
+    const newUngrantedSession = makeFounderSession({
+      id: NEW_SESSION_ID,
+      revision: 2,
+      input_requested_by: "",
+      input_granted: false,
+      input_lease_id: "",
+    });
+
+    const harness = createSyntheticHarness({
+      actor: FOUNDER_ACTOR,
+      sessions: [olderGrantedSession, olderGrantedLease],
+    });
+
+    render(
+      <AppProvider>
+        <ModalHost
+          request={{
+            title: "Screen Session (noVNC) · Worker (no explicit op)",
+            mode: "vnc",
+            command: ["share", "open", WORKER_ID, "--mode", "vnc"],
+            targetAgentId: WORKER_ID,
+            sessionPurpose: "sharing",
+          }}
+        />
+      </AppProvider>,
+    );
+
+    // Modal must synthesize --operation-id for share open and stay disabled while unresolved
+    await waitFor(() => {
+      expect(harness.openedTerminals.length).toBe(1);
+      expect(screen.getByTestId("vnc-input-status-badge")).toHaveTextContent(
+        /View-only · Binding session/i,
+      );
+      expect(screen.getByTestId("vnc-input-action")).toBeDisabled();
+      expect(screen.getByTestId("vnc-input-action")).toHaveTextContent("Request input");
+    });
+
+    const launchedCmd = harness.openedTerminals[0].command;
+    const opFlagIdx = launchedCmd.indexOf("--operation-id");
+    expect(opFlagIdx).toBeGreaterThanOrEqual(0);
+    const synthesizedOpId = launchedCmd[opFlagIdx + 1];
+    expect(synthesizedOpId).toMatch(/^ui_share_/);
+    expect(screen.getByTestId("vnc-input-status-panel")).toHaveAttribute("data-control-granted", "false");
+    expect(screen.queryByText(new RegExp(OLD_SESSION_ID))).toBeNull();
+
+    // Resolve the synthesized operation to NEW_SESSION_ID (ungranted)
+    harness.setSessionRecord(newUngrantedSession);
+    harness.setOperationSession(synthesizedOpId, NEW_SESSION_ID);
+
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("vnc-input-status-badge")).toHaveTextContent(/^View-only$/);
+        expect(screen.getByTestId("vnc-input-action")).toBeEnabled();
+        expect(screen.getByTestId("vnc-input-action")).toHaveTextContent("Request input");
+        expect(screen.getByTestId("vnc-input-status-panel")).toHaveTextContent(NEW_SESSION_ID);
+      },
+      { timeout: 3000 },
+    );
+    expect(screen.getByTestId("vnc-input-status-panel")).toHaveAttribute("data-control-granted", "false");
+  });
+
+  it("binds explicit session open <ID> strictly and clears prior session state immediately if modal request switches without unmount", async () => {
+    const OLD_SESSION_ID = "session_11111111111111111111111111111111";
+    const OLD_LEASE_ID = "handoff_11111111111111111111111111111111";
+    const NEW_SESSION_ID = "session_22222222222222222222222222222222";
+    const OP_VIEWER_2 = "ui_share_switch_2";
+
+    const olderGrantedSession = makeFounderSession({
+      id: OLD_SESSION_ID,
+      revision: 4,
+      input_requested_by: FOUNDER_ID,
+      input_granted: true,
+      input_lease_id: OLD_LEASE_ID,
+    });
+    const olderGrantedLease = makeLease({
+      id: OLD_LEASE_ID,
+      parent_session_id: OLD_SESSION_ID,
+      revision: 2,
+      state: "active",
+      input_granted: true,
+    });
+    const newUngrantedSession = makeFounderSession({
+      id: NEW_SESSION_ID,
+      revision: 2,
+      input_requested_by: "",
+      input_granted: false,
+      input_lease_id: "",
+    });
+
+    const harness = createSyntheticHarness({
+      actor: FOUNDER_ACTOR,
+      sessions: [olderGrantedSession, olderGrantedLease],
+    });
+
+    const req1: ProtectedTerminalRequest = {
+      id: "term_req_1",
+      title: "Screen Session #1",
+      mode: "vnc",
+      command: ["session", "open", OLD_SESSION_ID],
+      targetAgentId: WORKER_ID,
+      sessionPurpose: "sharing",
+    };
+    const req2: ProtectedTerminalRequest = {
+      id: "term_req_2",
+      title: "Screen Session #2",
+      mode: "vnc",
+      command: ["share", "open", WORKER_ID, "--mode", "vnc"],
+      operationId: OP_VIEWER_2,
+      targetAgentId: WORKER_ID,
+      sessionPurpose: "sharing",
+    };
+
+    const view = render(
+      <AppProvider>
+        <DirectModalHost request={req1} />
+      </AppProvider>,
+    );
+
+    // Explicit `session open OLD_SESSION_ID` binds cleanly to OLD_SESSION_ID
+    await waitFor(() => {
+      expect(screen.getByTestId("vnc-input-status-badge")).toHaveTextContent("Input granted");
+      expect(screen.getByTestId("vnc-input-action")).toHaveTextContent("Release input");
+    });
+
+    // Switching to explicit `session open NEW_SESSION_ID` before NEW_SESSION_ID exists must stay disabled and never show OLD_SESSION_ID
+    const reqExplicitNew: ProtectedTerminalRequest = {
+      id: "term_req_explicit_new",
+      title: "Screen Session #New",
+      mode: "vnc",
+      command: ["session", "open", NEW_SESSION_ID],
+      targetAgentId: WORKER_ID,
+      sessionPurpose: "sharing",
+    };
+    view.rerender(
+      <AppProvider>
+        <DirectModalHost request={reqExplicitNew} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("vnc-input-status-badge")).toHaveTextContent(/View-only · Session pending/i);
+      expect(screen.getByTestId("vnc-input-action")).toBeDisabled();
+      expect(screen.getByTestId("vnc-input-action")).toHaveTextContent("Request input");
+    });
+    expect(screen.getByTestId("vnc-input-status-panel")).toHaveAttribute("data-control-granted", "false");
+    expect(screen.queryByText(new RegExp(OLD_SESSION_ID))).toBeNull();
+    expect(screen.queryByText(new RegExp(OLD_LEASE_ID))).toBeNull();
+
+    // Swap request prop without unmounting -> must immediately drop granted state and stay disabled until OP_VIEWER_2 resolves
+    view.rerender(
+      <AppProvider>
+        <DirectModalHost request={req2} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("vnc-input-status-badge")).toHaveTextContent(
+        /View-only · Binding session/i,
+      );
+      expect(screen.getByTestId("vnc-input-action")).toBeDisabled();
+      expect(screen.getByTestId("vnc-input-action")).toHaveTextContent("Request input");
+    });
+    expect(screen.getByTestId("vnc-input-status-panel")).toHaveAttribute("data-control-granted", "false");
+    expect(screen.queryByText(new RegExp(OLD_SESSION_ID))).toBeNull();
+
+    // Resolve OP_VIEWER_2 to ungranted NEW_SESSION_ID
+    harness.setSessionRecord(newUngrantedSession);
+    harness.setOperationSession(OP_VIEWER_2, NEW_SESSION_ID);
+
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("vnc-input-status-badge")).toHaveTextContent(/^View-only$/);
+        expect(screen.getByTestId("vnc-input-action")).toBeEnabled();
+        expect(screen.getByTestId("vnc-input-action")).toHaveTextContent("Request input");
+        expect(screen.getByTestId("vnc-input-status-panel")).toHaveTextContent(NEW_SESSION_ID);
+      },
+      { timeout: 3000 },
+    );
+    expect(screen.getByTestId("vnc-input-status-panel")).toHaveAttribute("data-control-granted", "false");
   });
 });

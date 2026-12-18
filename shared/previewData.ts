@@ -8,6 +8,7 @@ import type {
 } from "./types.js";
 import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
 import { queryKey } from "./commands.js";
+import { validateMentionAcknowledgeBody, validateMentionTarget } from "./mentions.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -315,6 +316,7 @@ export class PreviewCLIEngine {
           author_id: author,
           body: `${isWorklog ? "Worklog" : "Comment"} #${i + 1}: ${topic}`,
           reply_to_id: i > 0 && i % 5 === 0 ? prevId : null,
+          generation: 1,
           revision: 1,
           created_at: ts,
           edited_at: i % 9 === 0 ? ts + 90 : null,
@@ -483,15 +485,21 @@ export class PreviewCLIEngine {
         entry_id: PREVIEW_IDS.entry1,
         from_id: PREVIEW_IDS.atlas,
         excerpt: "@{Mira} Ready for independent verification on Polish the onboarding flow.",
+        generation: 1,
+        state: "pending",
         handled: false,
         created_at: now - 420,
       },
       {
         id: "mention_02",
+        task_id: PREVIEW_IDS.taskChecklist,
+        entry_id: makeHexId("entry", 1060),
         room_id: PREVIEW_IDS.projectRoom,
         room_message_id: rmsg3,
         from_id: PREVIEW_IDS.atlas,
         excerpt: "@{Mira} Uploaded the updated latency chart and ready for verification.",
+        generation: 1,
+        state: "pending",
         handled: false,
         created_at: now - 120,
       },
@@ -1306,7 +1314,13 @@ function encodeUtf8Base64(text: string): string {
         });
       }
       case "mentions":
-        return ok({ items: this.mentions, next_cursor: null });
+        return ok({
+          items: this.mentions.filter((m) => {
+            const state = asString(m.state);
+            return state ? state === "pending" : !asBool(m.handled);
+          }),
+          next_cursor: null,
+        });
       case "note": {
         const key = q.scope === "company" ? "company" : `${q.scope}:${q.id ?? ""}`;
         return ok(
@@ -1598,12 +1612,23 @@ function encodeUtf8Base64(text: string): string {
       case "commentEdit": {
         const idx = this.entries.findIndex((e) => e.id === mutation.target);
         if (idx === -1) throw { code: "not-found", message: "Comment not found.", retryable: false };
+        const nextBody = asString(body.body) ?? asString(this.entries[idx].body) ?? "";
+        const nextGeneration = (asNumber(this.entries[idx].generation) ?? 1) + 1;
         this.entries[idx] = {
           ...this.entries[idx],
-          body: asString(body.body) ?? this.entries[idx].body,
+          body: nextBody,
+          generation: nextGeneration,
           revision: (asNumber(this.entries[idx].revision) ?? 1) + 1,
           edited_at: now,
         };
+        for (const m of this.mentions) {
+          if (asString(m.entry_id) === mutation.target) {
+            m.generation = nextGeneration;
+            m.state = "pending";
+            m.handled = false;
+            m.excerpt = nextBody;
+          }
+        }
         result = this.entries[idx];
         break;
       }
@@ -1715,9 +1740,38 @@ function encodeUtf8Base64(text: string): string {
         break;
       }
       case "mentionAcknowledge": {
-        const m = this.mentions.find((x) => x.id === mutation.target);
-        if (m) m.handled = true;
-        result = m ?? { id: mutation.target ?? "", handled: true };
+        const targetEntryId = validateMentionTarget(mutation.target);
+        const validated = validateMentionAcknowledgeBody(mutation.body);
+        const m = this.mentions.find(
+          (x) => asString(x.entry_id) === targetEntryId || asString(x.id) === targetEntryId,
+        );
+        if (!m) {
+          throw { code: "not-found", message: "Mention not found.", retryable: false };
+        }
+        const currentGen = asNumber(m.generation) ?? 1;
+        if (currentGen !== validated.generation) {
+          throw {
+            code: "conflict",
+            message: "comment assignment, mention or body generation changed",
+            retryable: false,
+          };
+        }
+        const currentState = asString(m.state) ?? (asBool(m.handled) ? "handled" : "pending");
+        if (currentState !== "pending" && currentState !== validated.state) {
+          throw {
+            code: "conflict",
+            message: "attention is already disposed",
+            retryable: false,
+          };
+        }
+        m.state = validated.state;
+        m.handled = true;
+        result = {
+          entry_id: asString(m.entry_id) ?? targetEntryId,
+          task_id: asString(m.task_id) ?? "",
+          generation: currentGen,
+          state: validated.state,
+        };
         break;
       }
       case "projectCreate": {

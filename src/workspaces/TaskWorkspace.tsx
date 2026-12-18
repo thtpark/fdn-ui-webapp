@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Bookmark,
   CheckCircle2,
   Clock,
@@ -15,8 +16,10 @@ import {
 } from "lucide-react";
 import type { JSONObject, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import { extractMentionInfo } from "@shared/mentions";
 import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
 import { useApp } from "../state/AppContext";
+import { useMentionAcknowledge } from "../state/useMentionAcknowledge";
 import { EntityTimestamp, formatRelative, JSONInspector, StateBadge } from "../components/Common";
 import { EntityLinkButton } from "../components/EntityLink";
 import { MarkdownContent } from "../components/MarkdownContent";
@@ -48,7 +51,6 @@ export const TaskWorkspace: React.FC = () => {
     loadResource,
     openEditor,
     navigate,
-    executeMutation,
     manualAvailable,
     resolveEntityLabel,
   } = useApp();
@@ -56,6 +58,10 @@ export const TaskWorkspace: React.FC = () => {
   const [activityFilter, setActivityFilter] = useState<"all" | "comment" | "worklog" | "run">("all");
   const [newFilterName, setNewFilterName] = useState("");
   const [showSaveFilter, setShowSaveFilter] = useState(false);
+  const { handlingKey, mentionError, clearMentionError, acknowledgeMention } = useMentionAcknowledge({
+    extraRefreshQueries: (info) =>
+      info.taskId ? [{ kind: "discussion", id: info.taskId }] : [],
+  });
 
   const tasksQuery: ReadQuery = {
     kind: "tasks",
@@ -110,8 +116,8 @@ export const TaskWorkspace: React.FC = () => {
       done: asNumber(summaryObj?.done) ?? asNumber(nested?.done) ?? 0,
     };
   })();
-  const mentions = extractItems(getResource(mentionsQ).value).filter((m) =>
-    asString(m.state) ? asString(m.state) === "pending" : !asBool(m.handled),
+  const mentions = extractItems(getResource(mentionsQ).value).filter(
+    (m) => !extractMentionInfo(m).handled,
   );
 
   const awaitingVerification = useMemo(
@@ -752,20 +758,43 @@ export const TaskWorkspace: React.FC = () => {
                 <div className="row-between" style={{ marginBottom: 6 }}>
                   <span className="field-label">PENDING MENTIONS ({mentions.length})</span>
                 </div>
+                {mentionError && (
+                  <div className="error-notice" role="alert" style={{ marginBottom: 8 }}>
+                    <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                    <span style={{ flex: 1 }}>{mentionError}</span>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      aria-label="Dismiss mention error"
+                      onClick={clearMentionError}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                )}
                 {mentions.length === 0 ? (
                   <div className="small muted">No pending mentions.</div>
                 ) : (
-                  mentions.map((m) => {
-                    const mid = asString(m.id) ?? asString(m.entry_id) ?? "";
-                    const mTaskId = asString(m.task_id);
+                  mentions.map((m, idx) => {
+                    const info = extractMentionInfo(m);
+                    const mid = info.entryId;
+                    const mTaskId = info.taskId;
+                    const generation = info.generation;
+                    const mentionKey = `${mid || `mention_${idx}`}:${generation ?? 0}`;
                     const excerpt =
                       asString(m.excerpt) ??
                       (mTaskId ? `Mention in ${resolveEntityLabel(mTaskId)}` : `Mention ${mid}`);
                     return (
-                    <div key={mid} className="card" style={{ padding: 10, marginBottom: 6 }}>
+                    <div key={mentionKey} className="card" style={{ padding: 10, marginBottom: 6 }}>
                       <div className="small">
                         <MarkdownContent text={excerpt} />
                       </div>
+                      {(generation !== undefined || mid) && (
+                        <div className="row small muted" style={{ gap: 8, marginTop: 4 }}>
+                          {generation !== undefined && <span>Gen {generation}</span>}
+                          {mid && <span className="mono">{mid}</span>}
+                        </div>
+                      )}
                       <div className="row-between" style={{ marginTop: 6 }}>
                         <button
                           type="button"
@@ -780,15 +809,10 @@ export const TaskWorkspace: React.FC = () => {
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={!manualAvailable}
-                          onClick={() =>
-                            void executeMutation(
-                              { kind: "mentionAcknowledge", target: mid },
-                              { refreshQueries: [{ kind: "mentions" }] },
-                            )
-                          }
+                          disabled={!manualAvailable || !info.canHandle || handlingKey !== null}
+                          onClick={() => void acknowledgeMention(m)}
                         >
-                          Handle
+                          {handlingKey === mentionKey ? "Handling..." : "Handle"}
                         </button>
                       </div>
                     </div>

@@ -27,7 +27,7 @@ import {
 } from "@shared/navigation";
 import { parseEntityId, type EntityReference } from "@shared/entityReference";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
-import { api, connectEventSocket } from "../api/client";
+import { ApiError, api, connectEventSocket } from "../api/client";
 
 declare global {
   interface Window {
@@ -101,8 +101,21 @@ export interface AppContextValue {
   refreshCore: () => Promise<void>;
   executeMutation: (
     mutation: Mutation,
-    opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-  ) => Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }>;
+    opts?: {
+      operationId?: string;
+      draftKey?: string;
+      refreshQueries?: ReadQuery[];
+      refreshOnError?: boolean;
+      suppressErrorNotice?: boolean;
+    },
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    errorCode?: string;
+    retryable?: boolean;
+    operationId?: string;
+    result?: JSONValue;
+  }>;
   acknowledgeRoomRead: (roomId: string, upToMessageId?: string) => Promise<void>;
   proposals: ProposalRecord[];
   refreshProposals: () => Promise<void>;
@@ -454,8 +467,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const executeMutation = useCallback(
     async (
       mutation: Mutation,
-      opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-    ): Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }> => {
+      opts?: {
+        operationId?: string;
+        draftKey?: string;
+        refreshQueries?: ReadQuery[];
+        refreshOnError?: boolean;
+        suppressErrorNotice?: boolean;
+      },
+    ): Promise<{
+      ok: boolean;
+      error?: string;
+      errorCode?: string;
+      retryable?: boolean;
+      operationId?: string;
+      result?: JSONValue;
+    }> => {
+      const dedupeQueries = (queries: ReadQuery[]): ReadQuery[] => {
+        const seen = new Map<string, ReadQuery>();
+        for (const q of queries) {
+          seen.set(queryKey(q), q);
+        }
+        return Array.from(seen.values());
+      };
+
       setWriting(true);
       try {
         const res = await api.mutate({
@@ -465,21 +499,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
         setSnapshot(res.snapshot);
         await refreshProposals();
-        if (opts?.refreshQueries) {
-          await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
+        const extraQueries = opts?.refreshQueries ?? [];
+        const coreRefresh: ReadQuery[] = [
+          { kind: "agents" },
+          { kind: "rooms" },
+          { kind: "tasks", limit: 200 },
+          { kind: "taskSummary" },
+        ];
+        if (mutation.kind === "mentionAcknowledge") {
+          coreRefresh.push({ kind: "mentions" });
         }
-        await Promise.all([
-          loadResource({ kind: "agents" }),
-          loadResource({ kind: "rooms" }),
-          loadResource({ kind: "tasks", limit: 200 }),
-          loadResource({ kind: "taskSummary" }),
-        ]);
+        await Promise.all(
+          dedupeQueries([...extraQueries, ...coreRefresh]).map((q) => loadResource(q)),
+        );
         return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setNotice(msg);
+        const errorCode = err instanceof ApiError ? err.code : undefined;
+        const retryable = err instanceof ApiError ? err.retryable : undefined;
+        if (!opts?.suppressErrorNotice) {
+          setNotice(msg);
+        }
         await refreshProposals();
-        return { ok: false, error: msg };
+        if (opts?.refreshOnError && opts?.refreshQueries?.length) {
+          await Promise.all(dedupeQueries(opts.refreshQueries).map((q) => loadResource(q)));
+        }
+        return { ok: false, error: msg, errorCode, retryable };
       } finally {
         setWriting(false);
       }

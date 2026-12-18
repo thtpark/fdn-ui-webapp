@@ -1,5 +1,6 @@
 import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
 import { asArray, asBool, asNumber, asString } from "./types.js";
+import { validateMentionAcknowledgeBody, validateMentionTarget } from "./mentions.js";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
@@ -436,6 +437,15 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     return { args, usesStdin: false };
   }
 
+  if (mutation.kind === "mentionAcknowledge") {
+    const entryId = validateMentionTarget(target);
+    validateMentionAcknowledgeBody(mutation.body);
+    return {
+      args: ["mention", "acknowledge", entryId, "--input", "-"],
+      usesStdin: true,
+    };
+  }
+
   const table: Partial<Record<Mutation["kind"], { prefix: string[]; needsTarget?: boolean }>> = {
     taskCreate: { prefix: ["task", "create"] },
     taskChange: { prefix: ["task", "change"], needsTarget: true },
@@ -458,7 +468,6 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     agentPreferences: { prefix: ["agent", "preferences"], needsTarget: true },
     usageReset: { prefix: ["agent", "usage-reset"], needsTarget: true },
     usageReport: { prefix: ["agent", "usage-report"] },
-    mentionAcknowledge: { prefix: ["mention", "acknowledge"], needsTarget: true },
     requestReport: { prefix: ["message", "request-report"], needsTarget: true },
     signInRequest: { prefix: ["agent", "request-sign-in"], needsTarget: true },
     assistanceGrant: { prefix: ["assistance", "grant"] },

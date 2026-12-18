@@ -19,6 +19,7 @@ import type {
 } from "../shared/types.js";
 import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "../shared/types.js";
 import { checkWritePolicy } from "../shared/writePolicy.js";
+import { validateMentionAcknowledgeBody, validateMentionTarget } from "../shared/mentions.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
 import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "./cliClient.js";
@@ -567,6 +568,31 @@ export class FoundationLocalServer {
           ok: false,
           error: { code: "permission-denied", message: policy.reason ?? "Write policy denied.", retryable: false },
         });
+      }
+
+      if (body.mutation.kind === "mentionAcknowledge") {
+        try {
+          const entryId = validateMentionTarget(body.mutation.target);
+          const validated = validateMentionAcknowledgeBody(body.mutation.body);
+          body.mutation = {
+            ...body.mutation,
+            target: entryId,
+            body: {
+              generation: validated.generation,
+              state: validated.state,
+            },
+          };
+        } catch (err) {
+          const failure = err as Partial<CLIFailure>;
+          return sendJson(res, 400, {
+            ok: false,
+            error: {
+              code: failure.code ?? "invalid",
+              message: failure.message ?? (err instanceof Error ? err.message : String(err)),
+              retryable: false,
+            },
+          });
+        }
       }
 
       const opId = body.operationId || `ui_${crypto.randomUUID()}`;

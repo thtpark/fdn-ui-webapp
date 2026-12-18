@@ -91,6 +91,7 @@ class ObserverSession {
   private closed = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectDelayMs = 1000;
+  private subscriptionSyncNeeded = false;
 
   constructor(private readonly settings: ConnectionSettings) {}
 
@@ -258,7 +259,11 @@ class ObserverSession {
         this.emit({ type: "failure", failure: fault });
         this.emit({ type: "connection", live: false });
       } else {
-        this.emit({ type: "connection", live: asBool(asObject(obj.data)?.live) === true });
+        const live = asBool(asObject(obj.data)?.live) === true;
+        this.emit({ type: "connection", live });
+        if (live && this.subscriptionSyncNeeded && this.subscriptions.size > 0) {
+          void this.subscribe(Array.from(this.subscriptions.values())).catch(() => {});
+        }
       }
     }
   }
@@ -293,8 +298,17 @@ class ObserverSession {
       if (map.size >= 32) break;
     }
     this.subscriptions = map;
-    if (!this.child && map.size === 0) return;
-    await this.request({ op: "subscribe", queries: Array.from(map.values()) });
+    if (!this.child && map.size === 0) {
+      this.subscriptionSyncNeeded = false;
+      return;
+    }
+    this.subscriptionSyncNeeded = false;
+    try {
+      await this.request({ op: "subscribe", queries: Array.from(map.values()) });
+    } catch (err) {
+      this.subscriptionSyncNeeded = true;
+      throw err;
+    }
   }
 
   private scheduleReconnect(): void {

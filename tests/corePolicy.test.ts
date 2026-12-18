@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
+import {
+  buildGlobalArgs,
+  buildMutationArguments,
+  buildReadArguments,
+  normalizeDiscussionItems,
+  queryKey,
+  taskDiscussionQuery,
+} from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
 import { checkWritePolicy } from "../shared/writePolicy";
@@ -94,6 +101,37 @@ describe("CLI commands, policies, and entity references", () => {
     expect(queryKey({ kind: "roomMessages", id: "room_1", limit: 0 })).toBe(
       queryKey({ kind: "roomMessages", id: "room_1" }),
     );
+    expect(taskDiscussionQuery("task_1")).toEqual({ kind: "discussion", id: "task_1", limit: 50 });
+    expect(queryKey(taskDiscussionQuery("task_1"))).toBe(
+      queryKey({ kind: "discussion", id: "task_1" }),
+    );
+    expect(queryKey({ kind: "discussion", id: "task_1", limit: 50 })).toBe(
+      queryKey({ kind: "discussion", id: "task_1", limit: 0 }),
+    );
+    expect(queryKey({ kind: "discussion", id: "task_1", limit: 25 })).not.toBe(
+      queryKey({ kind: "discussion", id: "task_1", limit: 50 }),
+    );
+    expect(queryKey(taskDiscussionQuery("task_1", "cursor_2"))).not.toBe(
+      queryKey(taskDiscussionQuery("task_1")),
+    );
+    expect(queryKey(taskDiscussionQuery("task_1"))).not.toBe(
+      queryKey(taskDiscussionQuery("task_2")),
+    );
+
+    const normalized = normalizeDiscussionItems(
+      [
+        { id: "comment_1", task_id: "task_1", kind: "comment", body: "v1", revision: 1, updated_at: 10 },
+        { id: "comment_1", task_id: "task_1", kind: "comment", body: "v2", revision: 2, updated_at: 20 },
+        { id: "comment_1", task_id: "task_1", kind: "comment", body: "stale", revision: 1, updated_at: 5 },
+        { id: "comment_other", task_id: "task_2", kind: "comment", body: "wrong task", revision: 1, updated_at: 30 },
+        { id: "worklog_1", task_id: "task_1", kind: "worklog", body: "progress", revision: 1, updated_at: 15 },
+      ],
+      "task_1",
+    );
+    expect(normalized.map((e) => `${e.id}:${e.body}`)).toEqual([
+      "comment_1:v2",
+      "worklog_1:progress",
+    ]);
     expect(
       buildGlobalArgs(
         { executable: "/usr/local/bin/agent-cli", configuration: "/etc/fdn/config.json" },

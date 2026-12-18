@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bookmark,
   CheckCircle2,
@@ -7,6 +7,7 @@ import {
   List,
   MessageSquare,
   Plus,
+  RefreshCw,
   Repeat,
   Search,
   Sparkles,
@@ -15,7 +16,9 @@ import {
 } from "lucide-react";
 import type { JSONObject, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import { normalizeDiscussionItems, taskDiscussionQuery } from "@shared/commands";
 import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
+import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, formatRelative, JSONInspector, StateBadge } from "../components/Common";
 import { EntityLinkButton } from "../components/EntityLink";
@@ -56,6 +59,16 @@ export const TaskWorkspace: React.FC = () => {
   const [activityFilter, setActivityFilter] = useState<"all" | "comment" | "worklog" | "run">("all");
   const [newFilterName, setNewFilterName] = useState("");
   const [showSaveFilter, setShowSaveFilter] = useState(false);
+  const [extraDiscussion, setExtraDiscussion] = useState<{
+    taskId: string;
+    items: JSONObject[];
+    nextCursor: string;
+    loadedPages: number;
+    loading: boolean;
+    error: string | null;
+  }>({ taskId: "", items: [], nextCursor: "", loadedPages: 0, loading: false, error: null });
+  const activeTaskIdRef = useRef<string | undefined>(selectedTaskId);
+  activeTaskIdRef.current = selectedTaskId;
 
   const tasksQuery: ReadQuery = {
     kind: "tasks",
@@ -143,22 +156,98 @@ export const TaskWorkspace: React.FC = () => {
   }, [selectedTaskId, getResource, allTasks]);
 
   useEffect(() => {
+    setExtraDiscussion({
+      taskId: selectedTaskId ?? "",
+      items: [],
+      nextCursor: "",
+      loadedPages: 0,
+      loading: false,
+      error: null,
+    });
     if (!selectedTaskId) return;
     void loadResource({ kind: "task", id: selectedTaskId });
-    void loadResource({ kind: "discussion", id: selectedTaskId, limit: 50 });
+    void loadResource(taskDiscussionQuery(selectedTaskId));
     void loadResource({ kind: "runs", id: selectedTaskId });
     void loadResource({ kind: "taskHistory", id: selectedTaskId });
     void loadResource({ kind: "taskRecurrence", id: selectedTaskId });
     void loadResource({ kind: "taskOccurrences", id: selectedTaskId });
-  }, [selectedTaskId]);
+  }, [selectedTaskId, loadResource]);
+
+  const discussionQuery = useMemo(
+    () => (selectedTaskId ? taskDiscussionQuery(selectedTaskId) : undefined),
+    [selectedTaskId],
+  );
+  const discussionState = discussionQuery ? getResource(discussionQuery) : undefined;
+  const page1DiscussionItems = useMemo(
+    () => extractItems(discussionState?.value),
+    [discussionState?.value],
+  );
+  const page1NextCursor = asString(asObject(discussionState?.value)?.next_cursor) ?? "";
+  const extraForCurrentTask = extraDiscussion.taskId === selectedTaskId ? extraDiscussion : null;
+  const effectiveNextCursor =
+    extraForCurrentTask && extraForCurrentTask.loadedPages > 0
+      ? extraForCurrentTask.nextCursor
+      : page1NextCursor;
 
   const discussionItems = useMemo(
     () =>
       selectedTaskId
-        ? extractItems(getResource({ kind: "discussion", id: selectedTaskId, limit: 50 }).value)
+        ? normalizeDiscussionItems(
+            [...page1DiscussionItems, ...(extraForCurrentTask?.items ?? [])],
+            selectedTaskId,
+          )
         : [],
-    [selectedTaskId, getResource],
+    [selectedTaskId, page1DiscussionItems, extraForCurrentTask?.items],
   );
+
+  const handleRefreshDiscussion = (tid: string) => {
+    setExtraDiscussion({
+      taskId: tid,
+      items: [],
+      nextCursor: "",
+      loadedPages: 0,
+      loading: false,
+      error: null,
+    });
+    void loadResource({ kind: "task", id: tid });
+    void loadResource(taskDiscussionQuery(tid));
+    void loadResource({ kind: "runs", id: tid });
+  };
+
+  const handleLoadMoreDiscussion = async (tid: string, cursor: string) => {
+    if (!tid || !cursor) return;
+    setExtraDiscussion((prev) => ({
+      taskId: tid,
+      items: prev.taskId === tid ? prev.items : [],
+      nextCursor: cursor,
+      loadedPages: prev.taskId === tid ? prev.loadedPages : 0,
+      loading: true,
+      error: null,
+    }));
+    try {
+      const { response } = await api.query(taskDiscussionQuery(tid, cursor));
+      if (activeTaskIdRef.current !== tid) return;
+      const nextItems = extractItems(response.data);
+      const nextCursor = asString(asObject(response.data)?.next_cursor) ?? "";
+      setExtraDiscussion((prev) => {
+        if (prev.taskId !== tid) return prev;
+        return {
+          taskId: tid,
+          items: normalizeDiscussionItems([...prev.items, ...nextItems], tid),
+          nextCursor,
+          loadedPages: prev.loadedPages + 1,
+          loading: false,
+          error: null,
+        };
+      });
+    } catch (err) {
+      if (activeTaskIdRef.current !== tid) return;
+      const message = err instanceof Error ? err.message : String(err);
+      setExtraDiscussion((prev) =>
+        prev.taskId === tid ? { ...prev, loading: false, error: message } : prev,
+      );
+    }
+  };
   const runItems = useMemo(
     () => (selectedTaskId ? extractItems(getResource({ kind: "runs", id: selectedTaskId }).value) : []),
     [selectedTaskId, getResource],
@@ -194,7 +283,13 @@ export const TaskWorkspace: React.FC = () => {
         });
       }
     }
-    return items.sort((a, b) => b.ts - a.ts);
+    return items.sort((a, b) => {
+      if (b.ts !== a.ts) return b.ts - a.ts;
+      const ub = asNumber(b.data.updated_at) ?? asNumber(b.data.edited_at) ?? 0;
+      const ua = asNumber(a.data.updated_at) ?? asNumber(a.data.edited_at) ?? 0;
+      if (ub !== ua) return ub - ua;
+      return (asString(b.data.id) ?? "").localeCompare(asString(a.data.id) ?? "");
+    });
   }, [discussionItems, runItems, activityFilter]);
 
   const renderTaskRow = (task: JSONObject) => {
@@ -488,6 +583,14 @@ export const TaskWorkspace: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-sm"
+                      disabled={!snapshot.connected}
+                      onClick={() => handleRefreshDiscussion(tid)}
+                    >
+                      <RefreshCw size={12} /> Refresh
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
                       disabled={!manualAvailable}
                       onClick={() => openEditor({ kind: "commentAdd", target: tid })}
                     >
@@ -505,11 +608,11 @@ export const TaskWorkspace: React.FC = () => {
                 </div>
 
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  {combinedActivity.slice(0, 30).map((item) => {
+                  {combinedActivity.map((item) => {
                     const id = asString(item.data.id) ?? String(item.ts);
                     if (item.kind === "run") {
                       return (
-                        <div key={id} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-elevated)" }}>
+                        <div key={`run:${id}`} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-elevated)" }}>
                           <div className="row-between">
                             <div className="row">
                               <StateBadge text={`Run · ${asString(item.data.state) ?? "completed"}`} />
@@ -523,31 +626,45 @@ export const TaskWorkspace: React.FC = () => {
                     }
                     const authorId = asString(item.data.author_id) ?? "";
                     const isMine = authorId === snapshot.actor?.id;
+                    const isEdited =
+                      Boolean(asNumber(item.data.edited_at)) ||
+                      (asNumber(item.data.revision) ?? 1) > 1;
+                    const replyParentId =
+                      asString(item.data.parent_id) ?? asString(item.data.reply_to_id);
                     return (
-                      <div key={id} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)" }}>
+                      <div
+                        key={`${item.kind}:${id}`}
+                        data-testid="discussion-entry"
+                        data-entry-id={id}
+                        data-task-id={tid}
+                        style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)" }}
+                      >
                         <div className="row-between">
                           <div className="row">
                             <strong>{resolveEntityLabel(authorId)}</strong>
                             <StateBadge text={item.kind} />
                             <EntityTimestamp seconds={item.ts} />
-                            {asNumber(item.data.edited_at) && <span className="small muted">(edited)</span>}
+                            {isEdited && <span className="small muted">(edited)</span>}
                           </div>
                           <div className="row">
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              disabled={!manualAvailable}
-                              onClick={() =>
-                                openEditor({
-                                  kind: "commentAdd",
-                                  target: tid,
-                                  initial: { reply_to_id: id },
-                                  contextTitle: "Reply",
-                                })
-                              }
-                            >
-                              Reply
-                            </button>
+                            {item.kind === "comment" && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                disabled={!manualAvailable}
+                                onClick={() =>
+                                  openEditor({
+                                    kind: "commentAdd",
+                                    target: tid,
+                                    draftKey: `commentAdd:${tid}:${id}`,
+                                    initial: { parent_id: id },
+                                    contextTitle: "Reply",
+                                  })
+                                }
+                              >
+                                Reply
+                              </button>
+                            )}
                             {isMine && item.kind === "comment" && (
                               <button
                                 type="button"
@@ -567,9 +684,9 @@ export const TaskWorkspace: React.FC = () => {
                             )}
                           </div>
                         </div>
-                        {asString(item.data.reply_to_id) && (
+                        {replyParentId && (
                           <div className="small muted" style={{ marginTop: 4 }}>
-                            In reply to <code className="inline-code">{asString(item.data.reply_to_id)?.slice(0, 14)}</code>
+                            In reply to <code className="inline-code">{replyParentId.slice(0, 14)}</code>
                           </div>
                         )}
                         <div style={{ marginTop: 6 }}>
@@ -581,6 +698,26 @@ export const TaskWorkspace: React.FC = () => {
                       </div>
                     );
                   })}
+                  {effectiveNextCursor && activityFilter !== "run" && (
+                    <div className="row-between" style={{ paddingTop: 4 }}>
+                      <span className="small muted">
+                        Showing {discussionItems.length} discussion entries (more available)
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={!snapshot.connected || Boolean(extraForCurrentTask?.loading)}
+                        onClick={() => void handleLoadMoreDiscussion(tid, effectiveNextCursor)}
+                      >
+                        {extraForCurrentTask?.loading ? "Loading..." : "Load more"}
+                      </button>
+                    </div>
+                  )}
+                  {extraForCurrentTask?.error && (
+                    <div className="small" style={{ color: "var(--red)" }}>
+                      Failed to load more discussion: {extraForCurrentTask.error}
+                    </div>
+                  )}
                 </div>
               </div>
 

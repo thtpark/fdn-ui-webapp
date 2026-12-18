@@ -1,8 +1,241 @@
-import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
+import type { ConnectionSettings, JSONObject, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
 import { asArray, asBool, asNumber, asString } from "./types.js";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
+const MAX_PUBLICATION_TITLE_BYTES = 512;
+const MAX_PUBLICATION_BODY_BYTES = 65536;
+const MAX_PUBLICATION_ATTACHMENTS = 32;
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
+const TARGET_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const UTF8_ENCODER = new TextEncoder();
+
+function utf8ByteLength(value: string): number {
+  return UTF8_ENCODER.encode(value).length;
+}
+
+export const SUPPORTED_PUBLICATION_KINDS = new Set<string>(["file", "diary", "skill", "idea"]);
+export const SUPPORTED_PUBLICATION_SCOPES = new Set<string>(["company", "project", "agent"]);
+export const SUPPORTED_PUBLICATION_CREATE_FIELDS = new Set<string>([
+  "operation_id",
+  "expected_revision",
+  "kind",
+  "scope",
+  "target_id",
+  "title",
+  "body",
+  "attachment_ids",
+  "allow_project_edits",
+]);
+
+export function isValidScopedTargetId(scope: "project" | "agent", value: string): boolean {
+  const prefix = `${scope}_`;
+  return value.startsWith(prefix) && value.length > prefix.length && TARGET_ID_PATTERN.test(value);
+}
+
+export function isEligiblePublicationProject(project: JSONObject | undefined): boolean {
+  if (!project) return false;
+  const id = asString(project.id)?.trim() ?? "";
+  if (!isValidScopedTargetId("project", id)) return false;
+  if (asBool(project.archived) === true) return false;
+  return true;
+}
+
+export function getEligiblePublicationProjects(projects: JSONObject[]): JSONObject[] {
+  const seen = new Set<string>();
+  const eligible: JSONObject[] = [];
+  for (const project of projects) {
+    if (!isEligiblePublicationProject(project)) continue;
+    const id = (asString(project.id) ?? "").trim();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    eligible.push(project);
+  }
+  return eligible;
+}
+
+export interface PublicationCreateInput {
+  kind: string;
+  scope: string;
+  targetId?: string;
+  title: string;
+  body: string;
+  attachmentIds?: string[];
+  allowProjectEdits?: boolean;
+  eligibleProjectIds?: ReadonlySet<string>;
+}
+
+export function buildPublicationCreatePayload(
+  input: PublicationCreateInput,
+): { ok: true; body: JSONObject } | { ok: false; error: string } {
+  const kind = input.kind.trim();
+  if (!SUPPORTED_PUBLICATION_KINDS.has(kind)) {
+    return { ok: false, error: "Choose a supported publication kind (diary, skill, idea, or file)." };
+  }
+  const scope = input.scope.trim();
+  if (scope !== "company" && scope !== "project") {
+    return { ok: false, error: "Choose either Company or Project scope." };
+  }
+
+  let targetId: string | undefined;
+  if (scope === "project") {
+    const candidate = (input.targetId ?? "").trim();
+    if (!candidate) {
+      return {
+        ok: false,
+        error: "Select an eligible project before creating a project publication.",
+      };
+    }
+    if (!isValidScopedTargetId("project", candidate)) {
+      return {
+        ok: false,
+        error: "Select a valid project before creating a project publication.",
+      };
+    }
+    if (input.eligibleProjectIds && !input.eligibleProjectIds.has(candidate)) {
+      return {
+        ok: false,
+        error: "The selected project is archived or unavailable. Choose an active project.",
+      };
+    }
+    targetId = candidate;
+  } else if (input.allowProjectEdits) {
+    return {
+      ok: false,
+      error: "Delegated editing is limited to an explicit project scope.",
+    };
+  }
+
+  const title = input.title.trim();
+  if (!title) {
+    return { ok: false, error: "Publication title is required." };
+  }
+  if (utf8ByteLength(title) > MAX_PUBLICATION_TITLE_BYTES || title.includes("\0")) {
+    return {
+      ok: false,
+      error: "Publication title must be 512 bytes or fewer and contain no NUL bytes.",
+    };
+  }
+
+  const attachmentIds = (input.attachmentIds ?? []).map((id) => id.trim()).filter(Boolean);
+  if (attachmentIds.length > MAX_PUBLICATION_ATTACHMENTS) {
+    return { ok: false, error: "A publication may include at most 32 attachments." };
+  }
+  if (kind === "file" && attachmentIds.length === 0) {
+    return { ok: false, error: "A file publication requires an explicitly published attachment." };
+  }
+
+  if (
+    (attachmentIds.length === 0 && !input.body.trim()) ||
+    utf8ByteLength(input.body) > MAX_PUBLICATION_BODY_BYTES ||
+    input.body.includes("\0")
+  ) {
+    return {
+      ok: false,
+      error:
+        "Publication Markdown content is required (unless attaching published files) and must be 65,536 bytes or fewer without NUL bytes.",
+    };
+  }
+
+  const body: JSONObject = {
+    kind,
+    scope,
+    title,
+    body: input.body,
+    attachment_ids: attachmentIds,
+  };
+  if (scope === "project" && targetId) {
+    body.target_id = targetId;
+  }
+  if (typeof input.allowProjectEdits === "boolean") {
+    body.allow_project_edits = scope === "project" ? input.allowProjectEdits : false;
+  }
+  return { ok: true, body };
+}
+
+export function validatePublicationCreateBody(body: JSONObject): string | null {
+  for (const key of Object.keys(body)) {
+    if (!SUPPORTED_PUBLICATION_CREATE_FIELDS.has(key)) {
+      return `invalid JSON or unknown fields (unsupported field: ${key})`;
+    }
+  }
+
+  const kind = asString(body.kind) ?? "";
+  if (!SUPPORTED_PUBLICATION_KINDS.has(kind)) {
+    return "publication kind must be file, diary, skill or idea";
+  }
+
+  const scope = asString(body.scope) ?? "";
+  if (!SUPPORTED_PUBLICATION_SCOPES.has(scope)) {
+    return "publication scope must be company, project or agent";
+  }
+
+  const rawTarget = body.target_id;
+  if (rawTarget !== undefined && typeof rawTarget !== "string") {
+    return "publication target_id must be a string";
+  }
+  const targetId = typeof rawTarget === "string" ? rawTarget : "";
+  if (scope === "company") {
+    if (targetId !== "") {
+      return "company publications must not specify target_id";
+    }
+  } else if (scope === "project") {
+    if (!targetId) {
+      return "project publications require an eligible project target_id";
+    }
+    if (!isValidScopedTargetId("project", targetId)) {
+      return "publication target_id must be a valid project ID";
+    }
+  } else if (scope === "agent") {
+    if (!isValidScopedTargetId("agent", targetId)) {
+      return "publication target_id must be a valid agent ID";
+    }
+  }
+
+  if (body.allow_project_edits !== undefined && typeof body.allow_project_edits !== "boolean") {
+    return "allow_project_edits must be a boolean";
+  }
+  if (body.allow_project_edits === true && scope !== "project") {
+    return "delegated editing is limited to an explicit project scope";
+  }
+
+  const title = asString(body.title);
+  if (
+    title === undefined ||
+    !title.trim() ||
+    utf8ByteLength(title) > MAX_PUBLICATION_TITLE_BYTES ||
+    title.includes("\0")
+  ) {
+    return "publication title is empty, too long, or contains a NUL byte";
+  }
+
+  let attachmentCount = 0;
+  if (body.attachment_ids !== undefined) {
+    const attachments = asArray(body.attachment_ids);
+    if (!attachments || attachments.some((item) => typeof item !== "string")) {
+      return "attachment_ids must be an array of file IDs";
+    }
+    if (attachments.length > MAX_PUBLICATION_ATTACHMENTS) {
+      return "a publication may include at most 32 attachments";
+    }
+    attachmentCount = attachments.length;
+  }
+
+  if (kind === "file" && attachmentCount === 0) {
+    return "a file publication requires an explicitly published attachment";
+  }
+
+  const content = asString(body.body);
+  if (
+    content === undefined ||
+    (attachmentCount === 0 && !content.trim()) ||
+    utf8ByteLength(content) > MAX_PUBLICATION_BODY_BYTES ||
+    content.includes("\0")
+  ) {
+    return "publication Markdown is empty, too long, or contains a NUL byte";
+  }
+
+  return null;
+}
 
 export const PAGED_QUERY_KINDS = new Set<ReadQueryKind>([
   "tasks",

@@ -1,10 +1,18 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
-import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
-import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import type { EditorRequest, JSONObject, Mutation, ReadQuery } from "@shared/types";
+import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "@shared/types";
+import { buildPublicationCreatePayload, getEligiblePublicationProjects } from "@shared/commands";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
+
+function newUiOperationId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return `ui_${globalThis.crypto.randomUUID()}`;
+  }
+  return `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
 
 function editorTitle(req: EditorRequest): string {
   const titles: Record<EditorRequest["kind"], string> = {
@@ -60,6 +68,20 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
   const init = request.initial ?? {};
   const draftKey = request.draftKey ?? `${request.kind}:${request.target ?? "new"}`;
+  const eligiblePublicationProjects = useMemo(
+    () => getEligiblePublicationProjects(projects),
+    [projects],
+  );
+  const eligiblePublicationProjectIds = useMemo(
+    () => new Set(eligiblePublicationProjects.map((p) => asString(p.id) ?? "").filter(Boolean)),
+    [eligiblePublicationProjects],
+  );
+  const initialPubScope =
+    request.kind === "publicationCreate"
+      ? asString(init.scope) === "project"
+        ? "project"
+        : "company"
+      : asString(init.scope) ?? "company";
 
   const [title, setTitle] = useState(asString(init.title) ?? asString(init.name) ?? "");
   const [body, setBody] = useState(
@@ -69,6 +91,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [projectId, setProjectId] = useState(
     asString(init.project_id) ?? asString(projects[0]?.id) ?? "",
   );
+  const [publicationTargetId, setPublicationTargetId] = useState(() => {
+    if (request.kind !== "publicationCreate" || initialPubScope !== "project") return "";
+    const candidate = (asString(init.target_id) ?? asString(init.project_id) ?? "").trim();
+    return eligiblePublicationProjectIds.has(candidate) ? candidate : "";
+  });
   const [assigneeId, setAssigneeId] = useState(
     asString(init.assignee_id) ?? snapshot.actor?.id ?? "",
   );
@@ -82,7 +109,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   );
   const [mode, setMode] = useState(asString(init.mode) ?? "manual");
   const [pubKind, setPubKind] = useState(asString(init.kind) ?? "diary");
-  const [scope, setScope] = useState(asString(init.scope) ?? "company");
+  const [scope, setScope] = useState(initialPubScope);
   const [reason, setReason] = useState("");
   const [acknowledged, setAcknowledged] = useState(false);
   const [archived, setArchived] = useState(asBool(init.archived) ?? false);
@@ -93,25 +120,81 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [confirmClearNote, setConfirmClearNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
+  const submittingRef = useRef(false);
+  const userEditedRef = useRef(false);
+  const pendingOpRef = useRef<{
+    operationId: string;
+    fingerprint: string;
+    uncertain: boolean;
+  } | null>(null);
+
+  // Refresh projects when creating a publication so eligibility reflects live server state
+  useEffect(() => {
+    if (request.kind === "publicationCreate") {
+      void loadResource({ kind: "projects" });
+    }
+  }, [request.kind, loadResource]);
+
+  // Clear project target whenever publication scope leaves project, or if the chosen project becomes ineligible
+  useEffect(() => {
+    if (request.kind !== "publicationCreate") return;
+    if (scope !== "project") {
+      if (publicationTargetId !== "") {
+        setPublicationTargetId("");
+      }
+      return;
+    }
+    if (
+      publicationTargetId &&
+      projects.length > 0 &&
+      !eligiblePublicationProjectIds.has(publicationTargetId)
+    ) {
+      setPublicationTargetId("");
+      setError((prev) =>
+        prev ?? "The previously selected project is archived or unavailable. Choose an active project.",
+      );
+    }
+  }, [request.kind, scope, publicationTargetId, projects.length, eligiblePublicationProjectIds]);
 
   // Restore saved private draft
   useEffect(() => {
     let active = true;
     void api.getDraft(draftKey).then((res) => {
-      if (!active || !res.draft) return;
+      if (!active || !res.draft || userEditedRef.current) return;
       const d = asObject(res.draft);
       if (!d) return;
       if (asString(d.title) !== undefined) setTitle(asString(d.title) ?? "");
       if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
       if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
       if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      if (request.kind === "publicationCreate") {
+        const savedKind = asString(d.pubKind);
+        if (savedKind && ["diary", "skill", "idea"].includes(savedKind)) {
+          setPubKind(savedKind);
+        }
+        const savedScope = asString(d.scope);
+        if (savedScope === "company" || savedScope === "project") {
+          setScope(savedScope);
+          if (savedScope === "project") {
+            setPublicationTargetId((asString(d.targetId) ?? "").trim());
+          } else {
+            setPublicationTargetId("");
+          }
+        }
+        const savedOp = asObject(d.pendingOp);
+        const savedOpId = asString(savedOp?.operationId);
+        const savedFp = asString(savedOp?.fingerprint);
+        if (savedOpId && savedFp) {
+          pendingOpRef.current = { operationId: savedOpId, fingerprint: savedFp, uncertain: true };
+        }
+      }
       setRestoredDraft(true);
       setDirty(true);
     }).catch(() => {});
     return () => {
       active = false;
     };
-  }, [draftKey]);
+  }, [draftKey, request.kind]);
 
   // Load authenticated model options when editing provider/model
   const modelTargetId =
@@ -146,10 +229,33 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     return models;
   })();
 
-  const markDirty = () => setDirty(true);
+  const markDirty = () => {
+    userEditedRef.current = true;
+    setDirty(true);
+  };
 
-  const saveDraftNow = async () => {
-    await api.saveDraft(draftKey, { title, body, criteria, reason });
+  const saveDraftNow = async (
+    pendingOpOverride?: { operationId: string; fingerprint: string } | null,
+  ) => {
+    const payload: JSONObject = { title, body, criteria, reason };
+    if (request.kind === "publicationCreate") {
+      payload.pubKind = pubKind;
+      payload.scope = scope;
+      payload.targetId = scope === "project" ? publicationTargetId : "";
+      const opToSave =
+        pendingOpOverride !== undefined
+          ? pendingOpOverride
+          : pendingOpRef.current?.uncertain
+            ? {
+                operationId: pendingOpRef.current.operationId,
+                fingerprint: pendingOpRef.current.fingerprint,
+              }
+            : null;
+      if (opToSave) {
+        payload.pendingOp = opToSave;
+      }
+    }
+    await api.saveDraft(draftKey, payload);
   };
 
   const handleCancel = () => {
@@ -460,14 +566,28 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           },
           refresh: [{ kind: "inbox" }],
         };
-      case "publicationCreate":
+      case "publicationCreate": {
+        const bodyPayload: JSONObject = {
+          kind: pubKind,
+          scope,
+          title: title.trim(),
+          body,
+          attachment_ids: [],
+        };
+        if (scope === "project" && publicationTargetId.trim()) {
+          bodyPayload.target_id = publicationTargetId.trim();
+        }
         return {
           mutation: {
             kind: "publicationCreate",
-            body: { kind: pubKind, title: title.trim(), scope, body, attachment_ids: [] },
+            body: bodyPayload,
           },
-          refresh: [{ kind: "publications" }],
+          refresh: [
+            { kind: "publications" },
+            { kind: "publications", publication_kind: pubKind },
+          ],
         };
+      }
       case "publicationEdit":
         return {
           mutation: {
@@ -508,6 +628,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   };
 
   const handleSubmit = async (bypassEmptyNote = false) => {
+    if (submittingRef.current || writing) return;
     setError(null);
     if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
       setConfirmClearNote(true);
@@ -521,12 +642,78 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       setError("Please confirm the acknowledgement checkbox before publishing.");
       return;
     }
-    const { mutation, refresh } = buildMutation();
-    const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
-    if (res.ok) {
-      closeEditor();
+
+    let mutation: Mutation;
+    let refresh: ReadQuery[];
+    let operationId: string | undefined;
+    let fingerprint: string | undefined;
+
+    if (request.kind === "publicationCreate") {
+      const built = buildPublicationCreatePayload({
+        kind: pubKind,
+        scope,
+        targetId: scope === "project" ? publicationTargetId : undefined,
+        title,
+        body,
+        attachmentIds: [],
+        eligibleProjectIds: eligiblePublicationProjectIds,
+      });
+      if (!built.ok) {
+        setError(built.error);
+        return;
+      }
+      mutation = { kind: "publicationCreate", body: built.body };
+      refresh = [
+        { kind: "publications" },
+        { kind: "publications", publication_kind: pubKind },
+      ];
+      fingerprint = JSON.stringify(mutation);
+      if (
+        pendingOpRef.current?.uncertain &&
+        pendingOpRef.current.fingerprint === fingerprint
+      ) {
+        operationId = pendingOpRef.current.operationId;
+      } else {
+        operationId = newUiOperationId();
+      }
     } else {
-      setError(res.error ?? "Failed to publish change.");
+      const built = buildMutation();
+      mutation = built.mutation;
+      refresh = built.refresh;
+    }
+
+    submittingRef.current = true;
+    try {
+      const res = await executeMutation(mutation, {
+        operationId,
+        draftKey,
+        refreshQueries: refresh,
+      });
+      if (res.ok) {
+        pendingOpRef.current = null;
+        closeEditor();
+      } else {
+        if (request.kind === "publicationCreate") {
+          const uncertain = isOutcomeUnknown({
+            code: res.code ?? "internal",
+            message: res.error ?? "",
+            retryable: res.retryable === true,
+          });
+          if (uncertain && operationId && fingerprint) {
+            pendingOpRef.current = { operationId, fingerprint, uncertain: true };
+            void saveDraftNow({ operationId, fingerprint }).catch(() => {});
+          } else {
+            pendingOpRef.current = null;
+            void saveDraftNow(null).catch(() => {});
+          }
+          if (res.code === "prerequisite" || res.code === "not-found") {
+            void loadResource({ kind: "projects" });
+          }
+        }
+        setError(res.error ?? "Failed to publish change.");
+      }
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -558,10 +745,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {["taskCreate", "taskEdit", "projectCreate", "projectEdit", "knowledgeEdit", "publicationCreate", "publicationEdit", "workspaceBind"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">
+              <label className="field-label" htmlFor="editor-title-input">
                 {request.kind === "workspaceBind" ? "Local workspace absolute path" : "Title / Name"}
               </label>
               <input
+                id="editor-title-input"
                 className="input"
                 value={title}
                 onChange={(e) => {
@@ -713,23 +901,89 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           )}
 
           {request.kind === "publicationCreate" && (
-            <div className="row" style={{ gap: 12 }}>
-              <div className="field-group" style={{ flex: 1 }}>
-                <label className="field-label">Kind</label>
-                <select className="select" value={pubKind} onChange={(e) => setPubKind(e.target.value)}>
-                  <option value="diary">Diary</option>
-                  <option value="skill">Skill</option>
-                  <option value="idea">Idea</option>
-                </select>
+            <>
+              <div className="row" style={{ gap: 12 }}>
+                <div className="field-group" style={{ flex: 1 }}>
+                  <label className="field-label" htmlFor="publication-kind-select">
+                    Kind
+                  </label>
+                  <select
+                    id="publication-kind-select"
+                    className="select"
+                    value={pubKind}
+                    onChange={(e) => {
+                      setPubKind(e.target.value);
+                      setError(null);
+                      markDirty();
+                    }}
+                  >
+                    <option value="diary">Diary</option>
+                    <option value="skill">Skill</option>
+                    <option value="idea">Idea</option>
+                  </select>
+                </div>
+                <div className="field-group" style={{ flex: 1 }}>
+                  <label className="field-label" htmlFor="publication-scope-select">
+                    Scope
+                  </label>
+                  <select
+                    id="publication-scope-select"
+                    className="select"
+                    value={scope}
+                    onChange={(e) => {
+                      const nextScope = e.target.value;
+                      setScope(nextScope);
+                      if (nextScope !== "project") {
+                        setPublicationTargetId("");
+                      }
+                      setError(null);
+                      markDirty();
+                    }}
+                  >
+                    <option value="company">Company</option>
+                    <option value="project">Project</option>
+                  </select>
+                </div>
               </div>
-              <div className="field-group" style={{ flex: 1 }}>
-                <label className="field-label">Scope</label>
-                <select className="select" value={scope} onChange={(e) => setScope(e.target.value)}>
-                  <option value="company">Company</option>
-                  <option value="project">Project</option>
-                </select>
-              </div>
-            </div>
+
+              {scope === "project" && (
+                <div className="field-group">
+                  <label className="field-label" htmlFor="publication-project-select">
+                    Target project (required)
+                  </label>
+                  <select
+                    id="publication-project-select"
+                    className="select"
+                    value={publicationTargetId}
+                    disabled={eligiblePublicationProjects.length === 0}
+                    onChange={(e) => {
+                      setPublicationTargetId(e.target.value);
+                      setError(null);
+                      markDirty();
+                    }}
+                  >
+                    <option value="">
+                      {eligiblePublicationProjects.length === 0
+                        ? "No eligible active projects available"
+                        : "Select a project..."}
+                    </option>
+                    {eligiblePublicationProjects.map((p) => {
+                      const pid = asString(p.id) ?? "";
+                      return (
+                        <option key={pid} value={pid}>
+                          {asString(p.name) || pid}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  {eligiblePublicationProjects.length === 0 && (
+                    <div className="small muted">
+                      Project-scoped publications require an active (non-archived) project.
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
           )}
 
           {request.kind === "taskRecurrence" && (
@@ -751,10 +1005,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {!["taskAssign", "taskProvider", "taskStatus", "agentMode", "agentPreferences", "localPreferences", "usageReset", "signInRequest", "workspaceBind", "taskRecurrence"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">
+              <label className="field-label" htmlFor="editor-body-textarea">
                 {request.kind === "agentStatus" ? "Status text" : "Markdown content"}
               </label>
               <textarea
+                id="editor-body-textarea"
                 className="textarea"
                 rows={6}
                 value={body}

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   BookOpen,
   CheckCircle2,
   Cpu,
@@ -12,8 +13,10 @@ import {
 } from "lucide-react";
 import type { ChatProviderId } from "@shared/types";
 import { asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import { extractMentionInfo } from "@shared/mentions";
 import type { WorkspaceSection } from "@shared/navigation";
 import { useApp } from "../state/AppContext";
+import { useMentionAcknowledge } from "../state/useMentionAcknowledge";
 import { EntityTimestamp, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
 import { AgentDiagnosticsView } from "./AgentDiagnosticsView";
@@ -35,6 +38,9 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
   } = useApp();
 
   const [selectedGuideId, setSelectedGuideId] = useState("");
+  const { handlingKey, mentionError, clearMentionError, acknowledgeMention } = useMentionAcknowledge({
+    extraRefreshQueries: () => [{ kind: "events" }],
+  });
 
   const guidesList = extractItems(getResource({ kind: "guides" }).value);
   const resolvedGuideId =
@@ -498,6 +504,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
             type="button"
             className="btn btn-sm"
             onClick={() => {
+              clearMentionError();
               void loadResource({ kind: "events" });
               void loadResource({ kind: "mentions" });
             }}
@@ -508,43 +515,58 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
 
         <div className="card">
           <div className="card-title">Mentions ({mentions.length})</div>
-          {mentions.map((m) => {
-            const mid = asString(m.id) ?? asString(m.entry_id) ?? "";
-            const handled = asString(m.state) ? asString(m.state) !== "pending" : asBool(m.handled);
-            const taskId = asString(m.task_id);
-            const createdAt = asNumber(m.created_at);
-            const generation = asNumber(m.generation);
-            const excerpt =
-              asString(m.excerpt) ?? `Mention in ${taskId ? `@${taskId}` : mid}`;
-            return (
-            <div key={mid} className="row-between" style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
-              <div>
-                <MarkdownContent text={excerpt} />
-                <div className="row small muted" style={{ gap: 8, marginTop: 2 }}>
-                  {createdAt !== undefined && <EntityTimestamp seconds={createdAt} />}
-                  {generation !== undefined && <span>Gen {generation}</span>}
-                  {mid && <span className="mono">{mid}</span>}
-                </div>
-              </div>
-              {handled ? (
-                <StateBadge text="handled" />
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={!manualAvailable}
-                  onClick={() =>
-                    void executeMutation(
-                      { kind: "mentionAcknowledge", target: mid },
-                      { refreshQueries: [{ kind: "mentions" }] },
-                    )
-                  }
-                >
-                  <CheckCircle2 size={12} /> Handle
-                </button>
-              )}
+          {mentionError && (
+            <div className="error-notice" role="alert" style={{ marginBottom: 10 }}>
+              <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+              <span style={{ flex: 1 }}>{mentionError}</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                aria-label="Dismiss mention error"
+                onClick={clearMentionError}
+              >
+                Dismiss
+              </button>
             </div>
-          );})}
+          )}
+          {mentions.length === 0 ? (
+            <div className="small muted">No pending mentions.</div>
+          ) : (
+            mentions.map((m, idx) => {
+              const info = extractMentionInfo(m);
+              const mid = info.entryId;
+              const handled = info.handled;
+              const taskId = info.taskId;
+              const createdAt = asNumber(m.created_at);
+              const generation = info.generation;
+              const mentionKey = `${mid || `mention_${idx}`}:${generation ?? 0}`;
+              const excerpt =
+                asString(m.excerpt) ?? `Mention in ${taskId ? `@${taskId}` : mid}`;
+              return (
+              <div key={mentionKey} className="row-between" style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
+                <div>
+                  <MarkdownContent text={excerpt} />
+                  <div className="row small muted" style={{ gap: 8, marginTop: 2 }}>
+                    {createdAt !== undefined && <EntityTimestamp seconds={createdAt} />}
+                    {generation !== undefined && <span>Gen {generation}</span>}
+                    {mid && <span className="mono">{mid}</span>}
+                  </div>
+                </div>
+                {handled ? (
+                  <StateBadge text={info.state ?? "handled"} />
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!manualAvailable || !info.canHandle || handlingKey !== null}
+                    onClick={() => void acknowledgeMention(m)}
+                  >
+                    <CheckCircle2 size={12} /> {handlingKey === mentionKey ? "Handling..." : "Handle"}
+                  </button>
+                )}
+              </div>
+            );})
+          )}
         </div>
 
         <div className="card">

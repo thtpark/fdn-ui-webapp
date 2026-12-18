@@ -358,7 +358,7 @@ const WorkspaceShell: React.FC = () => {
         )}
 
         {notice && (
-          <div className="notice-banner">
+          <div className="notice-banner" role="alert">
             <span style={{ flex: 1 }}>{notice}</span>
             <button
               type="button"

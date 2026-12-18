@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
+import {
+  buildMentionAcknowledgeMutation,
+  extractMentionInfo,
+  formatMentionAcknowledgeError,
+  validateMentionAcknowledgeBody,
+} from "../shared/mentions";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
 import { checkWritePolicy } from "../shared/writePolicy";
@@ -73,13 +79,72 @@ describe("CLI commands, policies, and entity references", () => {
     expect(
       buildMutationArguments({
         kind: "mentionAcknowledge",
-        target: "mention_11111111111111111111111111111111",
-        body: { state: "handled" },
+        target: "comment_11111111111111111111111111111111",
+        body: { generation: 1, state: "handled" },
       }),
     ).toEqual({
-      args: ["mention", "acknowledge", "mention_11111111111111111111111111111111", "--input", "-"],
+      args: ["mention", "acknowledge", "comment_11111111111111111111111111111111", "--input", "-"],
       usesStdin: true,
     });
+    expect(() =>
+      buildMutationArguments({
+        kind: "mentionAcknowledge",
+        target: "comment_11111111111111111111111111111111",
+        body: {},
+      }),
+    ).toThrow(/generation/i);
+    expect(() =>
+      buildMutationArguments({
+        kind: "mentionAcknowledge",
+        target: "comment_11111111111111111111111111111111",
+        body: { generation: 0, state: "handled" },
+      }),
+    ).toThrow(/generation/i);
+    expect(() =>
+      buildMutationArguments({
+        kind: "mentionAcknowledge",
+        target: "comment_11111111111111111111111111111111",
+        body: { generation: 1, state: "pending" },
+      }),
+    ).toThrow(/handled|deferred/i);
+    expect(() =>
+      validateMentionAcknowledgeBody({ generation: 1, state: "handled", extra: true }),
+    ).toThrow(/unsupported/i);
+
+    const mentionWithBothIds = {
+      id: "mention_legacy_01",
+      entry_id: "comment_22222222222222222222222222222222",
+      task_id: "task_55555555555555555555555555555555",
+      generation: 1,
+      state: "pending",
+    };
+    expect(extractMentionInfo(mentionWithBothIds)).toEqual({
+      entryId: "comment_22222222222222222222222222222222",
+      taskId: "task_55555555555555555555555555555555",
+      generation: 1,
+      state: "pending",
+      handled: false,
+      canHandle: true,
+    });
+    expect(buildMentionAcknowledgeMutation(mentionWithBothIds)).toEqual({
+      kind: "mentionAcknowledge",
+      target: "comment_22222222222222222222222222222222",
+      body: { generation: 1, state: "handled" },
+    });
+    expect(
+      extractMentionInfo({
+        entry_id: "comment_22222222222222222222222222222222",
+        state: "pending",
+      }).canHandle,
+    ).toBe(false);
+    expect(
+      formatMentionAcknowledgeError({
+        entryId: "comment_22222222222222222222222222222222",
+        generation: 1,
+        code: "conflict",
+        error: "comment assignment, mention or body generation changed",
+      }),
+    ).toContain("Conflict handling mention comment_22222222222222222222222222222222 (Gen 1)");
     expect(
       buildMutationArguments({
         kind: "workspaceBind",

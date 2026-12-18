@@ -41,12 +41,16 @@ export function formatRelative(seconds: number | undefined | null): string {
   return `${Math.floor(diff / 86400)}d ago`;
 }
 
-export const StateBadge: React.FC<{ text: string }> = ({ text }) => {
+export const StateBadge: React.FC<{ text: string; testId?: string }> = ({ text, testId }) => {
   const lower = text.toLowerCase();
   let cls = "badge badge-neutral";
   let icon: React.ReactNode = null;
 
-  if (["manual", "active", "done", "accepted", "handled", "healthy", "fresh"].includes(lower)) {
+  if (
+    ["manual", "active", "done", "accepted", "handled", "healthy", "fresh"].includes(lower) ||
+    lower.startsWith("readiness approved") ||
+    lower.startsWith("readiness inherited")
+  ) {
     cls = "badge badge-accent";
     icon =
       lower === "manual" ? (
@@ -57,7 +61,10 @@ export const StateBadge: React.FC<{ text: string }> = ({ text }) => {
   } else if (["completed", "ai", "in-progress", "awaiting verification"].includes(lower)) {
     cls = "badge badge-blue";
     icon = lower === "completed" || lower === "awaiting verification" ? <Clock size={12} /> : <PlayCircle size={12} />;
-  } else if (["paused", "blocked", "deferred", "uncertain", "sending", "stale", "queued"].includes(lower)) {
+  } else if (
+    ["paused", "blocked", "deferred", "uncertain", "sending", "stale", "queued"].includes(lower) ||
+    lower.startsWith("readiness stale")
+  ) {
     cls = "badge badge-orange";
     icon = lower === "paused" ? <PauseCircle size={12} /> : <AlertTriangle size={12} />;
   } else if (["failed", "rejected", "banned", "cancelled", "denied", "offline"].includes(lower)) {
@@ -66,7 +73,7 @@ export const StateBadge: React.FC<{ text: string }> = ({ text }) => {
   }
 
   return (
-    <span className={cls}>
+    <span className={cls} data-testid={testId}>
       {icon}
       {text}
     </span>

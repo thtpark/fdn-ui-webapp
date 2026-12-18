@@ -6,8 +6,13 @@ import type {
   ObservationEvent,
   ReadQuery,
 } from "./types.js";
-import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
+import { asArray, asBool, asNumber, asObject, asString, entityIdOf } from "./types.js";
 import { queryKey } from "./commands.js";
+import {
+  isEligibleReadinessApprover,
+  isTaskArchived,
+  validateTaskApproveReason,
+} from "./taskApproval.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -1567,12 +1572,123 @@ function encodeUtf8Base64(text: string): string {
       case "taskChange": {
         const idx = this.tasks.findIndex((t) => t.id === mutation.target);
         if (idx === -1) throw { code: "not-found", message: "Task not found.", retryable: false };
+        const current = this.tasks[idx];
+        const currentRev = asNumber(current.revision) ?? 1;
+        const currentSpecGen = asNumber(current.spec_generation) ?? 1;
+        if (mutation.revision !== undefined && mutation.revision !== currentRev) {
+          throw {
+            code: "conflict",
+            message: "revision changed; read current state before deciding again",
+            retryable: false,
+          };
+        }
+        const changeKind = asString(body.kind);
+        if (changeKind === "approve") {
+          const allowedKeys = new Set([
+            "kind",
+            "spec_generation",
+            "reason",
+            "operation_id",
+            "expected_revision",
+          ]);
+          for (const key of Object.keys(body)) {
+            if (!allowedKeys.has(key)) {
+              throw {
+                code: "invalid",
+                message: `field ${key} is not valid for approve`,
+                retryable: false,
+              };
+            }
+          }
+          const reasonCheck = validateTaskApproveReason(asString(body.reason) ?? "");
+          if (!reasonCheck.ok) {
+            throw {
+              code: "invalid",
+              message: "change reason is empty, too long, or contains a NUL byte",
+              retryable: false,
+            };
+          }
+          const rawActor = this.agents.find((a) => a.id === PREVIEW_IDS.mira) ?? this.agents[0];
+          const actorSnapshot = rawActor
+            ? {
+                raw: rawActor,
+                id: asString(rawActor.id) ?? PREVIEW_IDS.mira,
+                name: asString(rawActor.name) ?? "Mira",
+                mode: (asString(rawActor.mode) === "manual" ? "manual" : "ai") as "ai" | "manual",
+                revision: asNumber(rawActor.revision) ?? 1,
+                founder: asBool(rawActor.founder) === true,
+                active: asBool(rawActor.active) === true && asBool(rawActor.banned) !== true,
+              }
+            : undefined;
+          const project = this.projects.find((p) => p.id === current.project_id);
+          if (isTaskArchived(current) || asBool(project?.archived) === true) {
+            throw { code: "prerequisite", message: "task or project is archived", retryable: false };
+          }
+          const auth = isEligibleReadinessApprover(actorSnapshot, project, current);
+          if (!auth.authorized) {
+            throw {
+              code: "permission-denied",
+              message: "actor does not satisfy current readiness authority/policy",
+              retryable: false,
+            };
+          }
+          const requestedSpecGen = asNumber(body.spec_generation);
+          if (requestedSpecGen !== currentSpecGen) {
+            throw {
+              code: "conflict",
+              message: "specification changed",
+              retryable: false,
+            };
+          }
+          const assigneeId = (asString(current.assignee_id) ?? "").trim();
+          const desc = (asString(current.description) ?? "").trim();
+          const criteriaText = (asString(current.acceptance_criteria) ?? "").trim();
+          if (
+            !assigneeId ||
+            !desc ||
+            !criteriaText ||
+            asObject(current.waiting) ||
+            asObject(current.active_run)
+          ) {
+            throw {
+              code: "prerequisite",
+              message:
+                "readiness needs instructions, criteria, assignment, and no unresolved blocker/run",
+              retryable: false,
+            };
+          }
+          const updated: JSONObject = {
+            ...current,
+            readiness: {
+              actor_id: actorSnapshot?.id ?? PREVIEW_IDS.mira,
+              spec_generation: currentSpecGen,
+              project_epoch: asNumber(project?.epoch) ?? 1,
+              at: now,
+              operation_id: operationId,
+            },
+            revision: currentRev + 1,
+            updated_at: now,
+          };
+          this.tasks[idx] = updated;
+          result = updated;
+          break;
+        }
+        const { kind: _kind, reason: _reason, ...restBody } = body;
+        const specChanged =
+          body.title !== undefined ||
+          body.description !== undefined ||
+          body.acceptance_criteria !== undefined;
         const updated: JSONObject = {
-          ...this.tasks[idx],
-          ...body,
-          revision: (asNumber(this.tasks[idx].revision) ?? 1) + 1,
+          ...current,
+          ...restBody,
+          spec_generation: specChanged ? currentSpecGen + 1 : currentSpecGen,
+          revision: currentRev + 1,
           updated_at: now,
         };
+        if (specChanged) {
+          delete updated.readiness;
+          delete updated.verification;
+        }
         this.tasks[idx] = updated;
         result = updated;
         break;

@@ -16,6 +16,11 @@ import {
 import type { JSONObject, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
+import {
+  evaluateTaskReadinessApproval,
+  isTaskArchived,
+  isTaskTerminal,
+} from "@shared/taskApproval";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, formatRelative, JSONInspector, StateBadge } from "../components/Common";
 import { EntityLinkButton } from "../components/EntityLink";
@@ -139,8 +144,32 @@ export const TaskWorkspace: React.FC = () => {
   const selectedTask = useMemo(() => {
     if (!selectedTaskId) return undefined;
     const fromDetail = asObject(getResource({ kind: "task", id: selectedTaskId }).value);
-    return fromDetail ?? allTasks.find((t) => asString(t.id) === selectedTaskId);
+    const fromList = allTasks.find((t) => asString(t.id) === selectedTaskId);
+    if (fromDetail && fromList) {
+      const detailRev = asNumber(fromDetail.revision) ?? 0;
+      const listRev = asNumber(fromList.revision) ?? 0;
+      return listRev > detailRev ? fromList : fromDetail;
+    }
+    return fromDetail ?? fromList;
   }, [selectedTaskId, getResource, allTasks]);
+
+  const selectedTaskProjectId = asString(selectedTask?.project_id) ?? "";
+  const selectedTaskProject = useMemo(() => {
+    if (!selectedTaskProjectId) return undefined;
+    const fromDetail = asObject(getResource({ kind: "project", id: selectedTaskProjectId }).value);
+    const fromList = projects.find((p) => asString(p.id) === selectedTaskProjectId);
+    if (fromDetail && fromList) {
+      const detailRev = asNumber(fromDetail.revision) ?? 0;
+      const listRev = asNumber(fromList.revision) ?? 0;
+      return listRev >= detailRev ? fromList : fromDetail;
+    }
+    return fromList ?? fromDetail;
+  }, [selectedTaskProjectId, getResource, projects]);
+
+  useEffect(() => {
+    if (!selectedTaskProjectId || selectedTaskProject) return;
+    void loadResource({ kind: "project", id: selectedTaskProjectId });
+  }, [selectedTaskProjectId, selectedTaskProject, loadResource]);
 
   useEffect(() => {
     if (!selectedTaskId) return;
@@ -235,8 +264,28 @@ export const TaskWorkspace: React.FC = () => {
     const tid = asString(selectedTask.id) ?? "";
     const status = asString(selectedTask.status) ?? "todo";
     const rev = asNumber(selectedTask.revision) ?? 1;
+    const specGen = asNumber(selectedTask.spec_generation) ?? 1;
     const resultObj = asObject(selectedTask.result);
+    const verificationObj = asObject(selectedTask.verification);
     const pinnedPubs = (asArray(selectedTask.pinned_publications) as JSONObject[]) ?? [];
+    const approvalCheck = evaluateTaskReadinessApproval(
+      snapshot.actor,
+      selectedTaskProject,
+      selectedTask,
+      agents,
+    );
+    const readiness = approvalCheck.readiness;
+    const showReadinessBadge =
+      readiness.status !== "missing" ||
+      (!isTaskArchived(selectedTask) && !isTaskTerminal(status) && status !== "completed");
+    const readinessBadgeText =
+      readiness.status === "approved"
+        ? readiness.inherited
+          ? `Readiness inherited (Spec v${readiness.specGeneration})`
+          : `Readiness approved (Spec v${readiness.specGeneration})`
+        : readiness.status === "stale"
+          ? `Readiness stale (Spec v${readiness.specGeneration})`
+          : "Readiness not approved";
 
     return (
       <div className="split-detail">
@@ -250,7 +299,13 @@ export const TaskWorkspace: React.FC = () => {
           }}
         >
           <div className="row wrap">
-            <StateBadge text={status === "completed" ? "Awaiting verification" : status} />
+            <StateBadge
+              text={status === "completed" ? "Awaiting verification" : status}
+              testId="task-status-badge"
+            />
+            {showReadinessBadge && (
+              <StateBadge text={readinessBadgeText} testId="task-readiness-badge" />
+            )}
             <EntityTimestamp seconds={asNumber(selectedTask.updated_at)} label="Updated" />
             {asBool(selectedTask.repetitive) && (
               <span className="badge badge-neutral">
@@ -259,6 +314,31 @@ export const TaskWorkspace: React.FC = () => {
             )}
           </div>
           <div className="row wrap">
+            {approvalCheck.eligibleToDisplay && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                data-testid="task-approve-button"
+                disabled={!manualAvailable || !approvalCheck.canApproveNow}
+                title={
+                  !manualAvailable
+                    ? "Switch to Manual mode to approve task readiness."
+                    : approvalCheck.reason
+                }
+                onClick={() =>
+                  openEditor({
+                    kind: "taskApprove",
+                    target: tid,
+                    revision: rev,
+                    initial: selectedTask,
+                    contextTitle: asString(selectedTask.title),
+                    draftKey: `taskApprove:${tid}:spec:${specGen}`,
+                  })
+                }
+              >
+                <CheckCircle2 size={14} /> Approve
+              </button>
+            )}
             {status === "completed" && (
               <button
                 type="button"
@@ -618,9 +698,60 @@ export const TaskWorkspace: React.FC = () => {
               <div className="field-group">
                 <span className="field-label">Generations</span>
                 <span className="small muted">
-                  Spec v{asNumber(selectedTask.spec_generation) ?? 1} · Result v{asNumber(selectedTask.result_generation) ?? 0} · Rev {rev}
+                  Spec v{specGen} · Result v{asNumber(selectedTask.result_generation) ?? 0} · Rev {rev}
                 </span>
               </div>
+              <div className="field-group" data-testid="task-readiness-details">
+                <span className="field-label">Readiness</span>
+                {readiness.status === "approved" ? (
+                  <>
+                    <strong>
+                      {readiness.inherited
+                        ? `Inherited for Spec v${readiness.specGeneration}`
+                        : `Approved for Spec v${readiness.specGeneration}`}
+                    </strong>
+                    {readiness.actorId && (
+                      <span className="small muted">
+                        By {resolveEntityLabel(readiness.actorId)}
+                      </span>
+                    )}
+                    {readiness.at && <EntityTimestamp seconds={readiness.at} />}
+                  </>
+                ) : readiness.status === "stale" ? (
+                  <>
+                    <strong style={{ color: "var(--orange)" }}>
+                      Stale (Spec v{readiness.readinessSpecGeneration ?? "?"} vs v{readiness.specGeneration})
+                    </strong>
+                    {readiness.staleReason && <span className="small muted">{readiness.staleReason}</span>}
+                  </>
+                ) : (
+                  <>
+                    <span className="small">Not approved for Spec v{readiness.specGeneration}</span>
+                    {!isTaskArchived(selectedTask) &&
+                      !isTaskTerminal(status) &&
+                      status !== "completed" &&
+                      approvalCheck.reason && (
+                        <span className="small muted">{approvalCheck.reason}</span>
+                      )}
+                  </>
+                )}
+              </div>
+              {verificationObj && (
+                <div className="field-group" data-testid="task-verification-details">
+                  <span className="field-label">Verification</span>
+                  <strong>
+                    Accepted (Result v{asNumber(verificationObj.result_generation) ?? asNumber(selectedTask.result_generation) ?? 1})
+                  </strong>
+                  {asString(verificationObj.actor_id) && (
+                    <span className="small muted">
+                      By {resolveEntityLabel(asString(verificationObj.actor_id) ?? "")}
+                    </span>
+                  )}
+                  {asNumber(verificationObj.at) && (
+                    <EntityTimestamp seconds={asNumber(verificationObj.at)} />
+                  )}
+                </div>
+              )}
               <div className="field-group">
                 <span className="field-label">Created</span>
                 <EntityTimestamp seconds={asNumber(selectedTask.created_at)} />

@@ -1,10 +1,16 @@
-import React, { useEffect, useState } from "react";
-import { X } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { CheckCircle2, RefreshCw, X } from "lucide-react";
 import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import {
+  buildTaskApproveBody,
+  evaluateTaskReadinessApproval,
+  isStaleSpecConflict,
+  validateTaskApproveReason,
+} from "@shared/taskApproval";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
-import { ErrorNotice } from "./Common";
+import { ErrorNotice, StateBadge } from "./Common";
 
 function editorTitle(req: EditorRequest): string {
   const titles: Record<EditorRequest["kind"], string> = {
@@ -56,10 +62,18 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     writing,
     getResource,
     loadResource,
+    setNotice,
+    resolveEntityLabel,
   } = useApp();
 
   const init = request.initial ?? {};
-  const draftKey = request.draftKey ?? `${request.kind}:${request.target ?? "new"}`;
+  const capturedSpecGen = asNumber(init.spec_generation) ?? 1;
+  const capturedRevision = request.revision ?? asNumber(init.revision);
+  const draftKey =
+    request.draftKey ??
+    (request.kind === "taskApprove"
+      ? `taskApprove:${request.target ?? "new"}:spec:${capturedSpecGen}`
+      : `${request.kind}:${request.target ?? "new"}`);
 
   const [title, setTitle] = useState(asString(init.title) ?? asString(init.name) ?? "");
   const [body, setBody] = useState(
@@ -93,6 +107,35 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [confirmClearNote, setConfirmClearNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
+  const [staleConflict, setStaleConflict] = useState(false);
+  const [refreshingTask, setRefreshingTask] = useState(false);
+  const submittingRef = useRef(false);
+
+  const liveTask =
+    request.kind === "taskApprove" && request.target
+      ? asObject(getResource({ kind: "task", id: request.target }).value)
+      : undefined;
+  const approveProjectId = asString(init.project_id) ?? asString(liveTask?.project_id) ?? "";
+  const approveProject = (() => {
+    if (request.kind !== "taskApprove" || !approveProjectId) return undefined;
+    const fromDetail = asObject(getResource({ kind: "project", id: approveProjectId }).value);
+    const fromList = projects.find((p) => asString(p.id) === approveProjectId);
+    if (fromDetail && fromList) {
+      return (asNumber(fromList.revision) ?? 0) >= (asNumber(fromDetail.revision) ?? 0)
+        ? fromList
+        : fromDetail;
+    }
+    return fromList ?? fromDetail;
+  })();
+  const approveCheck =
+    request.kind === "taskApprove"
+      ? evaluateTaskReadinessApproval(snapshot.actor, approveProject, init, agents)
+      : undefined;
+  const liveSpecGen = asNumber(liveTask?.spec_generation);
+  const liveSpecDrifted =
+    request.kind === "taskApprove" &&
+    liveSpecGen !== undefined &&
+    liveSpecGen !== capturedSpecGen;
 
   // Restore saved private draft
   useEffect(() => {
@@ -179,9 +222,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     "usageReset",
   ].includes(request.kind);
 
-  const needsReason = ["usageReset", "signInRequest", "taskStop", "taskArchive"].includes(
-    request.kind,
-  );
+  const needsReason = [
+    "usageReset",
+    "signInRequest",
+    "taskStop",
+    "taskArchive",
+    "taskApprove",
+  ].includes(request.kind);
 
   const modeAllowed =
     request.kind === "agentMode" || request.kind === "knowledgeEdit" ? true : manualAvailable;
@@ -257,10 +304,15 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           mutation: {
             kind: "taskChange",
             target: t,
-            revision: request.revision,
-            body: { status: "todo", approved: true },
+            revision: capturedRevision,
+            body: buildTaskApproveBody(capturedSpecGen, reason),
           },
-          refresh: [{ kind: "task", id: t }],
+          refresh: [
+            { kind: "task", id: t },
+            { kind: "tasks", limit: 200 },
+            { kind: "taskHistory", id: t },
+            { kind: "taskSummary" },
+          ],
         };
       case "taskVerify":
         return {
@@ -507,13 +559,53 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     }
   };
 
+  const handleRefreshTask = async () => {
+    const t = request.target ?? "";
+    if (!t || refreshingTask) return;
+    setRefreshingTask(true);
+    try {
+      await Promise.all([
+        loadResource({ kind: "task", id: t }),
+        loadResource({ kind: "tasks", limit: 200 }),
+        loadResource({ kind: "taskHistory", id: t }),
+        loadResource({ kind: "taskSummary" }),
+      ]);
+      await api.deleteDraft(draftKey).catch(() => {});
+      setNotice("Refreshed task specification. Review the updated details before approving.");
+      closeEditor();
+    } finally {
+      setRefreshingTask(false);
+    }
+  };
+
   const handleSubmit = async (bypassEmptyNote = false) => {
+    if (submittingRef.current) return;
     setError(null);
     if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
       setConfirmClearNote(true);
       return;
     }
-    if (needsReason && !reason.trim()) {
+    if (request.kind === "taskApprove") {
+      if (approveCheck && !approveCheck.authorized) {
+        setError(approveCheck.reason ?? "You are not authorized to approve task readiness.");
+        return;
+      }
+      if (approveCheck && !approveCheck.canApproveNow) {
+        setError(approveCheck.reason ?? "Task prerequisites for readiness approval are not met.");
+        return;
+      }
+      if (staleConflict) {
+        setError(
+          `Spec v${capturedSpecGen} is stale. Refresh the task to review the updated specification before approving.`,
+        );
+        return;
+      }
+      const validated = validateTaskApproveReason(reason);
+      if (!validated.ok) {
+        setError(validated.message);
+        return;
+      }
+    } else if (needsReason && !reason.trim()) {
       setError("A clear non-secret reason is required.");
       return;
     }
@@ -521,12 +613,27 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       setError("Please confirm the acknowledgement checkbox before publishing.");
       return;
     }
-    const { mutation, refresh } = buildMutation();
-    const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
-    if (res.ok) {
-      closeEditor();
-    } else {
-      setError(res.error ?? "Failed to publish change.");
+    submittingRef.current = true;
+    try {
+      const { mutation, refresh } = buildMutation();
+      const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
+      if (res.ok) {
+        closeEditor();
+      } else if (
+        request.kind === "taskApprove" &&
+        isStaleSpecConflict(res.errorCode, res.error)
+      ) {
+        setStaleConflict(true);
+        setError(
+          `Specification changed since Spec v${capturedSpecGen} was loaded (${res.error ?? "conflict"}). Stale approval was rejected—refresh the task to review the latest specification before approving.`,
+        );
+      } else {
+        setError(res.error ?? "Failed to publish change.");
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -536,8 +643,12 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         <div className="modal-header">
           <div>
             <strong>{editorTitle(request)}</strong>
-            {request.revision !== undefined && (
-              <div className="small muted">Expected revision: {request.revision}</div>
+            {(request.revision !== undefined || request.kind === "taskApprove") && (
+              <div className="small muted">
+                {request.kind === "taskApprove" ? `Spec v${capturedSpecGen}` : ""}
+                {request.kind === "taskApprove" && capturedRevision !== undefined ? " · " : ""}
+                {capturedRevision !== undefined ? `Expected revision: ${capturedRevision}` : ""}
+              </div>
             )}
           </div>
           <button type="button" className="btn btn-sm btn-ghost" onClick={handleCancel}>
@@ -554,7 +665,117 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           {!modeAllowed && (
             <ErrorNotice message="Publishing requires connected Manual mode. Switch to Manual mode in Agent details first." />
           )}
+          {request.kind === "taskApprove" && approveCheck && !approveCheck.authorized && (
+            <ErrorNotice
+              message={approveCheck.reason ?? "You are not authorized to approve task readiness."}
+            />
+          )}
+          {request.kind === "taskApprove" &&
+            approveCheck &&
+            approveCheck.authorized &&
+            !approveCheck.canApproveNow &&
+            !staleConflict && (
+              <ErrorNotice
+                message={
+                  approveCheck.reason ?? "Task prerequisites for readiness approval are not met."
+                }
+              />
+            )}
+          {liveSpecDrifted && !staleConflict && (
+            <div
+              className="card"
+              style={{ borderColor: "var(--orange)" }}
+              data-testid="approve-stale-warning"
+            >
+              <strong>Specification changed (Spec v{liveSpecGen} available)</strong>
+              <p className="small muted" style={{ margin: "6px 0 10px" }}>
+                This task changed since you opened Spec v{capturedSpecGen}. Submitting this stale
+                specification will be rejected—refresh the task to review the updated specification
+                before approving.
+              </p>
+              <button
+                type="button"
+                className="btn btn-sm"
+                data-testid="approve-refresh-button"
+                disabled={refreshingTask}
+                onClick={() => void handleRefreshTask()}
+              >
+                <RefreshCw size={13} /> {refreshingTask ? "Refreshing..." : "Refresh task"}
+              </button>
+            </div>
+          )}
           {error && <ErrorNotice message={error} />}
+          {request.kind === "taskApprove" && staleConflict && (
+            <div
+              className="card"
+              style={{ borderColor: "var(--orange)" }}
+              data-testid="approve-stale-refresh-prompt"
+            >
+              <strong>Refresh required</strong>
+              <p className="small muted" style={{ margin: "6px 0 10px" }}>
+                Spec v{capturedSpecGen} is no longer current. Refresh the task to inspect the
+                updated specification before approving.
+              </p>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                data-testid="approve-refresh-button"
+                disabled={refreshingTask}
+                onClick={() => void handleRefreshTask()}
+              >
+                <RefreshCw size={13} /> {refreshingTask ? "Refreshing..." : "Refresh task"}
+              </button>
+            </div>
+          )}
+
+          {request.kind === "taskApprove" && (
+            <div
+              className="card"
+              style={{ display: "flex", flexDirection: "column", gap: 8 }}
+              data-testid="approve-spec-summary"
+            >
+              <div className="row-between wrap">
+                <strong>Specification v{capturedSpecGen}</strong>
+                <div className="row">
+                  <StateBadge text={status} />
+                  {asString(init.assignee_id) && (
+                    <span className="small muted">
+                      Assignee: {resolveEntityLabel(asString(init.assignee_id) ?? "")}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="small muted">
+                Approving records readiness for this displayed specification. It does not mark the
+                task completed or done.
+              </div>
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  maxHeight: 160,
+                  overflowY: "auto",
+                  padding: "8px 10px",
+                  borderRadius: 6,
+                  background: "var(--bg-elevated)",
+                }}
+              >
+                <div>
+                  <div className="field-label">Description</div>
+                  <div className="small" style={{ whiteSpace: "pre-wrap" }}>
+                    {asString(init.description) || "Not supplied."}
+                  </div>
+                </div>
+                <div>
+                  <div className="field-label">Acceptance criteria</div>
+                  <div className="small" style={{ whiteSpace: "pre-wrap" }}>
+                    {asString(init.acceptance_criteria) || "Not supplied."}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
 
           {["taskCreate", "taskEdit", "projectCreate", "projectEdit", "knowledgeEdit", "publicationCreate", "publicationEdit", "workspaceBind"].includes(request.kind) && (
             <div className="field-group">
@@ -749,7 +970,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </div>
           )}
 
-          {!["taskAssign", "taskProvider", "taskStatus", "agentMode", "agentPreferences", "localPreferences", "usageReset", "signInRequest", "workspaceBind", "taskRecurrence"].includes(request.kind) && (
+          {!["taskAssign", "taskProvider", "taskStatus", "taskApprove", "agentMode", "agentPreferences", "localPreferences", "usageReset", "signInRequest", "workspaceBind", "taskRecurrence"].includes(request.kind) && (
             <div className="field-group">
               <label className="field-label">
                 {request.kind === "agentStatus" ? "Status text" : "Markdown content"}
@@ -799,17 +1020,24 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {(needsReason || ["agentMode", "taskVerify", "publicationEdit"].includes(request.kind)) && (
             <div className="field-group">
-              <label className="field-label">
-                Non-secret reason {needsReason ? "(required)" : "(optional)"}
+              <label className="field-label" htmlFor="editor-reason-input">
+                {request.kind === "taskApprove"
+                  ? "Approval reason (required)"
+                  : `Non-secret reason ${needsReason ? "(required)" : "(optional)"}`}
               </label>
               <input
+                id="editor-reason-input"
                 className="input"
                 value={reason}
                 onChange={(e) => {
                   setReason(e.target.value);
                   markDirty();
                 }}
-                placeholder="Explain why this change is being published..."
+                placeholder={
+                  request.kind === "taskApprove"
+                    ? "Explain why this specification is ready for execution..."
+                    : "Explain why this change is being published..."
+                }
               />
             </div>
           )}
@@ -871,10 +1099,26 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           <button
             type="button"
             className="btn btn-primary"
-            disabled={!modeAllowed || writing}
+            data-testid="editor-submit-button"
+            disabled={
+              !modeAllowed ||
+              writing ||
+              (request.kind === "taskApprove" &&
+                (staleConflict ||
+                  (approveCheck !== undefined &&
+                    (!approveCheck.authorized || !approveCheck.canApproveNow))))
+            }
             onClick={() => void handleSubmit(false)}
           >
-            {writing ? "Publishing..." : "Publish"}
+            {request.kind === "taskApprove" ? (
+              <>
+                <CheckCircle2 size={14} /> {writing ? "Approving..." : "Approve readiness"}
+              </>
+            ) : writing ? (
+              "Publishing..."
+            ) : (
+              "Publish"
+            )}
           </button>
         </div>
       </div>

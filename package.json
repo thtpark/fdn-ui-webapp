@@ -5,6 +5,7 @@
   "description": "Foundation Desktop & Localhost Web App (React + TypeScript + Vite + Electron for Linux/Ubuntu)",
   "author": "Foundation <foundation@localhost>",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "main": "dist-electron/electron/main.js",
   "bin": {

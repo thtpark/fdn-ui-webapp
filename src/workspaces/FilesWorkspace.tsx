@@ -20,8 +20,20 @@ import {
 } from "lucide-react";
 import type { JSONObject } from "@shared/types";
 import { asArray, asBool, asNumber, asString, extractItems } from "@shared/types";
+import {
+  canonicalizeMediaType,
+  type FileUploadProgress,
+  type FileUploadResumeState,
+  type FileUploadVisibility,
+} from "@shared/fileUpload";
 import { useApp } from "../state/AppContext";
-import { EntityTimestamp, formatBytes, JSONInspector, StateBadge } from "../components/Common";
+import {
+  EntityTimestamp,
+  ErrorNotice,
+  formatBytes,
+  JSONInspector,
+  StateBadge,
+} from "../components/Common";
 
 type FileLocation =
   | "all"
@@ -43,6 +55,7 @@ export const FilesWorkspace: React.FC = () => {
     getResource,
     loadResource,
     executeMutation,
+    executeFileUpload,
     manualAvailable,
     isFounder,
     navigate,
@@ -59,14 +72,21 @@ export const FilesWorkspace: React.FC = () => {
   const [showShareModal, setShowShareModal] = useState(false);
 
   // Upload form
-  const [uploadName, setUploadName] = useState("");
-  const [uploadSize, setUploadSize] = useState(0);
-  const [uploadMime, setUploadMime] = useState("application/octet-stream");
-  const [uploadPreviewUrl, setUploadPreviewUrl] = useState<string | undefined>();
-  const [uploadVisibility, setUploadVisibility] = useState<"private" | "team" | "transfer">("team");
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploadVisibility, setUploadVisibility] = useState<FileUploadVisibility>("team");
   const [uploadRecipient, setUploadRecipient] = useState("");
   const [uploadAutoDelete, setUploadAutoDelete] = useState(true);
+  const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<FileUploadProgress | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadResume, setUploadResume] = useState<FileUploadResumeState | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const interruptedResumesRef = useRef<Map<string, FileUploadResumeState>>(new Map());
+
+  const uploadName = uploadFile?.name ?? "";
+  const uploadSize = uploadFile?.size ?? 0;
+  const uploadMediaType = uploadFile ? canonicalizeMediaType(uploadFile.type) : "application/octet-stream";
 
   useEffect(() => {
     void loadResource({ kind: "files", archived: location === "trash" });
@@ -78,20 +98,44 @@ export const FilesWorkspace: React.FC = () => {
 
   const fileMime = (f: JSONObject) => asString(f.media_type) ?? asString(f.mime_type) ?? "";
   const filePublished = (f: JSONObject) => asBool(f.team_readable) ?? asBool(f.published) ?? false;
+  const fileTransferTo = (f: JSONObject) =>
+    asString(f.transfer_to) || asString(f.recipient_id) || "";
+  const fileState = (f: JSONObject) =>
+    asString(f.state) ?? (asBool(f.deleted) ? "deleted" : "ready");
   const fileAutoDelete = (f: JSONObject) =>
     asBool(f.delete_after_download) ?? asBool(f.auto_delete_after_download) ?? false;
+
+  const fileAccessLabel = (f: JSONObject, verbose = false): string => {
+    const st = fileState(f);
+    if (st === "uploading") {
+      const uploaded = asNumber(f.uploaded_bytes) ?? 0;
+      const total = asNumber(f.size) ?? 0;
+      return verbose
+        ? `Incomplete upload (${formatBytes(uploaded)} / ${formatBytes(total)})`
+        : "Incomplete";
+    }
+    if (st === "deleted") return "Deleted";
+    if (filePublished(f)) return verbose ? "Team-readable" : "Team";
+    const transferTo = fileTransferTo(f);
+    if (transferTo) {
+      return verbose
+        ? `Direct transfer to ${resolveEntityLabel(transferTo)}`
+        : "Direct Transfer";
+    }
+    return verbose ? "Private / Explicit grants" : "Private";
+  };
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const actorId = snapshot.actor?.id ?? "";
     return rawFiles
       .filter((f) => {
-        const deleted = asBool(f.deleted) ?? asString(f.state) === "deleted";
+        const deleted = asBool(f.deleted) === true || fileState(f) === "deleted";
         if (location === "trash") return deleted;
         if (deleted) return false;
         const mime = fileMime(f);
         const name = (asString(f.name) ?? "").toLowerCase();
-        if (location === "team" && !filePublished(f)) return false;
+        if (location === "team" && (!filePublished(f) || fileState(f) !== "ready")) return false;
         if (location === "mine" && asString(f.owner_id) !== actorId) return false;
         if (
           location === "shared_with_me" &&
@@ -99,7 +143,7 @@ export const FilesWorkspace: React.FC = () => {
         ) {
           return false;
         }
-        if (location === "transfers" && !asString(f.recipient_id)) return false;
+        if (location === "transfers" && !fileTransferTo(f)) return false;
         if (location === "media" && !mime.startsWith("image/") && !mime.startsWith("video/")) {
           return false;
         }
@@ -138,44 +182,189 @@ export const FilesWorkspace: React.FC = () => {
     [filtered, selectedFileId],
   );
 
-  const handleFilePicked = (file: File) => {
-    setUploadName(file.name);
-    setUploadSize(file.size);
-    setUploadMime(file.type || "application/octet-stream");
-    if (file.type.startsWith("image/") && file.size < 2 * 1024 * 1024) {
-      const reader = new FileReader();
-      reader.onload = () => setUploadPreviewUrl(String(reader.result));
-      reader.readAsDataURL(file);
-    } else {
-      setUploadPreviewUrl(undefined);
+  const uploadSelectionKey = (
+    file: File | null,
+    visibility: FileUploadVisibility,
+    recipient: string,
+    autoDelete: boolean,
+  ): string | null => {
+    if (!file) return null;
+    const transferTo = visibility === "transfer" ? recipient.trim() : "";
+    const del = visibility === "transfer" ? autoDelete : false;
+    return JSON.stringify([
+      snapshot.actor?.id ?? "",
+      file.name,
+      file.size,
+      file.lastModified,
+      canonicalizeMediaType(file.type),
+      transferTo,
+      del,
+    ]);
+  };
+
+  const resolveResumeForSelection = (
+    file: File | null,
+    visibility: FileUploadVisibility,
+    recipient: string,
+    autoDelete: boolean,
+  ): FileUploadResumeState | null => {
+    const key = uploadSelectionKey(file, visibility, recipient, autoDelete);
+    if (!key) return null;
+    const saved = interruptedResumesRef.current.get(key) ?? null;
+    if (!saved) return null;
+    if (saved.fileId) {
+      const existing = rawFiles.find((f) => asString(f.id) === saved.fileId);
+      if (existing && fileState(existing) === "deleted") {
+        interruptedResumesRef.current.delete(key);
+        return null;
+      }
+    }
+    return saved;
+  };
+
+  const resetUploadModalState = () => {
+    setUploadFile(null);
+    setUploadError(null);
+    setUploadProgress(null);
+    setUploadResume(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
     }
   };
 
-  const handleUploadSubmit = async () => {
-    if (!uploadName.trim()) return;
-    const res = await executeMutation(
-      {
-        kind: "fileBegin",
-        body: {
-          name: uploadName.trim(),
-          size: uploadSize,
-          mime_type: uploadMime,
-          published: uploadVisibility === "team",
-          recipient_id: uploadVisibility === "transfer" ? uploadRecipient : null,
-          shared_with: uploadVisibility === "transfer" && uploadRecipient ? [uploadRecipient] : [],
-          auto_delete_after_download: uploadVisibility === "transfer" && uploadAutoDelete,
-          preview_url: uploadPreviewUrl ?? null,
-        },
-      },
-      { refreshQueries: [{ kind: "files", archived: false }] },
+  const closeUploadModal = () => {
+    if (uploading) return;
+    setShowUploadModal(false);
+    resetUploadModalState();
+  };
+
+  const handleFilePicked = (file: File) => {
+    setUploadFile(file);
+    setUploadError(null);
+    setUploadProgress(null);
+    setUploadResume(
+      resolveResumeForSelection(file, uploadVisibility, uploadRecipient, uploadAutoDelete),
     );
-    if (res.ok) {
-      setShowUploadModal(false);
-      setUploadName("");
-      setUploadSize(0);
-      setUploadPreviewUrl(undefined);
+  };
+
+  const handleVisibilityChange = (next: FileUploadVisibility) => {
+    setUploadVisibility(next);
+    setUploadError(null);
+    setUploadResume(resolveResumeForSelection(uploadFile, next, uploadRecipient, uploadAutoDelete));
+  };
+
+  const handleRecipientChange = (next: string) => {
+    setUploadRecipient(next);
+    setUploadError(null);
+    setUploadResume(resolveResumeForSelection(uploadFile, uploadVisibility, next, uploadAutoDelete));
+  };
+
+  const handleAutoDeleteChange = (next: boolean) => {
+    setUploadAutoDelete(next);
+    setUploadError(null);
+    setUploadResume(resolveResumeForSelection(uploadFile, uploadVisibility, uploadRecipient, next));
+  };
+
+  const handleUploadCancel = () => {
+    uploadAbortRef.current?.abort();
+  };
+
+  const handleUploadSubmit = async () => {
+    if (!uploadFile || uploading) return;
+    setUploadError(null);
+    setNotice(null);
+    setUploading(true);
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    const selectionKey = uploadSelectionKey(
+      uploadFile,
+      uploadVisibility,
+      uploadRecipient,
+      uploadAutoDelete,
+    );
+    const activeResume =
+      uploadResume ??
+      resolveResumeForSelection(uploadFile, uploadVisibility, uploadRecipient, uploadAutoDelete);
+
+    try {
+      const outcome = await executeFileUpload({
+        file: uploadFile,
+        visibility: uploadVisibility,
+        recipientId: uploadVisibility === "transfer" ? uploadRecipient : undefined,
+        autoDelete: uploadVisibility === "transfer" ? uploadAutoDelete : false,
+        resumeState: activeResume,
+        signal: controller.signal,
+        onProgress: (p) => setUploadProgress(p),
+      });
+
+      if (outcome.ok) {
+        if (selectionKey) {
+          interruptedResumesRef.current.delete(selectionKey);
+        }
+        const finalizedId = asString(outcome.file.id);
+        const finalizedName = asString(outcome.file.name) ?? uploadFile.name;
+        const finalizedSize = asNumber(outcome.file.size) ?? uploadFile.size;
+        if (finalizedId) {
+          setSelectedFileId(finalizedId);
+        }
+        if (location === "trash") {
+          setLocation("all");
+        }
+        setShowUploadModal(false);
+        resetUploadModalState();
+        const visibilitySummary =
+          uploadVisibility === "team"
+            ? "finalized and published to team"
+            : uploadVisibility === "transfer"
+              ? "finalized for direct transfer"
+              : "finalized privately";
+        setNotice(`Uploaded ${finalizedName} (${formatBytes(finalizedSize)}) — ${visibilitySummary}.`);
+      } else {
+        setUploadResume(outcome.resumeState);
+        if (selectionKey) {
+          if (outcome.resumeState) {
+            interruptedResumesRef.current.set(selectionKey, outcome.resumeState);
+          } else {
+            interruptedResumesRef.current.delete(selectionKey);
+          }
+        }
+        setUploadError(outcome.error);
+      }
+    } finally {
+      uploadAbortRef.current = null;
+      setUploading(false);
     }
   };
+
+  const formatUploadProgressText = (p: FileUploadProgress): string => {
+    if (p.stage === "hashing") {
+      return `Calculating SHA-256 (${formatBytes(p.hashedBytes ?? 0)} / ${formatBytes(p.totalBytes)})…`;
+    }
+    if (p.stage === "begin") {
+      return "Registering upload declaration…";
+    }
+    if (p.stage === "uploading") {
+      const chunks = p.chunkCount ? `chunk ${p.chunkIndex ?? 0} / ${p.chunkCount} · ` : "";
+      return `Uploading bytes (${chunks}${formatBytes(p.uploadedBytes)} / ${formatBytes(p.totalBytes)})…`;
+    }
+    if (p.stage === "finalizing") {
+      return "Finalizing and verifying file digest…";
+    }
+    return "Publishing finalized file to team…";
+  };
+
+  const uploadProgressPercent = (() => {
+    if (!uploadProgress) return 0;
+    if (uploadProgress.stage === "finalizing") return 95;
+    if (uploadProgress.stage === "publishing") return 98;
+    if (uploadProgress.totalBytes <= 0) {
+      return uploadProgress.stage === "begin" ? 20 : 100;
+    }
+    if (uploadProgress.stage === "hashing") {
+      return Math.round(((uploadProgress.hashedBytes ?? 0) / uploadProgress.totalBytes) * 15);
+    }
+    return 15 + Math.round((uploadProgress.uploadedBytes / uploadProgress.totalBytes) * 75);
+  })();
 
   const locations: Array<{ id: FileLocation; label: string; icon: React.ReactNode }> = [
     { id: "all", label: "All Shared Files", icon: <Folder size={14} /> },
@@ -201,9 +390,17 @@ export const FilesWorkspace: React.FC = () => {
               className="btn btn-primary btn-sm"
               disabled={!manualAvailable}
               onClick={() => {
-                setUploadRecipient(
-                  asString(agents.find((a) => asString(a.id) !== snapshot.actor?.id)?.id) ?? "",
-                );
+                const defaultRecipient =
+                  asString(
+                    agents.find(
+                      (a) => asString(a.id) !== snapshot.actor?.id && asBool(a.active) !== false,
+                    )?.id,
+                  ) ??
+                  asString(agents.find((a) => asString(a.id) !== snapshot.actor?.id)?.id) ??
+                  "";
+                setUploadRecipient(defaultRecipient);
+                setUploadError(null);
+                setUploadProgress(null);
                 setShowUploadModal(true);
               }}
             >
@@ -308,7 +505,7 @@ export const FilesWorkspace: React.FC = () => {
                     </strong>
                     <div className="row-between small muted">
                       <span>{formatBytes(asNumber(f.size))}</span>
-                      <span>{filePublished(f) ? "Team" : asString(f.recipient_id) ? "Transfer" : "Private"}</span>
+                      <span>{fileAccessLabel(f)}</span>
                     </div>
                   </button>
                 );
@@ -342,9 +539,7 @@ export const FilesWorkspace: React.FC = () => {
                       <td>{formatBytes(asNumber(f.size))}</td>
                       <td className="mono small">{fileMime(f)}</td>
                       <td>
-                        <StateBadge
-                          text={filePublished(f) ? "Team" : asString(f.recipient_id) ? "Direct Transfer" : "Private"}
-                        />
+                        <StateBadge text={fileAccessLabel(f)} />
                       </td>
                     </tr>
                   );
@@ -406,6 +601,7 @@ export const FilesWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm"
+              disabled={fileState(selected) !== "ready"}
               onClick={() => setShowShareModal(true)}
             >
               <Share2 size={12} /> Share
@@ -413,6 +609,7 @@ export const FilesWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm"
+              disabled={fileState(selected) !== "ready"}
               onClick={() => {
                 setNotice(`Verified download ready for ${asString(selected.name)}.`);
               }}
@@ -432,16 +629,26 @@ export const FilesWorkspace: React.FC = () => {
 
           <div className="card" style={{ padding: 10, display: "flex", flexDirection: "column", gap: 6 }}>
             <div className="row-between small">
+              <span className="muted">State</span>
+              <StateBadge text={fileState(selected)} />
+            </div>
+            <div className="row-between small">
               <span className="muted">Owner</span>
               <strong>{resolveEntityLabel(asString(selected.owner_id) ?? "")}</strong>
             </div>
             <div className="row-between small">
               <span className="muted">Access</span>
-              <span>{filePublished(selected) ? "Team-readable" : "Private / Explicit grants"}</span>
+              <span>{fileAccessLabel(selected, true)}</span>
             </div>
             <div className="row-between small">
               <span className="muted">SHA-256</span>
-              <span className="mono">{(asString(selected.sha256) ?? "").slice(0, 14)}…</span>
+              <span
+                className="mono"
+                title={asString(selected.sha256) ?? ""}
+                data-testid="selected-file-sha256"
+              >
+                {(asString(selected.sha256) ?? "").slice(0, 14)}…
+              </span>
             </div>
             {fileAutoDelete(selected) && (
               <div className="small" style={{ color: "var(--orange)" }}>
@@ -450,7 +657,9 @@ export const FilesWorkspace: React.FC = () => {
             )}
           </div>
 
-          {asString(selected.owner_id) === snapshot.actor?.id && !asBool(selected.deleted) && (
+          {asString(selected.owner_id) === snapshot.actor?.id &&
+            !asBool(selected.deleted) &&
+            fileState(selected) !== "deleted" && (
             <button
               type="button"
               className="btn btn-danger btn-sm"
@@ -472,11 +681,16 @@ export const FilesWorkspace: React.FC = () => {
 
       {/* Upload & Share Modal */}
       {showUploadModal && (
-        <div className="modal-backdrop" onClick={() => setShowUploadModal(false)}>
+        <div className="modal-backdrop" onClick={closeUploadModal}>
           <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <strong>Upload &amp; Share File (Max 1 GiB)</strong>
-              <button type="button" className="btn btn-sm btn-ghost" onClick={() => setShowUploadModal(false)}>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                disabled={uploading}
+                onClick={closeUploadModal}
+              >
                 <X size={16} />
               </button>
             </div>
@@ -484,27 +698,42 @@ export const FilesWorkspace: React.FC = () => {
               <input
                 ref={fileInputRef}
                 type="file"
+                aria-label="Choose local file"
+                data-testid="file-upload-input"
                 style={{ display: "none" }}
+                disabled={uploading}
                 onChange={(e) => {
                   const file = e.target.files?.[0];
                   if (file) handleFilePicked(file);
                 }}
               />
-              <button type="button" className="btn" onClick={() => fileInputRef.current?.click()}>
+              <button
+                type="button"
+                className="btn"
+                disabled={uploading}
+                onClick={() => fileInputRef.current?.click()}
+              >
                 <Upload size={14} /> Choose local file...
               </button>
               {uploadName && (
                 <div className="small">
-                  Selected: <strong>{uploadName}</strong> ({formatBytes(uploadSize)})
+                  Selected: <strong>{uploadName}</strong> ({formatBytes(uploadSize)} ·{" "}
+                  <span className="mono">{uploadMediaType}</span>)
                 </div>
               )}
 
               <div className="field-group">
-                <label className="field-label">Visibility</label>
+                <label className="field-label" htmlFor="upload-visibility-select">
+                  Visibility
+                </label>
                 <select
+                  id="upload-visibility-select"
                   className="select"
+                  disabled={uploading}
                   value={uploadVisibility}
-                  onChange={(e) => setUploadVisibility(e.target.value as typeof uploadVisibility)}
+                  onChange={(e) =>
+                    handleVisibilityChange(e.target.value as FileUploadVisibility)
+                  }
                 >
                   <option value="private">Keep Private</option>
                   <option value="team">Publish to Entire Team</option>
@@ -515,43 +744,105 @@ export const FilesWorkspace: React.FC = () => {
               {uploadVisibility === "transfer" && (
                 <>
                   <div className="field-group">
-                    <label className="field-label">Recipient agent</label>
+                    <label className="field-label" htmlFor="upload-recipient-select">
+                      Recipient agent
+                    </label>
                     <select
+                      id="upload-recipient-select"
                       className="select"
+                      disabled={uploading}
                       value={uploadRecipient}
-                      onChange={(e) => setUploadRecipient(e.target.value)}
+                      onChange={(e) => handleRecipientChange(e.target.value)}
                     >
                       {agents
                         .filter((a) => asString(a.id) !== snapshot.actor?.id)
-                        .map((a) => (
-                          <option key={asString(a.id)} value={asString(a.id)}>
-                            {asString(a.name)}
-                          </option>
-                        ))}
+                        .map((a) => {
+                          const aid = asString(a.id) ?? "";
+                          const inactive = asBool(a.active) === false;
+                          return (
+                            <option key={aid} value={aid}>
+                              {asString(a.name) ?? aid}
+                              {inactive ? " (inactive)" : ""}
+                            </option>
+                          );
+                        })}
                     </select>
                   </div>
                   <label className="row small">
                     <input
                       type="checkbox"
+                      disabled={uploading}
                       checked={uploadAutoDelete}
-                      onChange={(e) => setUploadAutoDelete(e.target.checked)}
+                      onChange={(e) => handleAutoDeleteChange(e.target.checked)}
                     />
                     Automatically delete Foundation content after receiver&apos;s verified download receipt
                   </label>
                 </>
               )}
+
+              {uploading && uploadProgress && (
+                <div
+                  data-testid="file-upload-progress"
+                  style={{ display: "flex", flexDirection: "column", gap: 6 }}
+                >
+                  <div className="row-between small muted">
+                    <span>{formatUploadProgressText(uploadProgress)}</span>
+                    <span>{uploadProgressPercent}%</span>
+                  </div>
+                  <div
+                    style={{
+                      height: 6,
+                      borderRadius: 999,
+                      background: "var(--bg-hover)",
+                      overflow: "hidden",
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${uploadProgressPercent}%`,
+                        height: "100%",
+                        background: "var(--accent)",
+                        transition: "width 120ms ease",
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {uploadError && (
+                <div data-testid="file-upload-error">
+                  <ErrorNotice message={uploadError} />
+                </div>
+              )}
             </div>
             <div className="modal-footer">
-              <button type="button" className="btn" onClick={() => setShowUploadModal(false)}>
-                Cancel
-              </button>
+              {uploading ? (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  data-testid="file-upload-cancel"
+                  onClick={handleUploadCancel}
+                >
+                  Cancel upload
+                </button>
+              ) : (
+                <button type="button" className="btn" onClick={closeUploadModal}>
+                  Cancel
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={!uploadName || !manualAvailable}
+                data-testid="file-upload-submit"
+                disabled={
+                  !uploadFile ||
+                  uploading ||
+                  !manualAvailable ||
+                  (uploadVisibility === "transfer" && !uploadRecipient)
+                }
                 onClick={() => void handleUploadSubmit()}
               >
-                Upload
+                {uploading ? "Uploading…" : uploadResume ? "Resume upload" : "Upload"}
               </button>
             </div>
           </div>

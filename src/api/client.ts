@@ -13,6 +13,20 @@ import type {
 } from "@shared/types";
 import type { SavedTaskFilter } from "@shared/navigation";
 
+export class ApiError extends Error {
+  public readonly code?: string;
+  public readonly retryable: boolean;
+  public readonly status: number;
+
+  constructor(message: string, opts: { code?: string; retryable?: boolean; status: number }) {
+    super(message);
+    this.name = "ApiError";
+    this.code = opts.code;
+    this.retryable = opts.retryable ?? false;
+    this.status = opts.status;
+  }
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -21,10 +35,17 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const data = (await res.json()) as T & { ok?: boolean; error?: { code: string; message: string } };
+  const data = (await res.json()) as T & {
+    ok?: boolean;
+    error?: { code?: string; message?: string; retryable?: boolean };
+  };
   if (!res.ok) {
     const msg = data?.error?.message ?? `HTTP ${res.status}`;
-    throw new Error(msg);
+    throw new ApiError(msg, {
+      code: data?.error?.code,
+      retryable: data?.error?.retryable,
+      status: res.status,
+    });
   }
   return data;
 }
@@ -70,11 +91,14 @@ export const api = {
     });
   },
 
-  mutate(params: {
-    mutation: Mutation;
-    operationId?: string;
-    draftKey?: string;
-  }): Promise<{
+  mutate(
+    params: {
+      mutation: Mutation;
+      operationId?: string;
+      draftKey?: string;
+    },
+    opts?: { signal?: AbortSignal },
+  ): Promise<{
     ok: boolean;
     response: CLIResponse;
     proposal: ProposalRecord;
@@ -83,6 +107,7 @@ export const api = {
     return apiFetch("/api/mutate", {
       method: "POST",
       body: JSON.stringify(params),
+      signal: opts?.signal,
     });
   },
 

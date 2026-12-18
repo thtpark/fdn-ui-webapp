@@ -25,6 +25,7 @@ import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "./cliC
 import { PrivateStore } from "./privateStore.js";
 import { discoverChatProviders, FounderChatService } from "./founderChatEngine.js";
 import { TerminalManager } from "./terminalManager.js";
+import { resolveTerminalLaunch, validateLiveConnectionSettings } from "./terminalLaunch.js";
 import { discoverInstalledCLIs, isValidExecutablePath, pickBestInstalledCLI } from "./cliDiscovery.js";
 
 const MIME_TYPES: Record<string, string> = {
@@ -96,7 +97,16 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
     chunks.push(buf);
   }
   const text = Buffer.concat(chunks).toString("utf8").trim();
-  return (text ? JSON.parse(text) : {}) as T;
+  if (!text) return {} as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw {
+      code: "invalid",
+      message: "Request body must be valid JSON.",
+      retryable: false,
+    } satisfies CLIFailure;
+  }
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -132,6 +142,7 @@ export class FoundationLocalServer {
   private connected = false;
   private preview = false;
   private settings: ConnectionSettings;
+  private activeSettings: ConnectionSettings | undefined;
   private version: JSONValue | undefined;
   private binding: IdentityBinding | undefined;
   private actor: AgentSnapshot | undefined;
@@ -269,28 +280,43 @@ export class FoundationLocalServer {
   }): Promise<ConnectionSnapshot> {
     await this.disconnect();
     const preview = params.preview === true;
-    this.preview = preview;
-    if (params.settings && !preview) {
-      let nextSettings = { ...params.settings };
-      if (!isValidExecutablePath(nextSettings.executable)) {
+    let nextSettings: ConnectionSettings = { ...this.settings };
+    if (!preview) {
+      if (params.settings) {
+        if (
+          typeof params.settings.executable !== "string" ||
+          (params.settings.configuration !== undefined &&
+            typeof params.settings.configuration !== "string")
+        ) {
+          throw {
+            code: "invalid",
+            message: "CLI connection settings must provide string executable and configuration paths.",
+            retryable: false,
+          } satisfies CLIFailure;
+        }
+        nextSettings = {
+          executable: params.settings.executable,
+          configuration: params.settings.configuration ?? "",
+        };
+        if (!isValidExecutablePath(nextSettings.executable)) {
+          const discovered = pickBestInstalledCLI();
+          if (discovered && !nextSettings.executable.trim()) {
+            nextSettings = {
+              executable: discovered.executable,
+              configuration: nextSettings.configuration || discovered.configuration,
+            };
+          }
+        }
+      } else if (!isValidExecutablePath(nextSettings.executable)) {
         const discovered = pickBestInstalledCLI();
-        if (discovered && !nextSettings.executable.trim()) {
+        if (discovered) {
           nextSettings = {
             executable: discovered.executable,
             configuration: nextSettings.configuration || discovered.configuration,
           };
         }
       }
-      this.settings = nextSettings;
-      this.store.saveSettings(this.settings);
-    } else if (!preview && !isValidExecutablePath(this.settings.executable)) {
-      const discovered = pickBestInstalledCLI();
-      if (discovered) {
-        this.settings = {
-          executable: discovered.executable,
-          configuration: discovered.configuration,
-        };
-      }
+      validateLiveConnectionSettings(nextSettings);
     }
 
     this.store = preview
@@ -299,7 +325,7 @@ export class FoundationLocalServer {
 
     const adapter: AgentCLIAdapter = preview
       ? new PreviewCLIAdapter()
-      : new LocalCLIAdapter(this.settings);
+      : new LocalCLIAdapter(nextSettings);
 
     try {
       const versionRes = await adapter.query({ kind: "version" });
@@ -324,6 +350,14 @@ export class FoundationLocalServer {
         .map((c) => asString(c) ?? "")
         .filter(Boolean);
 
+      if (!preview) {
+        this.settings = { ...nextSettings };
+        this.activeSettings = { ...nextSettings };
+        this.store.saveSettings(this.settings);
+      } else {
+        this.activeSettings = undefined;
+      }
+      this.preview = preview;
       this.cli = adapter;
       this.version = versionRes.data;
       this.binding = binding;
@@ -357,7 +391,9 @@ export class FoundationLocalServer {
     } catch (err) {
       await adapter.close();
       this.connected = false;
+      this.preview = false;
       this.cli = null;
+      this.activeSettings = undefined;
       throw err;
     }
   }
@@ -371,7 +407,10 @@ export class FoundationLocalServer {
       await this.cli.close();
       this.cli = null;
     }
+    this.terminalManager.closeAll();
     this.connected = false;
+    this.preview = false;
+    this.activeSettings = undefined;
     this.binding = undefined;
     this.actor = undefined;
     this.version = undefined;
@@ -773,14 +812,13 @@ export class FoundationLocalServer {
 
     // Protected terminal / VNC session management
     if (p === "/api/terminal/open" && method === "POST") {
-      const body = await readJsonBody<{ title: string; args: string[] }>(req);
-      const executable = this.preview ? "agent-cli" : this.settings.executable;
-      const info = this.terminalManager.createSession({
-        title: body.title || "Protected Terminal",
-        executable,
-        args: body.args ?? [],
-        preview: this.preview || !this.connected,
+      const body = await readJsonBody<unknown>(req);
+      const launch = resolveTerminalLaunch(body, {
+        connected: this.connected,
+        preview: this.preview,
+        activeSettings: this.activeSettings,
       });
+      const info = this.terminalManager.createSession(launch);
       return sendJson(res, 200, { ok: true, session: info });
     }
 

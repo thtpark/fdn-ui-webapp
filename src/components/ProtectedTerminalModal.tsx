@@ -6,6 +6,7 @@ import "@xterm/xterm/css/xterm.css";
 import type { ProtectedTerminalRequest } from "@shared/types";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
+import { ErrorNotice } from "./Common";
 
 export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalRequest }> = ({
   request,
@@ -15,6 +16,7 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [vncUrl, setVncUrl] = useState<string | null>(request.vncUrl ?? null);
   const [exitedCode, setExitedCode] = useState<number | null>(null);
+  const [openError, setOpenError] = useState<string | null>(null);
   const [inputGranted, setInputGranted] = useState(false);
 
   useEffect(() => {
@@ -22,6 +24,7 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
     let ws: WebSocket | null = null;
     let term: Terminal | null = null;
     let openedId: string | null = null;
+    setOpenError(null);
 
     (async () => {
       try {
@@ -78,7 +81,10 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
           }
         });
       } catch (err) {
-        term?.writeln(`Error opening protected session: ${err instanceof Error ? err.message : String(err)}`);
+        if (!active) return;
+        const message = err instanceof Error ? err.message : String(err);
+        setOpenError(message);
+        term?.writeln(`Error opening protected session: ${message}`);
       }
     })();
 
@@ -142,6 +148,8 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
               ))}
             </ul>
           )}
+
+          {openError && <ErrorNotice message={openError} />}
 
           {request.mode === "vnc" && vncUrl && (
             <div style={{ border: "1px solid var(--border)", borderRadius: 10, overflow: "hidden", height: 420 }}>

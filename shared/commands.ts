@@ -63,13 +63,36 @@ export function validateOperationId(opId: string): void {
   }
 }
 
+export function isValidAbsoluteCliPath(value: string): boolean {
+  return (
+    value.startsWith("/") &&
+    !value.includes("\0") &&
+    !value.includes("\r") &&
+    !value.includes("\n")
+  );
+}
+
+export function normalizeAbsolutePosixPath(value: string): string {
+  const parts = value.split("/");
+  const stack: string[] = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      stack.pop();
+    } else {
+      stack.push(part);
+    }
+  }
+  return `/${stack.join("/")}`;
+}
+
 export function validateSettings(settings: ConnectionSettings): void {
-  if (!settings.executable.startsWith("/") || settings.executable.includes("\0")) {
+  if (typeof settings.executable !== "string" || !isValidAbsoluteCliPath(settings.executable)) {
     throw new Error("Choose an absolute path to the installed agent-cli executable.");
   }
   if (
-    settings.configuration &&
-    (!settings.configuration.startsWith("/") || settings.configuration.includes("\0"))
+    typeof settings.configuration !== "string" ||
+    (settings.configuration !== "" && !isValidAbsoluteCliPath(settings.configuration))
   ) {
     throw new Error("The configuration must be an absolute path, or empty for the CLI default.");
   }
@@ -522,4 +545,142 @@ export function buildGlobalArgs(
     args.push("--expected-rev", String(options.revision));
   }
   return [...args, ...commandArgs];
+}
+
+const VALUE_GLOBAL_FLAGS = new Set([
+  "--timeout",
+  "-timeout",
+  "--operation-id",
+  "-operation-id",
+  "--expected-rev",
+  "-expected-rev",
+]);
+
+const BOOL_GLOBAL_FLAGS = new Set([
+  "--json",
+  "-json",
+  "--non-interactive",
+  "-non-interactive",
+  "--version",
+  "-version",
+]);
+
+const INLINE_GLOBAL_FLAG_PREFIXES = [
+  "--timeout=",
+  "-timeout=",
+  "--operation-id=",
+  "-operation-id=",
+  "--expected-rev=",
+  "-expected-rev=",
+  "--json=",
+  "-json=",
+  "--non-interactive=",
+  "-non-interactive=",
+  "--version=",
+  "-version=",
+];
+
+export function buildTerminalArguments(
+  settings: ConnectionSettings | null,
+  rawArgs: string[],
+): string[] {
+  if (settings !== null) {
+    validateSettings(settings);
+  }
+  if (!Array.isArray(rawArgs)) {
+    throw new Error("Protected terminal arguments must be an array of strings.");
+  }
+  for (const arg of rawArgs) {
+    if (typeof arg !== "string" || arg.includes("\0")) {
+      throw new Error("Protected terminal arguments must be valid strings without NUL bytes.");
+    }
+  }
+
+  const activeConfiguration = settings?.configuration ?? "";
+  const normalizedActiveConfig = activeConfiguration
+    ? normalizeAbsolutePosixPath(activeConfiguration)
+    : "";
+
+  const filteredArgs: string[] = [];
+  let seenCommand = false;
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const arg = rawArgs[i];
+    if (afterDoubleDash) {
+      filteredArgs.push(arg);
+      continue;
+    }
+    if (arg === "--") {
+      afterDoubleDash = true;
+      filteredArgs.push(arg);
+      continue;
+    }
+
+    const isSeparateConfigFlag = arg === "--config" || arg === "-config";
+    const isInlineConfigFlag = arg.startsWith("--config=") || arg.startsWith("-config=");
+    if (isSeparateConfigFlag || isInlineConfigFlag) {
+      let supplied = "";
+      if (isSeparateConfigFlag) {
+        if (i + 1 >= rawArgs.length) {
+          throw new Error("Protected terminal --config flag requires an explicit configuration path.");
+        }
+        i += 1;
+        supplied = rawArgs[i];
+      } else {
+        supplied = arg.slice(arg.indexOf("=") + 1);
+      }
+
+      if (!supplied || !isValidAbsoluteCliPath(supplied)) {
+        throw new Error("Protected terminal --config override must be a valid absolute path.");
+      }
+      if (settings === null) {
+        throw new Error(
+          "Protected terminal cannot override CLI configuration in preview or disconnected mode.",
+        );
+      }
+      if (!activeConfiguration) {
+        throw new Error(
+          "Protected terminal cannot override the active CLI default configuration.",
+        );
+      }
+      if (normalizeAbsolutePosixPath(supplied) !== normalizedActiveConfig) {
+        throw new Error(
+          "Protected terminal --config override conflicts with the active CLI configuration.",
+        );
+      }
+      if (seenCommand) {
+        throw new Error("Protected terminal --config flag must precede the command.");
+      }
+      continue;
+    }
+
+    if (!seenCommand) {
+      if (VALUE_GLOBAL_FLAGS.has(arg)) {
+        filteredArgs.push(arg);
+        if (i + 1 < rawArgs.length) {
+          i += 1;
+          filteredArgs.push(rawArgs[i]);
+        }
+        continue;
+      }
+      if (
+        BOOL_GLOBAL_FLAGS.has(arg) ||
+        INLINE_GLOBAL_FLAG_PREFIXES.some((prefix) => arg.startsWith(prefix))
+      ) {
+        filteredArgs.push(arg);
+        continue;
+      }
+      if (!arg.startsWith("-")) {
+        seenCommand = true;
+      }
+    }
+
+    filteredArgs.push(arg);
+  }
+
+  if (activeConfiguration) {
+    return ["--config", activeConfiguration, ...filteredArgs];
+  }
+  return filteredArgs;
 }

@@ -7,7 +7,7 @@ import type {
   ReadQuery,
 } from "./types.js";
 import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
-import { queryKey } from "./commands.js";
+import { queryKey, validatePublicationCreateBody } from "./commands.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -1353,6 +1353,8 @@ function encodeUtf8Base64(text: string): string {
       case "publications": {
         let list = this.publications.filter((p) => (q.archived ? true : !asBool(p.archived)));
         if (q.publication_kind) list = list.filter((p) => p.kind === q.publication_kind);
+        if (q.scope) list = list.filter((p) => p.scope === q.scope);
+        if (q.id) list = list.filter((p) => p.target_id === q.id);
         return ok({ items: list, next_cursor: null });
       }
       case "publication": {
@@ -1908,18 +1910,44 @@ function encodeUtf8Base64(text: string): string {
         break;
       }
       case "publicationCreate": {
+        const validationError = validatePublicationCreateBody(body);
+        if (validationError) {
+          throw { code: "invalid", message: validationError, retryable: false };
+        }
+        const pubScope = asString(body.scope) ?? "company";
+        const targetId = asString(body.target_id) ?? "";
+        if (pubScope === "project") {
+          const project = this.projects.find((p) => p.id === targetId);
+          if (!project) {
+            throw { code: "not-found", message: "project not found", retryable: false };
+          }
+          if (asBool(project.archived)) {
+            throw { code: "prerequisite", message: "publication project is archived", retryable: false };
+          }
+        } else if (pubScope === "agent") {
+          const targetAgent = this.agents.find((a) => a.id === targetId);
+          if (!targetAgent) {
+            throw { code: "not-found", message: "agent not found", retryable: false };
+          }
+        }
         const id = makeHexId("pub", 85000 + this.seq++);
         const verId = makeHexId("pubver", 85000 + this.seq++);
+        const allowProjectEdits = pubScope === "project" && (asBool(body.allow_project_edits) ?? false);
         const pub: JSONObject = {
           id,
+          version_id: verId,
           kind: asString(body.kind) || "diary",
-          title: asString(body.title) || "Untitled Publication",
-          scope: asString(body.scope) || "company",
-          target_id: asString(body.target_id) || "",
+          title: (asString(body.title) ?? "").trim(),
+          scope: pubScope,
+          ...(pubScope !== "company" ? { target_id: targetId } : {}),
           body: asString(body.body) || "",
+          attachments: [],
+          created_by: PREVIEW_IDS.mira,
+          updated_by: PREVIEW_IDS.mira,
           creator_id: PREVIEW_IDS.mira,
           updater_id: PREVIEW_IDS.mira,
-          allow_project_delegates: asBool(body.allow_project_delegates) ?? false,
+          allow_project_edits: allowProjectEdits,
+          allow_project_delegates: allowProjectEdits,
           archived: false,
           revision: 1,
           latest_version_id: verId,

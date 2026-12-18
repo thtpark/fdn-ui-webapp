@@ -27,7 +27,7 @@ import {
 } from "@shared/navigation";
 import { parseEntityId, type EntityReference } from "@shared/entityReference";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
-import { api, connectEventSocket } from "../api/client";
+import { ApiError, api, connectEventSocket } from "../api/client";
 
 declare global {
   interface Window {
@@ -102,7 +102,14 @@ export interface AppContextValue {
   executeMutation: (
     mutation: Mutation,
     opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-  ) => Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }>;
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    code?: string;
+    retryable?: boolean;
+    operationId?: string;
+    result?: JSONValue;
+  }>;
   acknowledgeRoomRead: (roomId: string, upToMessageId?: string) => Promise<void>;
   proposals: ProposalRecord[];
   refreshProposals: () => Promise<void>;
@@ -276,6 +283,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   }, []);
 
+  const loadedQueriesRef = useRef<Map<string, ReadQuery>>(new Map());
+
   const getResource = useCallback(
     (q: ReadQuery): ResourceState => resources[queryKey(q)] ?? EMPTY_RESOURCE,
     [resources],
@@ -283,6 +292,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loadResource = useCallback(async (q: ReadQuery): Promise<ResourceState> => {
     const key = queryKey(q);
+    loadedQueriesRef.current.set(key, q);
     setResources((prev) => ({
       ...prev,
       [key]: { ...(prev[key] ?? EMPTY_RESOURCE), loading: true, failure: undefined },
@@ -421,6 +431,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const res = await api.connect(opts);
         setSnapshot(res.snapshot);
+        loadedQueriesRef.current.clear();
         setResources({});
         setSection("tasks");
         await refreshCore();
@@ -445,6 +456,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (writing) return;
     const res = await api.disconnect();
     setSnapshot(res.snapshot);
+    loadedQueriesRef.current.clear();
     setResources({});
     setProposals([]);
     setChats([]);
@@ -455,7 +467,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (
       mutation: Mutation,
       opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-    ): Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }> => {
+    ): Promise<{
+      ok: boolean;
+      error?: string;
+      code?: string;
+      retryable?: boolean;
+      operationId?: string;
+      result?: JSONValue;
+    }> => {
       setWriting(true);
       try {
         const res = await api.mutate({
@@ -465,8 +484,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
         setSnapshot(res.snapshot);
         await refreshProposals();
-        if (opts?.refreshQueries) {
-          await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
+        const toRefresh = new Map<string, ReadQuery>();
+        for (const q of opts?.refreshQueries ?? []) {
+          toRefresh.set(queryKey(q), q);
+        }
+        if (mutation.kind === "publicationCreate" || mutation.kind === "publicationChange") {
+          for (const [k, q] of loadedQueriesRef.current.entries()) {
+            if (q.kind === "publications") {
+              toRefresh.set(k, q);
+            }
+          }
+        }
+        if (toRefresh.size > 0) {
+          await Promise.all(Array.from(toRefresh.values()).map((q) => loadResource(q)));
         }
         await Promise.all([
           loadResource({ kind: "agents" }),
@@ -477,9 +507,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        const code = err instanceof ApiError ? err.code : undefined;
+        const retryable = err instanceof ApiError ? err.retryable : undefined;
+        if (err instanceof ApiError && err.snapshot) {
+          setSnapshot(err.snapshot);
+        }
         setNotice(msg);
         await refreshProposals();
-        return { ok: false, error: msg };
+        return { ok: false, error: msg, code, retryable };
       } finally {
         setWriting(false);
       }

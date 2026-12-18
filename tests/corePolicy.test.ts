@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
+import {
+  buildGlobalArgs,
+  buildMutationArguments,
+  buildPublicationCreatePayload,
+  buildReadArguments,
+  getEligiblePublicationProjects,
+  isEligiblePublicationProject,
+  queryKey,
+  validatePublicationCreateBody,
+} from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
 import { checkWritePolicy } from "../shared/writePolicy";
@@ -198,5 +207,163 @@ describe("CLI commands, policies, and entity references", () => {
     expect(entities).toHaveLength(2);
     expect(entities[0].ref.kind).toBe("agent");
     expect(entities[1].ref.kind).toBe("task");
+  });
+
+  it("filters eligible publication projects and validates publicationCreate payloads against fdn contract", () => {
+    const activeProject = {
+      id: "project_44444444444444444444444444444444",
+      name: "Fieldwork",
+      archived: false,
+    };
+    const foundationProject = {
+      id: "project_foundation",
+      name: "Foundation",
+      archived: false,
+    };
+    const archivedProject = {
+      id: "project_99999999999999999999999999999999",
+      name: "Archived",
+      archived: true,
+    };
+    const invalidIdProject = {
+      id: "not_a_project",
+      name: "Bad ID",
+      archived: false,
+    };
+
+    expect(isEligiblePublicationProject(activeProject)).toBe(true);
+    expect(isEligiblePublicationProject(foundationProject)).toBe(true);
+    expect(isEligiblePublicationProject(archivedProject)).toBe(false);
+    expect(isEligiblePublicationProject(invalidIdProject)).toBe(false);
+
+    const eligible = getEligiblePublicationProjects([
+      activeProject,
+      archivedProject,
+      activeProject,
+      foundationProject,
+      invalidIdProject,
+    ]);
+    expect(eligible.map((p) => p.id)).toEqual([
+      "project_44444444444444444444444444444444",
+      "project_foundation",
+    ]);
+    const eligibleIds = new Set(eligible.map((p) => String(p.id)));
+
+    // Missing project selection is blocked
+    const missingTarget = buildPublicationCreatePayload({
+      kind: "diary",
+      scope: "project",
+      targetId: "",
+      title: "Release notes",
+      body: "Summary text",
+      eligibleProjectIds: eligibleIds,
+    });
+    expect(missingTarget.ok).toBe(false);
+    if (!missingTarget.ok) {
+      expect(missingTarget.error).toMatch(/select an eligible project/i);
+    }
+
+    // Archived project selection is blocked
+    const archivedTarget = buildPublicationCreatePayload({
+      kind: "skill",
+      scope: "project",
+      targetId: archivedProject.id,
+      title: "Archived skill",
+      body: "Skill body",
+      eligibleProjectIds: eligibleIds,
+    });
+    expect(archivedTarget.ok).toBe(false);
+    if (!archivedTarget.ok) {
+      expect(archivedTarget.error).toMatch(/archived or unavailable/i);
+    }
+
+    // Valid project-scoped payload includes exact target_id
+    const validProject = buildPublicationCreatePayload({
+      kind: "idea",
+      scope: "project",
+      targetId: activeProject.id,
+      title: "  Project idea  ",
+      body: "# Idea\nScoped content",
+      eligibleProjectIds: eligibleIds,
+    });
+    expect(validProject).toEqual({
+      ok: true,
+      body: {
+        kind: "idea",
+        scope: "project",
+        target_id: activeProject.id,
+        title: "Project idea",
+        body: "# Idea\nScoped content",
+        attachment_ids: [],
+      },
+    });
+    if (validProject.ok) {
+      expect(validatePublicationCreateBody(validProject.body)).toBeNull();
+    }
+
+    // Company scope omits target_id even if a stale targetId argument is passed
+    const validCompany = buildPublicationCreatePayload({
+      kind: "diary",
+      scope: "company",
+      targetId: activeProject.id,
+      title: "Company update",
+      body: "Company-wide notes",
+      eligibleProjectIds: eligibleIds,
+    });
+    expect(validCompany).toEqual({
+      ok: true,
+      body: {
+        kind: "diary",
+        scope: "company",
+        title: "Company update",
+        body: "Company-wide notes",
+        attachment_ids: [],
+      },
+    });
+    if (validCompany.ok) {
+      expect("target_id" in validCompany.body).toBe(false);
+      expect(validatePublicationCreateBody(validCompany.body)).toBeNull();
+    }
+
+    // Server-side body validator enforces exact fdn contract rules
+    expect(
+      validatePublicationCreateBody({
+        kind: "diary",
+        scope: "project",
+        title: "No target",
+        body: "Body",
+        attachment_ids: [],
+      }),
+    ).toMatch(/target_id/i);
+    expect(
+      validatePublicationCreateBody({
+        kind: "diary",
+        scope: "company",
+        target_id: activeProject.id,
+        title: "Stale target",
+        body: "Body",
+        attachment_ids: [],
+      }),
+    ).toMatch(/must not specify target_id/i);
+    expect(
+      validatePublicationCreateBody({
+        kind: "diary",
+        scope: "company",
+        title: "Unknown field",
+        body: "Body",
+        attachment_ids: [],
+        allow_project_delegates: true,
+      }),
+    ).toMatch(/unsupported field/i);
+    expect(
+      validatePublicationCreateBody({
+        kind: "diary",
+        scope: "company",
+        title: "Delegated company",
+        body: "Body",
+        attachment_ids: [],
+        allow_project_edits: true,
+      }),
+    ).toMatch(/explicit project scope/i);
   });
 });

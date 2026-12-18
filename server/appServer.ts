@@ -18,6 +18,7 @@ import type {
   ReadQuery,
 } from "../shared/types.js";
 import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "../shared/types.js";
+import { validatePublicationCreateBody } from "../shared/commands.js";
 import { checkWritePolicy } from "../shared/writePolicy.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
@@ -559,14 +560,43 @@ export class FoundationLocalServer {
       }>(req);
 
       // Re-validate authoritative actor status before write
+      const prevActor = this.actor;
       const statusRes = await this.cli.query({ kind: "status" });
       this.actor = parseAgentSnapshot(statusRes.data);
+      const actorChanged =
+        prevActor.mode !== this.actor.mode ||
+        prevActor.revision !== this.actor.revision ||
+        prevActor.active !== this.actor.active;
       const policy = checkWritePolicy(this.actor, body.mutation);
       if (!policy.allowed) {
+        const snapshot = this.getConnectionSnapshot();
+        if (actorChanged) {
+          this.broadcastWs({ type: "connection_snapshot", snapshot });
+        }
         return sendJson(res, 403, {
           ok: false,
           error: { code: "permission-denied", message: policy.reason ?? "Write policy denied.", retryable: false },
+          snapshot,
         });
+      }
+
+      if (body.mutation.kind === "publicationCreate") {
+        const existingProposal = body.operationId
+          ? this.store.listProposals(this.binding).find((p) => p.id === body.operationId)
+          : undefined;
+        if (!existingProposal) {
+          const validationError = validatePublicationCreateBody(body.mutation.body ?? {});
+          if (validationError) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: {
+                code: "invalid",
+                message: validationError,
+                retryable: false,
+              },
+            });
+          }
+        }
       }
 
       const opId = body.operationId || `ui_${crypto.randomUUID()}`;
@@ -614,7 +644,12 @@ export class FoundationLocalServer {
         this.store.saveProposal(proposal);
         const snapshot = this.getConnectionSnapshot();
         this.broadcastWs({ type: "connection_snapshot", snapshot });
-        return sendJson(res, 400, { ok: false, error: failure, proposal, snapshot });
+        return sendJson(res, failure.code === "permission-denied" ? 403 : 400, {
+          ok: false,
+          error: failure,
+          proposal,
+          snapshot,
+        });
       }
     }
 

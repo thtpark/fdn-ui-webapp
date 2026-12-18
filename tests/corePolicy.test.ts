@@ -1,5 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
+import {
+  allowedTaskStatusTransitions,
+  buildGlobalArgs,
+  buildMutationArguments,
+  buildReadArguments,
+  buildTaskArchivePayload,
+  buildTaskEditPayload,
+  buildTaskProviderPayload,
+  buildTaskStatusPayload,
+  buildTaskStopPayload,
+  extractAuthenticatedModels,
+  queryKey,
+  validateTypedTaskChangeBody,
+} from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
 import { checkWritePolicy } from "../shared/writePolicy";
@@ -198,5 +211,238 @@ describe("CLI commands, policies, and entity references", () => {
     expect(entities).toHaveLength(2);
     expect(entities[0].ref.kind).toBe("agent");
     expect(entities[1].ref.kind).toBe("task");
+  });
+
+  it("builds and validates typed task changes for edit, status, provider, stop, and archive", () => {
+    const baseTask = {
+      id: "task_55555555555555555555555555555555",
+      title: "Original title",
+      description: "Original description",
+      acceptance_criteria: "Original criteria",
+      priority: 2,
+      importance: 2,
+      status: "draft",
+      provider: "",
+      model: "",
+    };
+
+    // Spec-only edit omits priority/importance so non-authority edits keep permissions intact
+    expect(
+      buildTaskEditPayload(
+        baseTask,
+        {
+          title: "Updated title",
+          description: "Original description",
+          acceptance_criteria: "Original criteria",
+          priority: 2,
+          importance: 2,
+        },
+        "  Clarify task title  ",
+      ),
+    ).toEqual({
+      kind: "edit",
+      title: "Updated title",
+      reason: "Clarify task title",
+    });
+
+    // Priority/importance-only edit omits spec text so readiness stays valid
+    expect(
+      buildTaskEditPayload(
+        baseTask,
+        {
+          title: "Original title",
+          description: "Original description",
+          acceptance_criteria: "Original criteria",
+          priority: 1,
+          importance: 1,
+        },
+        "Escalate priority",
+      ),
+    ).toEqual({
+      kind: "edit",
+      priority: 1,
+      importance: 1,
+      reason: "Escalate priority",
+    });
+
+    expect(() =>
+      buildTaskEditPayload(
+        baseTask,
+        {
+          title: "Original title",
+          description: "Original description",
+          acceptance_criteria: "Original criteria",
+          priority: 2,
+          importance: 2,
+        },
+        "No-op change",
+      ),
+    ).toThrow(/Make at least one change/i);
+    expect(() =>
+      buildTaskEditPayload(
+        baseTask,
+        {
+          title: "Updated title",
+          description: "Original description",
+          acceptance_criteria: "Original criteria",
+          priority: 5,
+          importance: 2,
+        },
+        "Invalid priority",
+      ),
+    ).toThrow(/between 1 and 4/i);
+    expect(() =>
+      buildTaskEditPayload(
+        baseTask,
+        {
+          title: "Updated title",
+          description: "Original description",
+          acceptance_criteria: "Original criteria",
+          priority: 2,
+          importance: 2,
+        },
+        "   ",
+      ),
+    ).toThrow(/reason is required/i);
+
+    // Status transitions mirror fdn store.transition exactly
+    expect(allowedTaskStatusTransitions("draft", false)).toEqual([
+      "todo",
+      "backlogged",
+      "wont-do",
+      "cancelled",
+    ]);
+    expect(allowedTaskStatusTransitions("in-progress", true)).toEqual(["paused", "cancelled"]);
+    expect(allowedTaskStatusTransitions("completed", false)).toEqual([]);
+    expect(allowedTaskStatusTransitions("done", false)).toEqual([]);
+    expect(
+      buildTaskStatusPayload("backlogged", "Defer until next milestone", {
+        currentStatus: "draft",
+        hasActiveRun: false,
+      }),
+    ).toEqual({
+      kind: "status",
+      status: "backlogged",
+      reason: "Defer until next milestone",
+    });
+    expect(() => buildTaskStatusPayload("backlog", "Legacy status name")).toThrow(/backlogged/i);
+    expect(() =>
+      buildTaskStatusPayload("done", "Skip verification", { currentStatus: "draft", hasActiveRun: false }),
+    ).toThrow(/not allowed directly/i);
+    expect(() => buildTaskStatusPayload("todo", "   ")).toThrow(/reason is required/i);
+
+    // Provider/Model supports explicit provider, provider default, and inherit
+    expect(buildTaskProviderPayload("codex", "gpt-5.3-codex", "Pin model")).toEqual({
+      kind: "provider",
+      provider: "codex",
+      model: "gpt-5.3-codex",
+      reason: "Pin model",
+    });
+    expect(buildTaskProviderPayload("codex", "", "Use provider default")).toEqual({
+      kind: "provider",
+      provider: "codex",
+      reason: "Use provider default",
+    });
+    expect(buildTaskProviderPayload("", "", "Reset to worker default")).toEqual({
+      kind: "provider",
+      reason: "Reset to worker default",
+    });
+    expect(() => buildTaskProviderPayload("", "gpt-5.3-codex", "Model without provider")).toThrow(
+      /explicit provider/i,
+    );
+    expect(() => buildTaskProviderPayload("codex", "", "")).toThrow(/reason is required/i);
+
+    // Stop and Archive send only kind + reason
+    expect(buildTaskStopPayload("Pause active work")).toEqual({
+      kind: "stop",
+      reason: "Pause active work",
+    });
+    expect(buildTaskArchivePayload("Archive completed task")).toEqual({
+      kind: "archive",
+      reason: "Archive completed task",
+    });
+    expect(() => buildTaskStopPayload("   ")).toThrow(/reason is required/i);
+    expect(() => buildTaskArchivePayload("")).toThrow(/reason is required/i);
+
+    // Validation blocks unsupported fields and legacy archived:true
+    expect(() => validateTypedTaskChangeBody({ archived: true, reason: "Archive" })).toThrow(
+      /kind 'archive'/i,
+    );
+    expect(() =>
+      validateTypedTaskChangeBody({ kind: "stop", status: "paused", reason: "Stop run" }),
+    ).toThrow(/not valid for stop/i);
+    expect(() =>
+      validateTypedTaskChangeBody({ kind: "archive", archived: true, reason: "Archive" }),
+    ).toThrow(/kind 'archive'/i);
+    expect(() =>
+      validateTypedTaskChangeBody({ kind: "edit", title: "New", reason: "  " }),
+    ).toThrow(/reason is required/i);
+
+    // buildMutationArguments preserves taskCreate and taskAssign while guarding typed taskChange
+    expect(
+      buildMutationArguments({
+        kind: "taskCreate",
+        body: { title: "Create flow", project_id: "project_44444444444444444444444444444444" },
+      }),
+    ).toEqual({
+      args: ["task", "create", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(
+      buildMutationArguments({
+        kind: "taskChange",
+        target: "task_55555555555555555555555555555555",
+        revision: 2,
+        body: { assignee_id: "agent_22222222222222222222222222222222" },
+      }),
+    ).toEqual({
+      args: ["task", "change", "task_55555555555555555555555555555555", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(() =>
+      buildMutationArguments({
+        kind: "taskChange",
+        target: "task_55555555555555555555555555555555",
+        revision: 2,
+        body: { archived: true, reason: "Legacy archive" },
+      }),
+    ).toThrow(/kind 'archive'/i);
+
+    // Model extraction supports both live fdn and preview formats
+    expect(
+      extractAuthenticatedModels(
+        {
+          providers: [
+            { provider: "antigravity", authentication: "authenticated", models: ["gemini-4-neon"] },
+            { provider: "codex", authentication: "login-required", models: ["gpt-5.3-codex"] },
+          ],
+        },
+        "antigravity",
+      ),
+    ).toEqual(["gemini-4-neon"]);
+    expect(
+      extractAuthenticatedModels(
+        {
+          providers: [
+            { provider: "codex", authentication: "login-required", models: ["gpt-5.3-codex"] },
+          ],
+        },
+        "codex",
+      ),
+    ).toEqual([]);
+    expect(
+      extractAuthenticatedModels(
+        {
+          computers: [
+            {
+              providers: [
+                { id: "copilot", authenticated: true, fresh: true, models: ["claude-sonnet-4.5"] },
+              ],
+            },
+          ],
+        },
+        "copilot",
+      ),
+    ).toEqual(["claude-sonnet-4.5"]);
   });
 });

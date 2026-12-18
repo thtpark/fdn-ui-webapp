@@ -20,6 +20,7 @@ import { asNumber, asString, extractItems } from "@shared/types";
 import { queryKey } from "@shared/commands";
 import {
   DEFAULT_TASK_FILTERS,
+  taskSummaryQuery,
   type SavedTaskFilter,
   type TaskFilters,
   type WorkspaceRoute,
@@ -27,7 +28,7 @@ import {
 } from "@shared/navigation";
 import { parseEntityId, type EntityReference } from "@shared/entityReference";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
-import { api, connectEventSocket } from "../api/client";
+import { api, ApiError, connectEventSocket } from "../api/client";
 
 declare global {
   interface Window {
@@ -102,7 +103,7 @@ export interface AppContextValue {
   executeMutation: (
     mutation: Mutation,
     opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-  ) => Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }>;
+  ) => Promise<{ ok: boolean; error?: string; code?: string; operationId?: string; result?: JSONValue }>;
   acknowledgeRoomRead: (roomId: string, upToMessageId?: string) => Promise<void>;
   proposals: ProposalRecord[];
   refreshProposals: () => Promise<void>;
@@ -455,7 +456,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (
       mutation: Mutation,
       opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-    ): Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }> => {
+    ): Promise<{ ok: boolean; error?: string; code?: string; operationId?: string; result?: JSONValue }> => {
       setWriting(true);
       try {
         const res = await api.mutate({
@@ -465,26 +466,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
         setSnapshot(res.snapshot);
         await refreshProposals();
-        if (opts?.refreshQueries) {
-          await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
+        const filteredTasksQ: ReadQuery = {
+          kind: "tasks",
+          project: taskFilters.project || undefined,
+          assignee: taskFilters.mine ? snapshot.actor?.id : taskFilters.assignee || undefined,
+          status: taskFilters.status || undefined,
+          archived: taskFilters.archived,
+          limit: 200,
+        };
+        const filteredSummaryQ = taskSummaryQuery(taskFilters, snapshot.actor?.id, false);
+        const deduped = new Map<string, ReadQuery>();
+        for (const q of [
+          ...(opts?.refreshQueries ?? []),
+          { kind: "agents" } as ReadQuery,
+          { kind: "rooms" } as ReadQuery,
+          { kind: "tasks", limit: 200 } as ReadQuery,
+          { kind: "taskSummary" } as ReadQuery,
+          filteredTasksQ,
+          filteredSummaryQ,
+        ]) {
+          deduped.set(queryKey(q), q);
         }
-        await Promise.all([
-          loadResource({ kind: "agents" }),
-          loadResource({ kind: "rooms" }),
-          loadResource({ kind: "tasks", limit: 200 }),
-          loadResource({ kind: "taskSummary" }),
-        ]);
+        await Promise.all(Array.from(deduped.values()).map((q) => loadResource(q)));
         return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        const code = err instanceof ApiError ? err.code : undefined;
         setNotice(msg);
         await refreshProposals();
-        return { ok: false, error: msg };
+        return { ok: false, error: msg, code };
       } finally {
         setWriting(false);
       }
     },
-    [loadResource, refreshProposals],
+    [loadResource, refreshProposals, taskFilters, snapshot.actor?.id],
   );
 
   const saveTaskFilter = useCallback(

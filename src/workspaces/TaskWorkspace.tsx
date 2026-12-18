@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import type { JSONObject, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import { formatTaskImportance } from "@shared/commands";
 import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, formatRelative, JSONInspector, StateBadge } from "../components/Common";
@@ -200,6 +201,8 @@ export const TaskWorkspace: React.FC = () => {
   const renderTaskRow = (task: JSONObject) => {
     const id = asString(task.id) ?? "";
     const status = asString(task.status) ?? "todo";
+    const rowArchived = (asNumber(task.archived_at) ?? 0) > 0 || asBool(task.archived) === true;
+    const rowStopRequested = asBool(asObject(task.active_run)?.stop_requested) === true;
     return (
       <button
         key={id}
@@ -215,6 +218,8 @@ export const TaskWorkspace: React.FC = () => {
         </div>
         <div className="row wrap small muted">
           <StateBadge text={status === "completed" ? "Awaiting verification" : status} />
+          {rowStopRequested && <StateBadge text="Stop requested" />}
+          {rowArchived && <StateBadge text="Archived" />}
           <span>{resolveEntityLabel(asString(task.project_id) ?? "")}</span>
           <span>· {resolveEntityLabel(asString(task.assignee_id) ?? "")}</span>
           <span style={{ marginLeft: "auto" }}>{formatRelative(asNumber(task.updated_at))}</span>
@@ -236,6 +241,10 @@ export const TaskWorkspace: React.FC = () => {
     const status = asString(selectedTask.status) ?? "todo";
     const rev = asNumber(selectedTask.revision) ?? 1;
     const resultObj = asObject(selectedTask.result);
+    const activeRunObj = asObject(selectedTask.active_run);
+    const stopRequested = asBool(activeRunObj?.stop_requested) === true;
+    const archivedAt = asNumber(selectedTask.archived_at);
+    const isArchived = (archivedAt !== undefined && archivedAt > 0) || asBool(selectedTask.archived) === true;
     const pinnedPubs = (asArray(selectedTask.pinned_publications) as JSONObject[]) ?? [];
 
     return (
@@ -251,6 +260,8 @@ export const TaskWorkspace: React.FC = () => {
         >
           <div className="row wrap">
             <StateBadge text={status === "completed" ? "Awaiting verification" : status} />
+            {stopRequested && <StateBadge text="Stop requested" />}
+            {isArchived && <StateBadge text="Archived" />}
             <EntityTimestamp seconds={asNumber(selectedTask.updated_at)} label="Updated" />
             {asBool(selectedTask.repetitive) && (
               <span className="badge badge-neutral">
@@ -333,6 +344,7 @@ export const TaskWorkspace: React.FC = () => {
                   target: tid,
                   revision: rev,
                   initial: selectedTask,
+                  contextTitle: asString(selectedTask.title),
                 })
               }
             >
@@ -344,7 +356,13 @@ export const TaskWorkspace: React.FC = () => {
                 className="btn btn-sm"
                 disabled={!manualAvailable}
                 onClick={() =>
-                  openEditor({ kind: "taskStop", target: tid, revision: rev, initial: selectedTask })
+                  openEditor({
+                    kind: "taskStop",
+                    target: tid,
+                    revision: rev,
+                    initial: selectedTask,
+                    contextTitle: asString(selectedTask.title),
+                  })
                 }
               >
                 Stop
@@ -360,6 +378,7 @@ export const TaskWorkspace: React.FC = () => {
                   target: tid,
                   revision: rev,
                   initial: selectedTask,
+                  contextTitle: asString(selectedTask.title),
                 })
               }
             >
@@ -601,7 +620,9 @@ export const TaskWorkspace: React.FC = () => {
               </div>
               <div className="field-group">
                 <span className="field-label">Priority / Importance</span>
-                <span>P{asNumber(selectedTask.priority) ?? 3} · {asString(selectedTask.importance) ?? "normal"}</span>
+                <span>
+                  P{asNumber(selectedTask.priority) ?? 2} · {formatTaskImportance(selectedTask.importance)}
+                </span>
               </div>
               <div className="field-group">
                 <span className="field-label">Provider &amp; Model</span>
@@ -609,6 +630,25 @@ export const TaskWorkspace: React.FC = () => {
                   {asString(selectedTask.provider) || "Worker default"} / {asString(selectedTask.model) || "session default"}
                 </span>
               </div>
+              {activeRunObj && (
+                <div className="field-group">
+                  <span className="field-label">Active run</span>
+                  <div className="row wrap small">
+                    <span className="mono">{asString(activeRunObj.id) ?? "active"}</span>
+                    <StateBadge text={stopRequested ? "Stop requested" : "Running"} />
+                  </div>
+                </div>
+              )}
+              {isArchived && (
+                <div className="field-group">
+                  <span className="field-label">Archived</span>
+                  {archivedAt && archivedAt > 0 ? (
+                    <EntityTimestamp seconds={archivedAt} />
+                  ) : (
+                    <span className="small muted">Yes</span>
+                  )}
+                </div>
+              )}
               {asString(selectedTask.workspace) && (
                 <div className="field-group">
                   <span className="field-label">Workspace</span>

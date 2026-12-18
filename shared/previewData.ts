@@ -6,8 +6,15 @@ import type {
   ObservationEvent,
   ReadQuery,
 } from "./types.js";
-import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
-import { queryKey } from "./commands.js";
+import { asArray, asBool, asNumber, asObject, asString, entityIdOf } from "./types.js";
+import {
+  allowedTaskStatusTransitions,
+  isTerminalTaskStatus,
+  isTypedTaskChangeKind,
+  normalizeTaskStatus,
+  queryKey,
+  validateTypedTaskChangeBody,
+} from "./commands.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -42,6 +49,7 @@ export class PreviewCLIEngine {
   private agents: JSONObject[] = [];
   private projects: JSONObject[] = [];
   private tasks: JSONObject[] = [];
+  private taskHistories: Record<string, JSONObject[]> = {};
   private rooms: JSONObject[] = [];
   private roomMessages: JSONObject[] = [];
   private messages: JSONObject[] = [];
@@ -223,6 +231,14 @@ export class PreviewCLIEngine {
         result_generation: 0,
         repetitive: true,
         archived: false,
+        active_run: {
+          id: PREVIEW_IDS.run1,
+          kind: "execution",
+          agent_id: PREVIEW_IDS.ember,
+          spec_generation: 1,
+          attempt: 1,
+          stop_requested: false,
+        },
         created_at: now - 86400 * 2,
         updated_at: now - 1100,
       },
@@ -1117,10 +1133,15 @@ function encodeUtf8Base64(text: string): string {
         return ok(found);
       }
       case "tasks": {
-        let list = this.tasks.filter((t) => (q.archived ? true : !asBool(t.archived)));
+        let list = this.tasks.filter((t) =>
+          q.archived ? true : !(asBool(t.archived) || (asNumber(t.archived_at) ?? 0) > 0),
+        );
         if (q.project) list = list.filter((t) => t.project_id === q.project);
         if (q.assignee) list = list.filter((t) => t.assignee_id === q.assignee);
-        if (q.status) list = list.filter((t) => t.status === q.status);
+        if (q.status) {
+          const wanted = normalizeTaskStatus(q.status);
+          list = list.filter((t) => normalizeTaskStatus(asString(t.status)) === wanted);
+        }
         const limit = q.limit ?? 50;
         const offset = q.cursor ? Number.parseInt(q.cursor, 10) || 0 : 0;
         const page = list.slice(offset, offset + limit);
@@ -1131,11 +1152,15 @@ function encodeUtf8Base64(text: string): string {
         });
       }
       case "taskSummary": {
-        let list = this.tasks.filter((t) => (q.archived ? true : !asBool(t.archived)));
+        let list = this.tasks.filter((t) =>
+          q.archived ? true : !(asBool(t.archived) || (asNumber(t.archived_at) ?? 0) > 0),
+        );
         if (q.project) list = list.filter((t) => t.project_id === q.project);
         if (q.assignee) list = list.filter((t) => t.assignee_id === q.assignee);
         const counts: Record<string, number> = {
+          draft: 0,
           backlog: 0,
+          backlogged: 0,
           todo: 0,
           "in-progress": 0,
           paused: 0,
@@ -1196,14 +1221,17 @@ function encodeUtf8Base64(text: string): string {
               : [],
           next_cursor: null,
         });
-      case "taskHistory":
+      case "taskHistory": {
+        const custom = q.id ? this.taskHistories[q.id] : undefined;
         return ok({
           items: [
+            ...(custom ?? []),
             { revision: 5, actor_id: PREVIEW_IDS.atlas, summary: "Submitted result for verification.", created_at: now - 420 },
             { revision: 4, actor_id: PREVIEW_IDS.atlas, summary: "Moved status to in-progress.", created_at: now - 3600 },
             { revision: 1, actor_id: PREVIEW_IDS.mira, summary: "Created task specification.", created_at: now - 86400 * 3 },
           ],
         });
+      }
       case "runs":
         return ok({
           items: [
@@ -1567,10 +1595,199 @@ function encodeUtf8Base64(text: string): string {
       case "taskChange": {
         const idx = this.tasks.findIndex((t) => t.id === mutation.target);
         if (idx === -1) throw { code: "not-found", message: "Task not found.", retryable: false };
+        validateTypedTaskChangeBody(body);
+
+        const existing = this.tasks[idx];
+        const currentRev = asNumber(existing.revision) ?? 1;
+        const expectedRev = mutation.revision ?? asNumber(body.expected_revision);
+        if (expectedRev !== undefined && expectedRev > 0 && expectedRev !== currentRev) {
+          throw {
+            code: "conflict",
+            message: "revision changed; read current state before deciding again",
+            retryable: false,
+          };
+        }
+
+        const kind = asString(body.kind);
+        if (isTypedTaskChangeKind(kind)) {
+          const project = this.projects.find((p) => p.id === existing.project_id);
+          if (
+            (asNumber(existing.archived_at) ?? 0) > 0 ||
+            asBool(existing.archived) ||
+            asBool(project?.archived)
+          ) {
+            throw {
+              code: "prerequisite",
+              message: "task or project is archived",
+              retryable: false,
+            };
+          }
+
+          const actor = this.agents[0];
+          const actorId = asString(actor?.id) ?? PREVIEW_IDS.mira;
+          const isFounder = asBool(actor?.founder) === true;
+          const delegates = (asArray(project?.delegates) ?? []).map((d) => asString(d) ?? "");
+          const hasAuthority = isFounder || delegates.includes(actorId);
+          const isAssignee = asString(existing.assignee_id) === actorId;
+          const isAdhoc = asString(existing.project_id) === "project_adhoc";
+
+          if (
+            isAdhoc &&
+            (asString(existing.created_by) !== actorId || !isAssignee) &&
+            !hasAuthority
+          ) {
+            throw {
+              code: "permission-denied",
+              message: "only an Adhoc task's creator/assignee or current project authority may change it",
+              retryable: false,
+            };
+          }
+
+          const nextTask: JSONObject = { ...existing };
+          const activeRun = asObject(existing.active_run);
+          const nextRev = currentRev + 1;
+
+          switch (kind) {
+            case "edit": {
+              if ((body.priority !== undefined || body.importance !== undefined) && !isAdhoc && !hasAuthority) {
+                throw {
+                  code: "permission-denied",
+                  message: "Founder or a current delegate of this project is required",
+                  retryable: false,
+                };
+              }
+              let specChanged = false;
+              if (body.title !== undefined) {
+                nextTask.title = asString(body.title) ?? existing.title;
+                specChanged = true;
+              }
+              if (body.description !== undefined) {
+                nextTask.description = asString(body.description) ?? "";
+                specChanged = true;
+              }
+              if (body.acceptance_criteria !== undefined) {
+                nextTask.acceptance_criteria = asString(body.acceptance_criteria) ?? "";
+                specChanged = true;
+              }
+              if (body.priority !== undefined) {
+                nextTask.priority = asNumber(body.priority) ?? existing.priority;
+              }
+              if (body.importance !== undefined) {
+                nextTask.importance = asNumber(body.importance) ?? existing.importance;
+              }
+              if (specChanged) {
+                nextTask.spec_generation = (asNumber(existing.spec_generation) ?? 1) + 1;
+              }
+              break;
+            }
+            case "status": {
+              const nextStatus = asString(body.status) ?? "";
+              if (activeRun) {
+                if ((!isAssignee && !hasAuthority) || (nextStatus !== "paused" && nextStatus !== "cancelled")) {
+                  throw {
+                    code: "prerequisite",
+                    message: "active work requires an authorized stop acknowledgment",
+                    retryable: false,
+                  };
+                }
+                nextTask.active_run = {
+                  ...activeRun,
+                  stop_requested: true,
+                  after_stop: nextStatus,
+                };
+                nextTask.status = "paused";
+              } else {
+                const allowed = allowedTaskStatusTransitions(asString(existing.status), false);
+                if (!(allowed as readonly string[]).includes(nextStatus)) {
+                  throw {
+                    code: "prerequisite",
+                    message: "transition requires the dedicated claim, report, verification, or rework operation",
+                    retryable: false,
+                  };
+                }
+                if (existing.waiting && nextStatus === "todo") {
+                  throw {
+                    code: "prerequisite",
+                    message: "resolve the recorded blocker through clarity review",
+                    retryable: false,
+                  };
+                }
+                nextTask.status = nextStatus;
+              }
+              break;
+            }
+            case "provider": {
+              if (!hasAuthority) {
+                throw {
+                  code: "permission-denied",
+                  message: "Founder or a current delegate of this project is required",
+                  retryable: false,
+                };
+              }
+              nextTask.provider = asString(body.provider) ?? "";
+              nextTask.model = asString(body.model) ?? "";
+              nextTask.spec_generation = (asNumber(existing.spec_generation) ?? 1) + 1;
+              break;
+            }
+            case "stop": {
+              if (!isAssignee && !hasAuthority) {
+                throw {
+                  code: "permission-denied",
+                  message: "only the worker or project authority can stop execution",
+                  retryable: false,
+                };
+              }
+              if (!activeRun) {
+                throw {
+                  code: "prerequisite",
+                  message: "no active run",
+                  retryable: false,
+                };
+              }
+              nextTask.active_run = {
+                ...activeRun,
+                stop_requested: true,
+                after_stop: "paused",
+              };
+              break;
+            }
+            case "archive": {
+              if (!isTerminalTaskStatus(asString(existing.status)) || activeRun) {
+                throw {
+                  code: "prerequisite",
+                  message: "only stopped terminal tasks can be archived",
+                  retryable: false,
+                };
+              }
+              nextTask.archived_at = now;
+              nextTask.archived = true;
+              break;
+            }
+          }
+
+          nextTask.revision = nextRev;
+          nextTask.updated_at = now;
+          this.tasks[idx] = nextTask;
+          const tid = asString(existing.id) ?? "";
+          if (tid) {
+            const history = this.taskHistories[tid] ?? [];
+            history.unshift({
+              revision: nextRev,
+              actor_id: actorId,
+              action: kind,
+              summary: `${kind}: ${asString(body.reason) ?? ""}`,
+              created_at: now,
+            });
+            this.taskHistories[tid] = history;
+          }
+          result = nextTask;
+          break;
+        }
+
         const updated: JSONObject = {
-          ...this.tasks[idx],
+          ...existing,
           ...body,
-          revision: (asNumber(this.tasks[idx].revision) ?? 1) + 1,
+          revision: currentRev + 1,
           updated_at: now,
         };
         this.tasks[idx] = updated;

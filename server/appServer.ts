@@ -26,6 +26,7 @@ import { PrivateStore } from "./privateStore.js";
 import { discoverChatProviders, FounderChatService } from "./founderChatEngine.js";
 import { TerminalManager } from "./terminalManager.js";
 import { discoverInstalledCLIs, isValidExecutablePath, pickBestInstalledCLI } from "./cliDiscovery.js";
+import { FileExportManager } from "./fileExport.js";
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -117,6 +118,7 @@ export interface FoundationServerOptions {
   embeddedAssets?: Map<string, EmbeddedAsset>;
   initialPreview?: boolean;
   storeRoot?: string;
+  createCliAdapter?: (params: { preview: boolean; settings: ConnectionSettings }) => AgentCLIAdapter;
 }
 
 export class FoundationLocalServer {
@@ -125,6 +127,7 @@ export class FoundationLocalServer {
   private readonly clients = new Set<WebSocket>();
   private readonly chatService = new FounderChatService();
   private readonly terminalManager = new TerminalManager();
+  private readonly fileExports = new FileExportManager();
 
   private store: PrivateStore;
   private cli: AgentCLIAdapter | null = null;
@@ -297,9 +300,11 @@ export class FoundationLocalServer {
       ? new PrivateStore({ preview: true })
       : new PrivateStore({ root: this.options.storeRoot, preview: false });
 
-    const adapter: AgentCLIAdapter = preview
-      ? new PreviewCLIAdapter()
-      : new LocalCLIAdapter(this.settings);
+    const adapter: AgentCLIAdapter = this.options.createCliAdapter
+      ? this.options.createCliAdapter({ preview, settings: this.settings })
+      : preview
+        ? new PreviewCLIAdapter()
+        : new LocalCLIAdapter(this.settings);
 
     try {
       const versionRes = await adapter.query({ kind: "version" });
@@ -363,6 +368,7 @@ export class FoundationLocalServer {
   }
 
   public async disconnect(): Promise<ConnectionSnapshot> {
+    this.fileExports.cleanupAll();
     if (this.unsubObserver) {
       this.unsubObserver();
       this.unsubObserver = null;
@@ -437,6 +443,7 @@ export class FoundationLocalServer {
         connection: this.getConnectionSnapshot(),
       });
     } catch (err) {
+      if (res.writableEnded || res.destroyed) return;
       const failure = err as Partial<CLIFailure>;
       const status =
         failure?.code === "not-found"
@@ -445,9 +452,11 @@ export class FoundationLocalServer {
             ? 403
             : failure?.code === "conflict"
               ? 409
-              : failure?.code === "invalid"
-                ? 400
-                : 500;
+              : failure?.code === "integrity"
+                ? 422
+                : failure?.code === "invalid" || failure?.code === "prerequisite" || failure?.code === "cancelled"
+                  ? 400
+                  : 500;
       sendJson(res, status, {
         ok: false,
         error: {
@@ -769,6 +778,166 @@ export class FoundationLocalServer {
         body.approved === true,
       );
       return sendJson(res, 200, { ok: resolved });
+    }
+
+    // Verified file download & export endpoints
+    const exportPrepareMatch = /^\/api\/files\/([^/]+)\/export\/prepare$/.exec(p);
+    if (exportPrepareMatch && method === "POST") {
+      if (!this.cli || !this.binding || !this.actor) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: { code: "prerequisite", message: "Connect to Foundation before exporting files.", retryable: false },
+        });
+      }
+      const fileId = decodeURIComponent(exportPrepareMatch[1]);
+      await readJsonBody<Record<string, unknown>>(req).catch(() => ({}));
+      const statusRes = await this.cli.query({ kind: "status" });
+      this.actor = parseAgentSnapshot(statusRes.data);
+      const policy = checkWritePolicy(this.actor, { kind: "fileDownloaded", target: fileId });
+      if (!policy.allowed) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: { code: "permission-denied", message: policy.reason ?? "Export denied by policy.", retryable: false },
+        });
+      }
+      const controller = new AbortController();
+      const onAbort = () => controller.abort();
+      const onClose = () => {
+        if (!res.writableEnded) controller.abort();
+      };
+      req.on("aborted", onAbort);
+      res.on("close", onClose);
+      req.socket?.on("close", onClose);
+      try {
+        const prepared = await this.fileExports.prepareExport({
+          cli: this.cli,
+          store: this.store,
+          binding: this.binding,
+          actor: this.actor,
+          fileId,
+          signal: controller.signal,
+        });
+        if (res.writableEnded || res.destroyed) return;
+        return sendJson(res, 200, { ok: true, ...prepared });
+      } finally {
+        req.off("aborted", onAbort);
+        res.off("close", onClose);
+        req.socket?.off("close", onClose);
+      }
+    }
+
+    const exportDirectMatch = /^\/api\/files\/([^/]+)\/export$/.exec(p);
+    if (exportDirectMatch && method === "POST") {
+      if (!this.cli || !this.binding || !this.actor) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: { code: "prerequisite", message: "Connect to Foundation before exporting files.", retryable: false },
+        });
+      }
+      const fileId = decodeURIComponent(exportDirectMatch[1]);
+      const body = await readJsonBody<{ destinationPath?: string; operationId?: string }>(req);
+      if (!body.destinationPath) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: { code: "invalid", message: "destinationPath is required for direct file export.", retryable: false },
+        });
+      }
+      const statusRes = await this.cli.query({ kind: "status" });
+      this.actor = parseAgentSnapshot(statusRes.data);
+      const policy = checkWritePolicy(this.actor, { kind: "fileDownloaded", target: fileId });
+      if (!policy.allowed) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: { code: "permission-denied", message: policy.reason ?? "Export denied by policy.", retryable: false },
+        });
+      }
+      const controller = new AbortController();
+      const onAbort = () => controller.abort();
+      const onClose = () => {
+        if (!res.writableEnded) controller.abort();
+      };
+      req.on("aborted", onAbort);
+      res.on("close", onClose);
+      req.socket?.on("close", onClose);
+      try {
+        const exported = await this.fileExports.exportToPath({
+          cli: this.cli,
+          store: this.store,
+          binding: this.binding,
+          settings: this.settings,
+          fileId,
+          destinationPath: body.destinationPath,
+          operationId: body.operationId,
+          signal: controller.signal,
+        });
+        const snapshot = this.getConnectionSnapshot();
+        this.broadcastWs({ type: "connection_snapshot", snapshot });
+        if (res.writableEnded || res.destroyed) return;
+        return sendJson(res, 200, { ok: true, ...exported, snapshot });
+      } finally {
+        req.off("aborted", onAbort);
+        res.off("close", onClose);
+        req.socket?.off("close", onClose);
+      }
+    }
+
+    const exportBytesMatch = /^\/api\/files\/export\/([^/]+)\/bytes$/.exec(p);
+    if (exportBytesMatch && method === "GET") {
+      if (!this.cli || !this.binding || !this.actor) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: { code: "prerequisite", message: "Connect to Foundation before downloading files.", retryable: false },
+        });
+      }
+      const exportId = decodeURIComponent(exportBytesMatch[1]);
+      this.fileExports.streamStagedBytes({
+        exportId,
+        binding: this.binding,
+        actor: this.actor,
+        res,
+      });
+      return;
+    }
+
+    const exportCommitMatch = /^\/api\/files\/export\/([^/]+)\/commit$/.exec(p);
+    if (exportCommitMatch && method === "POST") {
+      if (!this.cli || !this.binding || !this.actor) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: { code: "prerequisite", message: "Connect to Foundation before acknowledging downloads.", retryable: false },
+        });
+      }
+      const exportId = decodeURIComponent(exportCommitMatch[1]);
+      const body = await readJsonBody<{ operationId?: string }>(req).catch(() => ({} as { operationId?: string }));
+      const statusRes = await this.cli.query({ kind: "status" });
+      this.actor = parseAgentSnapshot(statusRes.data);
+      const policy = checkWritePolicy(this.actor, { kind: "fileDownloaded", target: exportId });
+      if (!policy.allowed) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: { code: "permission-denied", message: policy.reason ?? "Download receipt denied by policy.", retryable: false },
+        });
+      }
+      const committed = await this.fileExports.commitExport({
+        exportId,
+        cli: this.cli,
+        store: this.store,
+        binding: this.binding,
+        actor: this.actor,
+        settings: this.settings,
+        operationId: body.operationId,
+      });
+      const snapshot = this.getConnectionSnapshot();
+      this.broadcastWs({ type: "connection_snapshot", snapshot });
+      return sendJson(res, 200, { ok: true, ...committed, snapshot });
+    }
+
+    const exportCancelMatch = /^\/api\/files\/export\/([^/]+)\/cancel$/.exec(p);
+    if (exportCancelMatch && method === "POST") {
+      const exportId = decodeURIComponent(exportCancelMatch[1]);
+      await readJsonBody<Record<string, unknown>>(req).catch(() => ({}));
+      const cancelled = this.fileExports.cancelExport(exportId);
+      return sendJson(res, 200, { ok: true, cancelled });
     }
 
     // Protected terminal / VNC session management

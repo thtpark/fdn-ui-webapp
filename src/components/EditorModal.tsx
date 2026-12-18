@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { X } from "lucide-react";
-import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
+import type { EditorRequest, JSONObject, Mutation, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import { queryKey } from "@shared/commands";
+import { canChangePublicationProjectEdits } from "@shared/publicationPolicy";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
@@ -56,6 +58,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     writing,
     getResource,
     loadResource,
+    activePublicationsQuery,
   } = useApp();
 
   const init = request.initial ?? {};
@@ -86,6 +89,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [reason, setReason] = useState("");
   const [acknowledged, setAcknowledged] = useState(false);
   const [archived, setArchived] = useState(asBool(init.archived) ?? false);
+  const [allowProjectEdits, setAllowProjectEdits] = useState(
+    asBool(init.allow_project_edits) ?? false,
+  );
   const [cadence, setCadence] = useState("weekly");
   const [localTime, setLocalTime] = useState("09:00");
   const [dirty, setDirty] = useState(false);
@@ -105,6 +111,10 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
       if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
       if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      if (asBool(d.archived) !== undefined) setArchived(asBool(d.archived) ?? false);
+      if (asBool(d.allow_project_edits) !== undefined) {
+        setAllowProjectEdits(asBool(d.allow_project_edits) ?? false);
+      }
       setRestoredDraft(true);
       setDirty(true);
     }).catch(() => {});
@@ -148,8 +158,19 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
   const markDirty = () => setDirty(true);
 
+  const canEditPublicationPolicy =
+    request.kind === "publicationEdit" &&
+    canChangePublicationProjectEdits(snapshot.actor?.id, init);
+
   const saveDraftNow = async () => {
-    await api.saveDraft(draftKey, { title, body, criteria, reason });
+    const payload: JSONObject = { title, body, criteria, reason };
+    if (request.kind === "publicationEdit") {
+      payload.archived = archived;
+      if (canEditPublicationPolicy) {
+        payload.allow_project_edits = allowProjectEdits;
+      }
+    }
+    await api.saveDraft(draftKey, payload);
   };
 
   const handleCancel = () => {
@@ -179,9 +200,32 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     "usageReset",
   ].includes(request.kind);
 
-  const needsReason = ["usageReset", "signInRequest", "taskStop", "taskArchive"].includes(
-    request.kind,
-  );
+  const needsReason = [
+    "usageReset",
+    "signInRequest",
+    "taskStop",
+    "taskArchive",
+    "publicationEdit",
+  ].includes(request.kind);
+
+  const publicationRefreshQueries = (publicationId?: string): ReadQuery[] => {
+    const queries: ReadQuery[] = [];
+    const seen = new Set<string>();
+    const add = (q: ReadQuery) => {
+      const k = queryKey(q);
+      if (!seen.has(k)) {
+        seen.add(k);
+        queries.push(q);
+      }
+    };
+    add({ kind: "publications" });
+    add(activePublicationsQuery);
+    if (publicationId) {
+      add({ kind: "publication", id: publicationId });
+      add({ kind: "publicationVersions", id: publicationId });
+    }
+    return queries;
+  };
 
   const modeAllowed =
     request.kind === "agentMode" || request.kind === "knowledgeEdit" ? true : manualAvailable;
@@ -466,18 +510,28 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             kind: "publicationCreate",
             body: { kind: pubKind, title: title.trim(), scope, body, attachment_ids: [] },
           },
-          refresh: [{ kind: "publications" }],
+          refresh: publicationRefreshQueries(),
         };
-      case "publicationEdit":
+      case "publicationEdit": {
+        const fields: JSONObject = {
+          title: title.trim(),
+          body,
+          archived,
+          reason: reason.trim(),
+        };
+        if (canEditPublicationPolicy) {
+          fields.allow_project_edits = allowProjectEdits;
+        }
         return {
           mutation: {
             kind: "publicationChange",
             target: t,
             revision: request.revision,
-            body: { title: title.trim(), body, archived, reason },
+            body: fields,
           },
-          refresh: [{ kind: "publications" }, { kind: "publication", id: t }],
+          refresh: publicationRefreshQueries(t),
         };
+      }
       case "workspaceBind":
         return {
           mutation: {
@@ -517,6 +571,10 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       setError("A clear non-secret reason is required.");
       return;
     }
+    if (request.kind === "publicationEdit" && !title.trim()) {
+      setError("Title is required.");
+      return;
+    }
     if (needsAcknowledgement && !acknowledged) {
       setError("Please confirm the acknowledgement checkbox before publishing.");
       return;
@@ -527,6 +585,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       closeEditor();
     } else {
       setError(res.error ?? "Failed to publish change.");
+      if (request.kind === "publicationEdit") {
+        void Promise.all(refresh.map((q) => loadResource(q)));
+      }
     }
   };
 
@@ -558,10 +619,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {["taskCreate", "taskEdit", "projectCreate", "projectEdit", "knowledgeEdit", "publicationCreate", "publicationEdit", "workspaceBind"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">
+              <label className="field-label" htmlFor="editor-title">
                 {request.kind === "workspaceBind" ? "Local workspace absolute path" : "Title / Name"}
               </label>
               <input
+                id="editor-title"
                 className="input"
                 value={title}
                 onChange={(e) => {
@@ -751,10 +813,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {!["taskAssign", "taskProvider", "taskStatus", "agentMode", "agentPreferences", "localPreferences", "usageReset", "signInRequest", "workspaceBind", "taskRecurrence"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">
+              <label className="field-label" htmlFor="editor-body">
                 {request.kind === "agentStatus" ? "Status text" : "Markdown content"}
               </label>
               <textarea
+                id="editor-body"
                 className="textarea"
                 rows={6}
                 value={body}
@@ -797,12 +860,27 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </label>
           )}
 
-          {(needsReason || ["agentMode", "taskVerify", "publicationEdit"].includes(request.kind)) && (
+          {canEditPublicationPolicy && (
+            <label className="row small">
+              <input
+                type="checkbox"
+                checked={allowProjectEdits}
+                onChange={(e) => {
+                  setAllowProjectEdits(e.target.checked);
+                  markDirty();
+                }}
+              />
+              Allow current project delegates to edit or archive
+            </label>
+          )}
+
+          {(needsReason || ["agentMode", "taskVerify"].includes(request.kind)) && (
             <div className="field-group">
-              <label className="field-label">
+              <label className="field-label" htmlFor="editor-reason">
                 Non-secret reason {needsReason ? "(required)" : "(optional)"}
               </label>
               <input
+                id="editor-reason"
                 className="input"
                 value={reason}
                 onChange={(e) => {

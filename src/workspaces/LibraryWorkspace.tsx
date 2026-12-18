@@ -1,9 +1,11 @@
-import React, { useEffect, useState } from "react";
-import { Activity, Book, Folder, Lock, Plus } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import { Activity, Book, ChevronDown, ChevronRight, Folder, Lock, Plus } from "lucide-react";
 import { LIBRARY_SECTIONS, type LibrarySection } from "@shared/navigation";
-import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import { canEditPublication, normalizePublicationVersion, publicationCreatorId } from "@shared/publicationPolicy";
+import type { JSONObject, ReadQuery } from "@shared/types";
+import { asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import { useApp } from "../state/AppContext";
-import { EntityTimestamp, JSONInspector, StateBadge } from "../components/Common";
+import { EntityTimestamp, ErrorNotice, JSONInspector, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
 import { FilesWorkspace } from "./FilesWorkspace";
 import { InformationWorkspace } from "./InformationWorkspace";
@@ -217,23 +219,180 @@ const NotesView: React.FC = () => {
   );
 };
 
-const PublicationsView: React.FC = () => {
-  const { getResource, loadResource, openEditor, manualAvailable, resolveEntityLabel, snapshot } =
-    useApp();
-  const [kindFilter, setKindFilter] = useState<"" | "diary" | "skill" | "idea">("");
-  const [includeArchived, setIncludeArchived] = useState(false);
+const PublicationCard: React.FC<{
+  pub: JSONObject;
+  projects: JSONObject[];
+  actorId: string | undefined;
+  manualAvailable: boolean;
+  resolveEntityLabel: (id: string) => string;
+  onEdit: (pub: JSONObject) => void;
+}> = ({ pub, projects, actorId, manualAvailable, resolveEntityLabel, onEdit }) => {
+  const { getResource, loadResource } = useApp();
+  const [versionsOpen, setVersionsOpen] = useState(false);
 
-  const query = {
-    kind: "publications" as const,
-    publication_kind: kindFilter || undefined,
-    archived: includeArchived,
-  };
+  const id = asString(pub.id) ?? "";
+  const revision = asNumber(pub.revision) ?? 1;
+  const versionId = asString(pub.version_id) ?? "";
+  const scope = asString(pub.scope) ?? "company";
+  const targetId = asString(pub.target_id) ?? "";
+  const createdBy = publicationCreatorId(pub);
+  const updatedBy = asString(pub.updated_by) ?? "";
+  const allowProjectEdits = asBool(pub.allow_project_edits) === true;
+  const archived = asBool(pub.archived) === true;
+
+  const authorizedToEdit = canEditPublication(actorId, pub, projects);
+  const versionsQuery = useMemo<ReadQuery>(() => ({ kind: "publicationVersions", id }), [id]);
+  const versionsState = getResource(versionsQuery);
 
   useEffect(() => {
-    void loadResource(query);
-  }, [kindFilter, includeArchived]);
+    if (!id) return;
+    void loadResource(versionsQuery);
+  }, [id, revision, versionId, versionsQuery, loadResource]);
 
-  const items = extractItems(getResource(query).value);
+  const versions = useMemo(
+    () => extractItems(versionsState.value).map(normalizePublicationVersion),
+    [versionsState.value],
+  );
+
+  const scopeLabel =
+    scope === "project" || scope === "agent"
+      ? resolveEntityLabel(targetId)
+      : "Company";
+
+  return (
+    <div
+      className="card"
+      data-testid={`publication-card-${id}`}
+      style={{ display: "flex", flexDirection: "column", gap: 10 }}
+    >
+      <div className="row-between wrap">
+        <div className="row wrap">
+          <strong style={{ fontSize: 16 }}>{asString(pub.title)}</strong>
+          <StateBadge text={asString(pub.kind) ?? "diary"} />
+          {archived && <StateBadge text="archived" />}
+          <span className="small muted">{scopeLabel}</span>
+          {scope === "project" && allowProjectEdits && (
+            <span className="badge badge-neutral">Project delegate edits</span>
+          )}
+        </div>
+        {authorizedToEdit && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={!manualAvailable}
+            onClick={() => onEdit(pub)}
+          >
+            Edit / archive
+          </button>
+        )}
+      </div>
+      <MarkdownContent text={asString(pub.body) ?? ""} />
+      <div className="row wrap small muted">
+        <span>Creator: {createdBy ? resolveEntityLabel(createdBy) : "Unknown"}</span>
+        {updatedBy && updatedBy !== createdBy && (
+          <span>· Updated by: {resolveEntityLabel(updatedBy)}</span>
+        )}
+        <span>· Rev {revision}</span>
+        <EntityTimestamp seconds={asNumber(pub.updated_at)} label="Updated" />
+      </div>
+      <div
+        data-testid={`publication-versions-${id}`}
+        style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "8px 12px" }}
+      >
+        <button
+          type="button"
+          className="row"
+          aria-expanded={versionsOpen}
+          style={{
+            background: "none",
+            border: "none",
+            padding: 0,
+            cursor: "pointer",
+            fontWeight: 600,
+            fontSize: 13,
+          }}
+          onClick={() => setVersionsOpen((o) => !o)}
+        >
+          {versionsOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+          {versionsState.loading && versionsState.value === undefined
+            ? "Immutable versions (loading...)"
+            : `Immutable versions (${versions.length})`}
+        </button>
+        {versionsState.failure && (
+          <div style={{ marginTop: 8 }}>
+            <ErrorNotice message={versionsState.failure} />
+          </div>
+        )}
+        {versionsOpen && (
+          <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 10 }}>
+            {versions.length === 0 ? (
+              <span className="small muted">
+                {versionsState.loading
+                  ? "Loading immutable versions..."
+                  : "No immutable versions recorded."}
+              </span>
+            ) : (
+              versions.map((ver) => (
+                <div
+                  key={ver.id || `${id}-rev-${ver.revision}`}
+                  data-testid={`publication-version-${id}-v${ver.revision}`}
+                  style={{
+                    border: "1px solid var(--border)",
+                    borderRadius: 6,
+                    padding: "8px 10px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  <div className="row-between wrap">
+                    <div className="row wrap">
+                      <strong>Version {ver.revision}</strong>
+                      {ver.id && ver.id === versionId && <StateBadge text="current" />}
+                      {ver.archived && <StateBadge text="archived" />}
+                    </div>
+                    <EntityTimestamp seconds={ver.updatedAt ?? ver.createdAt} label="Published" />
+                  </div>
+                  <div className="row wrap small muted">
+                    <span>
+                      Author: {ver.updatedBy ? resolveEntityLabel(ver.updatedBy) : "Unknown"}
+                    </span>
+                    {ver.id && <span className="mono">{ver.id}</span>}
+                  </div>
+                  <div style={{ fontWeight: 600 }}>{ver.title}</div>
+                  <MarkdownContent text={ver.body} />
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+const PublicationsView: React.FC = () => {
+  const {
+    getResource,
+    loadResource,
+    openEditor,
+    manualAvailable,
+    resolveEntityLabel,
+    snapshot,
+    projects,
+    publicationKindFilter,
+    setPublicationKindFilter,
+    publicationIncludeArchived,
+    setPublicationIncludeArchived,
+    activePublicationsQuery,
+  } = useApp();
+
+  useEffect(() => {
+    void loadResource(activePublicationsQuery);
+  }, [activePublicationsQuery, loadResource]);
+
+  const publicationsState = getResource(activePublicationsQuery);
+  const items = extractItems(publicationsState.value);
 
   return (
     <div className="scroll-page">
@@ -266,8 +425,8 @@ const PublicationsView: React.FC = () => {
               <button
                 key={k}
                 type="button"
-                className={kindFilter === k ? "active" : ""}
-                onClick={() => setKindFilter(k)}
+                className={publicationKindFilter === k ? "active" : ""}
+                onClick={() => setPublicationKindFilter(k)}
               >
                 {label}
               </button>
@@ -276,60 +435,38 @@ const PublicationsView: React.FC = () => {
           <label className="row small">
             <input
               type="checkbox"
-              checked={includeArchived}
-              onChange={(e) => setIncludeArchived(e.target.checked)}
+              checked={publicationIncludeArchived}
+              onChange={(e) => setPublicationIncludeArchived(e.target.checked)}
             />
             Include archived
           </label>
         </div>
 
+        {publicationsState.failure && <ErrorNotice message={publicationsState.failure} />}
+        {!publicationsState.loading && !publicationsState.failure && items.length === 0 && (
+          <div className="card muted">No publications match the current filter.</div>
+        )}
+
         {items.map((pub) => {
           const id = asString(pub.id) ?? "";
-          const canEdit =
-            manualAvailable &&
-            (asString(pub.creator_id) === snapshot.actor?.id || asBool(pub.allow_project_delegates));
           return (
-            <div key={id} className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <div className="row-between wrap">
-                <div className="row wrap">
-                  <strong style={{ fontSize: 16 }}>{asString(pub.title)}</strong>
-                  <StateBadge text={asString(pub.kind) ?? "diary"} />
-                  {asBool(pub.archived) && <StateBadge text="archived" />}
-                  <span className="small muted">
-                    {asString(pub.scope) === "project"
-                      ? resolveEntityLabel(asString(pub.target_id) ?? "")
-                      : "Company"}
-                  </span>
-                </div>
-                {canEdit && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() =>
-                      openEditor({
-                        kind: "publicationEdit",
-                        target: id,
-                        revision: asNumber(pub.revision) ?? 1,
-                        initial: pub,
-                        contextTitle: asString(pub.title),
-                      })
-                    }
-                  >
-                    Edit / archive
-                  </button>
-                )}
-              </div>
-              <MarkdownContent text={asString(pub.body) ?? ""} />
-              <div className="row wrap small muted">
-                <span>Creator: {resolveEntityLabel(asString(pub.creator_id) ?? "")}</span>
-                <span>· Rev {asNumber(pub.revision) ?? 1}</span>
-                <EntityTimestamp seconds={asNumber(pub.updated_at)} label="Updated" />
-              </div>
-              <JSONInspector
-                value={{ versions: pub.versions ?? [] }}
-                title={`Immutable versions (${(asArray(pub.versions) ?? []).length})`}
-              />
-            </div>
+            <PublicationCard
+              key={id}
+              pub={pub}
+              projects={projects}
+              actorId={snapshot.actor?.id}
+              manualAvailable={manualAvailable}
+              resolveEntityLabel={resolveEntityLabel}
+              onEdit={(targetPub) =>
+                openEditor({
+                  kind: "publicationEdit",
+                  target: asString(targetPub.id) ?? "",
+                  revision: asNumber(targetPub.revision) ?? 1,
+                  initial: targetPub,
+                  contextTitle: asString(targetPub.title),
+                })
+              }
+            />
           );
         })}
       </div>

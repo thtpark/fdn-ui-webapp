@@ -2,8 +2,14 @@ import { describe, expect, it } from "vitest";
 import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
+import {
+  canChangePublicationProjectEdits,
+  canEditPublication,
+  normalizePublicationVersion,
+  publicationCreatorId,
+} from "../shared/publicationPolicy";
 import { checkWritePolicy } from "../shared/writePolicy";
-import type { AgentSnapshot } from "../shared/types";
+import type { AgentSnapshot, JSONObject } from "../shared/types";
 
 describe("CLI commands, policies, and entity references", () => {
   it("builds exact read and mutation CLI arguments", () => {
@@ -198,5 +204,143 @@ describe("CLI commands, policies, and entity references", () => {
     expect(entities).toHaveLength(2);
     expect(entities[0].ref.kind).toBe("agent");
     expect(entities[1].ref.kind).toBe("task");
+  });
+
+  it("enforces exact fdn publication edit policy, creator fields, and immutable version parsing", () => {
+    const founderId = "agent_11111111111111111111111111111111";
+    const creatorId = "agent_22222222222222222222222222222222";
+    const delegateId = "agent_33333333333333333333333333333333";
+    const viewerId = "agent_44444444444444444444444444444444";
+    const otherDelegateId = "agent_55555555555555555555555555555555";
+    const activeProjectId = "project_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const archivedProjectId = "project_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const otherProjectId = "project_cccccccccccccccccccccccccccccccc";
+
+    const projects: JSONObject[] = [
+      { id: activeProjectId, name: "Active", archived: false, delegates: [delegateId] },
+      { id: archivedProjectId, name: "Archived", archived: true, delegates: [delegateId] },
+      { id: otherProjectId, name: "Other", archived: false, delegates: [otherDelegateId] },
+    ];
+
+    const projectPubAllow: JSONObject = {
+      id: "publication_11111111111111111111111111111111",
+      scope: "project",
+      target_id: activeProjectId,
+      created_by: creatorId,
+      allow_project_edits: true,
+    };
+    const projectPubDeny: JSONObject = {
+      ...projectPubAllow,
+      allow_project_edits: false,
+    };
+    const archivedProjectPub: JSONObject = {
+      ...projectPubAllow,
+      target_id: archivedProjectId,
+    };
+    const companyPub: JSONObject = {
+      id: "publication_22222222222222222222222222222222",
+      scope: "company",
+      target_id: "",
+      created_by: creatorId,
+      allow_project_edits: false,
+    };
+    const legacyWrongFieldsPub: JSONObject = {
+      id: "publication_33333333333333333333333333333333",
+      scope: "project",
+      target_id: activeProjectId,
+      creator_id: viewerId,
+      allow_project_delegates: true,
+      created_by: creatorId,
+      allow_project_edits: false,
+    };
+
+    expect(publicationCreatorId(projectPubAllow)).toBe(creatorId);
+    expect(publicationCreatorId(legacyWrongFieldsPub)).toBe(creatorId);
+
+    // Creator can always edit/archive regardless of scope or allow_project_edits
+    expect(canEditPublication(creatorId, projectPubAllow, projects)).toBe(true);
+    expect(canEditPublication(creatorId, projectPubDeny, projects)).toBe(true);
+    expect(canEditPublication(creatorId, archivedProjectPub, projects)).toBe(true);
+    expect(canEditPublication(creatorId, companyPub, projects)).toBe(true);
+
+    // Permitted active-project delegate can edit/archive only when allow_project_edits is true
+    expect(canEditPublication(delegateId, projectPubAllow, projects)).toBe(true);
+    expect(canEditPublication(delegateId, projectPubDeny, projects)).toBe(false);
+    expect(canEditPublication(delegateId, archivedProjectPub, projects)).toBe(false);
+    expect(canEditPublication(delegateId, companyPub, projects)).toBe(false);
+
+    // Denied viewers: non-delegate viewer, delegate of another project, non-creator Founder, legacy fields
+    expect(canEditPublication(viewerId, projectPubAllow, projects)).toBe(false);
+    expect(canEditPublication(otherDelegateId, projectPubAllow, projects)).toBe(false);
+    expect(canEditPublication(founderId, projectPubAllow, projects)).toBe(false);
+    expect(canEditPublication(viewerId, legacyWrongFieldsPub, projects)).toBe(false);
+    expect(canEditPublication(delegateId, legacyWrongFieldsPub, projects)).toBe(false);
+
+    // Only the creator on a project-scoped publication may change allow_project_edits
+    expect(canChangePublicationProjectEdits(creatorId, projectPubAllow)).toBe(true);
+    expect(canChangePublicationProjectEdits(delegateId, projectPubAllow)).toBe(false);
+    expect(canChangePublicationProjectEdits(creatorId, companyPub)).toBe(false);
+
+    // Parse real fdn PublicationVersion envelope
+    const normalized = normalizePublicationVersion({
+      id: "publication_version_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      publication_id: "publication_11111111111111111111111111111111",
+      publication: {
+        id: "publication_11111111111111111111111111111111",
+        version_id: "publication_version_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        kind: "diary",
+        scope: "project",
+        target_id: activeProjectId,
+        title: "Release Diary v1",
+        body: "Initial body",
+        created_by: creatorId,
+        created_at: 1797600000,
+        updated_by: delegateId,
+        updated_at: 1797600100,
+        revision: 2,
+        archived: false,
+        allow_project_edits: true,
+        sha256: "abc123",
+      },
+    });
+    expect(normalized.id).toBe("publication_version_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    expect(normalized.publicationId).toBe("publication_11111111111111111111111111111111");
+    expect(normalized.revision).toBe(2);
+    expect(normalized.title).toBe("Release Diary v1");
+    expect(normalized.body).toBe("Initial body");
+    expect(normalized.createdBy).toBe(creatorId);
+    expect(normalized.updatedBy).toBe(delegateId);
+    expect(normalized.allowProjectEdits).toBe(true);
+
+    // CLI read/write args for publications
+    expect(
+      buildReadArguments({
+        kind: "publicationVersions",
+        id: "publication_11111111111111111111111111111111",
+      }),
+    ).toEqual([
+      "publication",
+      "versions",
+      "publication_11111111111111111111111111111111",
+      "--limit",
+      "50",
+    ]);
+    expect(
+      buildMutationArguments({
+        kind: "publicationChange",
+        target: "publication_11111111111111111111111111111111",
+        revision: 1,
+        body: { title: "v2", body: "Updated", archived: false, reason: "Clarify steps" },
+      }),
+    ).toEqual({
+      args: [
+        "publication",
+        "change",
+        "publication_11111111111111111111111111111111",
+        "--input",
+        "-",
+      ],
+      usesStdin: true,
+    });
   });
 });

@@ -1,10 +1,18 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
-import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
-import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import type { EditorRequest, JSONObject, Mutation, ReadQuery } from "@shared/types";
+import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "@shared/types";
+import { validateNoteChangeReason } from "@shared/commands";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
+
+function createOperationId(): string {
+  if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function") {
+    return `ui_${globalThis.crypto.randomUUID()}`;
+  }
+  return `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
 
 function editorTitle(req: EditorRequest): string {
   const titles: Record<EditorRequest["kind"], string> = {
@@ -52,7 +60,6 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     agents,
     projects,
     snapshot,
-    manualAvailable,
     writing,
     getResource,
     loadResource,
@@ -93,12 +100,15 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [confirmClearNote, setConfirmClearNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
+  const submittingRef = useRef(false);
+  const userEditedRef = useRef(false);
+  const pendingOpRef = useRef<{ operationId: string; fingerprint: string } | null>(null);
 
   // Restore saved private draft
   useEffect(() => {
     let active = true;
     void api.getDraft(draftKey).then((res) => {
-      if (!active || !res.draft) return;
+      if (!active || !res.draft || userEditedRef.current) return;
       const d = asObject(res.draft);
       if (!d) return;
       if (asString(d.title) !== undefined) setTitle(asString(d.title) ?? "");
@@ -146,7 +156,10 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     return models;
   })();
 
-  const markDirty = () => setDirty(true);
+  const markDirty = () => {
+    userEditedRef.current = true;
+    setDirty(true);
+  };
 
   const saveDraftNow = async () => {
     await api.saveDraft(draftKey, { title, body, criteria, reason });
@@ -179,12 +192,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     "usageReset",
   ].includes(request.kind);
 
-  const needsReason = ["usageReset", "signInRequest", "taskStop", "taskArchive"].includes(
+  const needsReason = ["noteEdit", "usageReset", "signInRequest", "taskStop", "taskArchive"].includes(
     request.kind,
   );
 
   const modeAllowed =
-    request.kind === "agentMode" || request.kind === "knowledgeEdit" ? true : manualAvailable;
+    request.kind === "agentMode" || request.kind === "knowledgeEdit"
+      ? true
+      : snapshot.connected && snapshot.actor?.active === true && snapshot.actor?.mode === "manual";
 
   const buildMutation = (): { mutation: Mutation; refresh: ReadQuery[] } => {
     const t = request.target ?? "";
@@ -359,21 +374,30 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           },
           refresh: [{ kind: "projects" }, { kind: "project", id: t }],
         };
-      case "noteEdit":
+      case "noteEdit": {
+        const noteScope = asString(init.scope) ?? scope;
+        const noteTargetId = noteScope === "company" ? "" : (asString(init.target_id) ?? t);
+        const noteBody: JSONObject = {
+          scope: noteScope,
+          content: body,
+          reason: reason.trim(),
+        };
+        if (noteScope !== "company") {
+          noteBody.target_id = noteTargetId;
+        }
+        const refreshTarget = noteScope === "company" ? undefined : noteTargetId;
         return {
           mutation: {
             kind: "noteSet",
             revision: request.revision,
-            body: {
-              scope: asString(init.scope) ?? scope,
-              target_id: asString(init.target_id) ?? t,
-              content: body,
-            },
+            body: noteBody,
           },
           refresh: [
-            { kind: "note", scope: asString(init.scope) ?? scope, id: asString(init.target_id) ?? t },
+            { kind: "note", scope: noteScope, id: refreshTarget },
+            { kind: "noteHistory", scope: noteScope, id: refreshTarget },
           ],
         };
+      }
       case "knowledgeEdit":
         return {
           mutation: {
@@ -508,13 +532,23 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   };
 
   const handleSubmit = async (bypassEmptyNote = false) => {
+    if (submittingRef.current || writing) return;
     setError(null);
+    if (needsReason) {
+      const reasonErr =
+        request.kind === "noteEdit"
+          ? validateNoteChangeReason(reason.trim())
+          : !reason.trim()
+            ? "A clear non-secret reason is required."
+            : null;
+      if (reasonErr) {
+        setConfirmClearNote(false);
+        setError(reasonErr);
+        return;
+      }
+    }
     if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
       setConfirmClearNote(true);
-      return;
-    }
-    if (needsReason && !reason.trim()) {
-      setError("A clear non-secret reason is required.");
       return;
     }
     if (needsAcknowledgement && !acknowledged) {
@@ -522,11 +556,41 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       return;
     }
     const { mutation, refresh } = buildMutation();
-    const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
-    if (res.ok) {
-      closeEditor();
-    } else {
-      setError(res.error ?? "Failed to publish change.");
+    const fingerprint = JSON.stringify(mutation);
+    const operationId =
+      pendingOpRef.current && pendingOpRef.current.fingerprint === fingerprint
+        ? pendingOpRef.current.operationId
+        : createOperationId();
+    pendingOpRef.current = { operationId, fingerprint };
+    submittingRef.current = true;
+    try {
+      const res = await executeMutation(mutation, { operationId, draftKey, refreshQueries: refresh });
+      if (res.ok) {
+        pendingOpRef.current = null;
+        closeEditor();
+      } else {
+        const definiteFailure =
+          res.code !== undefined &&
+          !isOutcomeUnknown({
+            code: res.code,
+            message: res.error ?? "",
+            retryable: res.retryable ?? false,
+          });
+        if (definiteFailure) {
+          pendingOpRef.current = null;
+        }
+        if (request.kind === "noteEdit" && res.code === "conflict") {
+          setDirty(true);
+          await saveDraftNow().catch(() => {});
+          setError(
+            `${res.error ?? "Notes revision changed."} Newer server content was preserved and your draft is saved. Close to review the latest note, then reopen to continue.`,
+          );
+        } else {
+          setError(res.error ?? "Failed to publish change.");
+        }
+      }
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -551,6 +615,19 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
               Restored unpublished private draft for this identity.
             </div>
           )}
+          {request.kind === "noteEdit" &&
+            restoredDraft &&
+            asString(init.content) !== undefined &&
+            asString(init.content) !== body && (
+              <details className="card" style={{ padding: "8px 12px" }}>
+                <summary className="small" style={{ cursor: "pointer", fontWeight: 600 }}>
+                  Current server note (Rev {request.revision ?? 0})
+                </summary>
+                <pre className="small mono" style={{ whiteSpace: "pre-wrap", marginTop: 8 }}>
+                  {asString(init.content) || "(empty)"}
+                </pre>
+              </details>
+            )}
           {!modeAllowed && (
             <ErrorNotice message="Publishing requires connected Manual mode. Switch to Manual mode in Agent details first." />
           )}
@@ -751,10 +828,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {!["taskAssign", "taskProvider", "taskStatus", "agentMode", "agentPreferences", "localPreferences", "usageReset", "signInRequest", "workspaceBind", "taskRecurrence"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">
+              <label className="field-label" htmlFor="editor-content">
                 {request.kind === "agentStatus" ? "Status text" : "Markdown content"}
               </label>
               <textarea
+                id="editor-content"
                 className="textarea"
                 rows={6}
                 value={body}
@@ -799,12 +877,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {(needsReason || ["agentMode", "taskVerify", "publicationEdit"].includes(request.kind)) && (
             <div className="field-group">
-              <label className="field-label">
+              <label className="field-label" htmlFor="editor-reason">
                 Non-secret reason {needsReason ? "(required)" : "(optional)"}
               </label>
               <input
+                id="editor-reason"
                 className="input"
                 value={reason}
+                required={needsReason}
                 onChange={(e) => {
                   setReason(e.target.value);
                   markDirty();

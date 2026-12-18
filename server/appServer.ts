@@ -18,6 +18,7 @@ import type {
   ReadQuery,
 } from "../shared/types.js";
 import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "../shared/types.js";
+import { validateNoteChangeReason } from "../shared/commands.js";
 import { checkWritePolicy } from "../shared/writePolicy.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
@@ -567,6 +568,25 @@ export class FoundationLocalServer {
           ok: false,
           error: { code: "permission-denied", message: policy.reason ?? "Write policy denied.", retryable: false },
         });
+      }
+
+      if (body.mutation.kind === "noteSet") {
+        const existingProposal = body.operationId
+          ? this.store.listProposals(this.binding).find((p) => p.id === body.operationId)
+          : undefined;
+        if (!existingProposal) {
+          const rawReason = asString(body.mutation.body?.reason) ?? "";
+          if (validateNoteChangeReason(rawReason)) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: {
+                code: "invalid",
+                message: "notes change reason is empty, too long, or contains a NUL byte",
+                retryable: false,
+              },
+            });
+          }
+        }
       }
 
       const opId = body.operationId || `ui_${crypto.randomUUID()}`;

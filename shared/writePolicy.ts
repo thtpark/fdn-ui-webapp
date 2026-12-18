@@ -20,6 +20,7 @@ const FOUNDER_ONLY_KINDS = new Set<Mutation["kind"]>([
   "usageReset",
   "sharingApprove",
   "sharingRevoke",
+  "sharingInput",
 ]);
 
 const ALLOWED_IN_AI_MODE = new Set<Mutation["kind"]>([

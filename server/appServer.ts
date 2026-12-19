@@ -19,9 +19,14 @@ import type {
 } from "../shared/types.js";
 import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "../shared/types.js";
 import { checkWritePolicy } from "../shared/writePolicy.js";
+import {
+  matchesExactSessionRepairRequest,
+  validateSessionRepairPayload,
+} from "../shared/fenceRepair.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
 import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "./cliClient.js";
+import { verifySessionRepairBeforeMutate } from "./sessionRepairGate.js";
 import { PrivateStore } from "./privateStore.js";
 import { discoverChatProviders, FounderChatService } from "./founderChatEngine.js";
 import { TerminalManager } from "./terminalManager.js";
@@ -569,15 +574,121 @@ export class FoundationLocalServer {
         });
       }
 
+      let mutationToSend = body.mutation;
+      const existingProposal = body.operationId
+        ? this.store.listProposals(this.binding).find((p) => p.id === body.operationId)
+        : undefined;
+      const isExistingUncertainRepair = Boolean(
+        existingProposal &&
+          (existingProposal.state === "uncertain" || existingProposal.state === "sending") &&
+          existingProposal.mutation.kind === "sessionRepair",
+      );
+
+      if (isExistingUncertainRepair && existingProposal && body.mutation.kind !== "sessionRepair") {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "conflict",
+            message: `Operation ID '${existingProposal.id}' belongs to an uncertain session repair proposal and cannot be reused for '${body.mutation.kind}'. Original operation '${existingProposal.id}' remains uncertain.`,
+            retryable: false,
+          },
+          proposal: existingProposal,
+          snapshot: this.getConnectionSnapshot(),
+        });
+      }
+
+      if (body.mutation.kind === "sessionRepair") {
+        const payloadCheck = validateSessionRepairPayload(body.mutation);
+        if (!payloadCheck.ok) {
+          if (isExistingUncertainRepair && existingProposal) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: {
+                code: "invalid",
+                message: `Reconciliation redispatch blocked: ${payloadCheck.reason} No new repair request was sent; original operation '${existingProposal.id}' remains uncertain.`,
+                retryable: false,
+              },
+              proposal: existingProposal,
+              snapshot: this.getConnectionSnapshot(),
+            });
+          }
+          return sendJson(res, 400, {
+            ok: false,
+            error: {
+              code: "invalid",
+              message: `${payloadCheck.reason} No repair request was sent and no fence cleanup occurred.`,
+              retryable: false,
+            },
+          });
+        }
+        const canonicalCandidate: Mutation = {
+          ...body.mutation,
+          target: payloadCheck.target,
+          body: {
+            session_id: payloadCheck.body.session_id,
+            expected_fence: payloadCheck.body.expected_fence,
+            reason: payloadCheck.body.reason,
+          },
+        };
+        if (
+          isExistingUncertainRepair &&
+          existingProposal &&
+          !matchesExactSessionRepairRequest(existingProposal.mutation, canonicalCandidate)
+        ) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: {
+              code: "conflict",
+              message: `Cannot reconcile uncertain operation '${existingProposal.id}' with a different repair target, session_id, expected_fence, or reason. No new repair request was sent; original operation '${existingProposal.id}' remains uncertain.`,
+              retryable: false,
+            },
+            proposal: existingProposal,
+            snapshot: this.getConnectionSnapshot(),
+          });
+        }
+
+        // Always require fresh matching diagnostics before dispatching or redispatching repair.
+        // If an earlier uncertain attempt never reached Foundation, redispatching on expired or
+        // mismatched diagnostics would initiate a new repair from stale evidence.
+        const gate = await verifySessionRepairBeforeMutate(
+          this.cli,
+          this.actor,
+          canonicalCandidate,
+        );
+        if (!gate.ok) {
+          if (isExistingUncertainRepair && existingProposal) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: {
+                code: gate.code,
+                message: `Reconciliation redispatch blocked: ${gate.reason} No new repair request was sent; original operation '${existingProposal.id}' remains uncertain. Request a fresh matching diagnostic inspection before reconciling.`,
+                retryable: false,
+              },
+              proposal: existingProposal,
+              snapshot: this.getConnectionSnapshot(),
+            });
+          }
+          return sendJson(res, 400, {
+            ok: false,
+            error: {
+              code: gate.code,
+              message: gate.message,
+              retryable: false,
+            },
+          });
+        }
+        mutationToSend = gate.sanitizedMutation;
+      }
+
       const opId = body.operationId || `ui_${crypto.randomUUID()}`;
       const now = Math.floor(Date.now() / 1000);
       const proposal: ProposalRecord = {
         id: opId,
         binding: this.binding,
         settings: this.settings,
-        mutation: body.mutation,
+        mutation: mutationToSend,
         draftKey: body.draftKey,
-        createdAt: now,
+        createdAt: existingProposal?.createdAt ?? now,
         updatedAt: now,
         state: "sending",
         warnings: [],
@@ -585,7 +696,7 @@ export class FoundationLocalServer {
       this.store.saveProposal(proposal);
 
       try {
-        const result = await this.cli.mutate(body.mutation, opId);
+        const result = await this.cli.mutate(mutationToSend, opId);
         proposal.state = "accepted";
         proposal.result = result.data;
         proposal.warnings = result.warnings;

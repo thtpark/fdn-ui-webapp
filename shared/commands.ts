@@ -1,5 +1,6 @@
 import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
 import { asArray, asBool, asNumber, asString } from "./types.js";
+import { validateSessionRepairPayload } from "./fenceRepair.js";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
@@ -351,6 +352,16 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     return {
       args: ["agent", "diagnose", assertEntityId(target, "agent ID"), "--refresh"],
       usesStdin: false,
+    };
+  }
+  if (mutation.kind === "sessionRepair") {
+    const check = validateSessionRepairPayload(mutation);
+    if (!check.ok) {
+      throw new Error(check.reason);
+    }
+    return {
+      args: ["agent", "repair", check.target, "--input", "-"],
+      usesStdin: true,
     };
   }
   if (mutation.kind === "messageRead") {

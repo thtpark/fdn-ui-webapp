@@ -14,7 +14,10 @@ import type {
 } from "../shared/types.js";
 import { asArray, asObject } from "../shared/types.js";
 import { classifyChatAction } from "../shared/chatCommandPolicy.js";
+import { describeRepairDispatchFailure } from "../shared/fenceRepair.js";
+import type { CLIFailure } from "../shared/types.js";
 import type { AgentCLIAdapter } from "./cliClient.js";
+import { verifySessionRepairBeforeMutate } from "./sessionRepairGate.js";
 
 function whichBinary(name: string): Promise<string | undefined> {
   return new Promise((resolve) => {
@@ -421,7 +424,13 @@ export class FounderChatService {
         }
 
         // Execute approved action
-        const outcome = await this.runAction(action, options.cli, options.preview, options.onUiEffect);
+        const outcome = await this.runAction(
+          action,
+          options.actor,
+          options.cli,
+          options.preview,
+          options.onUiEffect,
+        );
         record.state = outcome.ok ? "completed" : "failed";
         record.operationId = outcome.operationId;
         record.result = outcome.summary;
@@ -460,6 +469,7 @@ export class FounderChatService {
 
   private async runAction(
     action: ChatAction,
+    actor: AgentSnapshot,
     cli: AgentCLIAdapter,
     preview: boolean,
     onUiEffect: (effect: { type: string; payload: Record<string, unknown> }) => void,
@@ -474,12 +484,42 @@ export class FounderChatService {
       return { ok: true, summary };
     }
     if (action.type === "mutate" && action.mutation) {
+      let mutationToSend = action.mutation;
+      if (action.mutation.kind === "sessionRepair") {
+        const gate = await verifySessionRepairBeforeMutate(cli, actor, action.mutation);
+        if (!gate.ok) {
+          return { ok: false, summary: gate.message };
+        }
+        mutationToSend = gate.sanitizedMutation;
+      }
       const opId = `ui_${crypto.randomUUID()}`;
-      await cli.mutate(action.mutation, opId);
+      try {
+        await cli.mutate(mutationToSend, opId);
+      } catch (err) {
+        if (mutationToSend.kind === "sessionRepair") {
+          const failure = err as Partial<CLIFailure> | undefined;
+          const presentation = describeRepairDispatchFailure({
+            error:
+              typeof failure?.message === "string"
+                ? failure.message
+                : err instanceof Error
+                  ? err.message
+                  : String(err),
+            errorCode: typeof failure?.code === "string" ? failure.code : undefined,
+            operationId: opId,
+          });
+          return {
+            ok: false,
+            operationId: opId,
+            summary: presentation.message,
+          };
+        }
+        throw err;
+      }
       return {
         ok: true,
         operationId: opId,
-        summary: `Executed ${action.mutation.kind} (${opId}).`,
+        summary: `Executed ${mutationToSend.kind} (${opId}).`,
       };
     }
     if (action.type === "ui_navigate") {

@@ -8,6 +8,7 @@ import type {
 } from "./types.js";
 import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
 import { queryKey } from "./commands.js";
+import { validateSessionRepairPayload } from "./fenceRepair.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -32,6 +33,9 @@ export const PREVIEW_IDS = {
   pub1: "pub_40404040404040404040404040404040",
   pub2: "pub_50505050505050505050505050505050",
   pubVer1: "pubver_41414141414141414141414141414141",
+  previewClosedSession: "session_preview_closed_ember",
+  previewClosedFence:
+    "a3f5c8d1e2b4096a7c5e3f1d8b6a4c2e9f0d1b3a5c7e90123456789abcdef012",
 };
 
 function makeHexId(prefix: string, seed: number): string {
@@ -1437,14 +1441,30 @@ function encodeUtf8Base64(text: string): string {
       }
       case "operation": {
         const op = q.id ? this.operations[q.id] : undefined;
-        return ok(
-          op ?? {
-            id: q.id ?? "op_unknown",
-            state: "completed",
-            result_code: "ok",
-            summary: "Preview operation record.",
-          },
-        );
+        if (!op) {
+          throw { code: "not-found", message: `Agent operation ${q.id ?? ""} not found.`, retryable: false };
+        }
+        const expiresAt = asNumber(op.expires_at);
+        const state = asString(op.state) ?? "queued";
+        const isPending = state === "queued" || state === "checking";
+        if (isPending && expiresAt !== undefined && now >= expiresAt) {
+          return ok({
+            ...op,
+            state: "expired",
+            finished_at: expiresAt,
+            server_observed_at: now,
+            result: {
+              code: "operation-expired",
+              captured_at: expiresAt,
+              mode_at_check: "ai",
+              automation_may_resume: false,
+            },
+          });
+        }
+        return ok({
+          ...op,
+          server_observed_at: now,
+        });
       }
       case "retention":
         return ok({ message_retention_days: 365, attachment_quota_bytes: 50 * 1024 * 1024 * 1024, used_bytes: 32050 });
@@ -1979,20 +1999,107 @@ function encodeUtf8Base64(text: string): string {
         result = g ?? { id: mutation.target ?? "", active: false };
         break;
       }
-      case "diagnosticRefresh":
-      case "sessionRepair":
+      case "diagnosticRefresh": {
+        const targetId = mutation.target ?? PREVIEW_IDS.atlas;
+        const targetAgent = this.agents.find((a) => a.id === targetId);
+        if (!targetAgent) {
+          throw { code: "not-found", message: `Agent ${targetId} not found.`, retryable: false };
+        }
+        const opId = `agent_operation_preview_${this.seq++}`;
+        const mode = asString(targetAgent.mode) === "manual" ? "manual" : "ai";
+        const sessionFence: JSONValue =
+          targetId === PREVIEW_IDS.ember
+            ? {
+                session_id: PREVIEW_IDS.previewClosedSession,
+                fingerprint: PREVIEW_IDS.previewClosedFence,
+                cleanup_proven: true,
+                session_state: "closed",
+                recovery_state: "recoverable",
+              }
+            : null;
+        const op: JSONObject = {
+          version: 1,
+          id: opId,
+          revision: 2,
+          kind: "diagnostics",
+          requester_id: PREVIEW_IDS.mira,
+          target_id: targetId,
+          requester_generation: 1,
+          target_generation: 1,
+          state: "refreshed",
+          reason: "Founder requested fresh diagnostics",
+          created_at: now,
+          expires_at: now + 900,
+          started_at: now,
+          finished_at: now,
+          server_observed_at: now,
+          result: {
+            code: "observations-collected",
+            captured_at: now,
+            mode_at_check: mode,
+            automation_may_resume: false,
+            observation: {
+              observed_at: now,
+              work_slot: "free",
+              session_fence: sessionFence,
+            },
+          },
+          preview: true,
+        };
+        this.operations[opId] = op;
+        result = op;
+        break;
+      }
+      case "sessionRepair": {
+        const payload = validateSessionRepairPayload(mutation);
+        if (!payload.ok) {
+          throw { code: "invalid", message: payload.reason, retryable: false };
+        }
+        const targetAgent = this.agents.find((a) => a.id === payload.target);
+        if (!targetAgent) {
+          throw { code: "not-found", message: `Agent ${payload.target} not found.`, retryable: false };
+        }
+        const opId = `agent_operation_preview_${this.seq++}`;
+        const op: JSONObject = {
+          version: 1,
+          id: opId,
+          revision: 1,
+          kind: "session-recovery",
+          requester_id: PREVIEW_IDS.mira,
+          target_id: payload.target,
+          requester_generation: 1,
+          target_generation: 1,
+          state: "queued",
+          session_id: payload.body.session_id,
+          expected_fence: payload.body.expected_fence,
+          reason: payload.body.reason,
+          created_at: now,
+          expires_at: now + 900,
+          server_observed_at: now,
+          preview: true,
+        };
+        this.operations[opId] = op;
+        result = op;
+        break;
+      }
       case "runtimeReset":
       case "nativeRestart":
       case "localModelInit":
       case "signInRequest": {
-        const opId = `op_preview_${this.seq++}`;
+        const opId = `agent_operation_preview_${this.seq++}`;
         const op: JSONObject = {
+          version: 1,
           id: opId,
+          revision: 1,
           agent_id: mutation.target ?? PREVIEW_IDS.atlas,
+          target_id: mutation.target ?? PREVIEW_IDS.atlas,
+          requester_id: PREVIEW_IDS.mira,
           kind: mutation.kind,
           state: "queued",
           reason: asString(body.reason) || "Founder requested operation",
           created_at: now,
+          expires_at: now + 900,
+          server_observed_at: now,
           preview: true,
         };
         this.operations[opId] = op;

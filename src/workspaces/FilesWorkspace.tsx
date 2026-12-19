@@ -312,12 +312,13 @@ export const FilesWorkspace: React.FC = () => {
         }
         setShowUploadModal(false);
         resetUploadModalState();
-        const visibilitySummary =
-          uploadVisibility === "team"
-            ? "finalized and published to team"
-            : uploadVisibility === "transfer"
-              ? "finalized for direct transfer"
-              : "finalized privately";
+        const actualTeamReadable = asBool(outcome.file.team_readable) === true;
+        const actualTransferTo = asString(outcome.file.transfer_to) ?? "";
+        const visibilitySummary = actualTeamReadable
+          ? "finalized and published to team"
+          : actualTransferTo
+            ? "finalized for direct transfer"
+            : "finalized privately";
         setNotice(`Uploaded ${finalizedName} (${formatBytes(finalizedSize)}) — ${visibilitySummary}.`);
       } else {
         setUploadResume(outcome.resumeState);
@@ -860,7 +861,7 @@ export const FilesWorkspace: React.FC = () => {
               </button>
             </div>
             <div className="modal-body">
-              {!asBool(selected.published) && (
+              {!filePublished(selected) && (
                 <button
                   type="button"
                   className="btn btn-primary"

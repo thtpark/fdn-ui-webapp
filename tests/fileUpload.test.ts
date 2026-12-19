@@ -487,4 +487,194 @@ describe("Shared Files chunked upload through finalization against localhost API
     const added = (await listFiles()).filter((f) => !beforeIds.has(asString(f.id)));
     expect(added.length).toBe(1);
   });
+
+  it("reconciles actual team visibility after a lost publish reply and rejects false private success", async () => {
+    const fixture = makeDeterministicBinary(FILE_CHUNK_SIZE + 6144, 606);
+    const expectedDigest = crypto.createHash("sha256").update(fixture).digest("hex");
+    const beforeIds = new Set((await listFiles()).map((f) => asString(f.id)));
+
+    // Pass 1: filePublish commits on the server, then its response is lost in transit.
+    const lostPublish = await uploadFileWithContract({
+      source: makeSliceSource("lost-publish-reply.bin", fixture),
+      visibility: "team",
+      actorId: PREVIEW_IDS.mira,
+      mutate: async (m, opId) => {
+        const res = await serverMutate(m, opId);
+        if (m.kind === "filePublish") {
+          throw {
+            code: "unavailable",
+            message: "Simulated lost publish response after server commit",
+            retryable: true,
+          };
+        }
+        return res;
+      },
+    });
+
+    expect(lostPublish.ok).toBe(false);
+    if (lostPublish.ok) return;
+    expect(lostPublish.stage).toBe("publishing");
+    expect(lostPublish.error).toContain("Simulated lost publish response after server commit");
+    expect(lostPublish.error).not.toMatch(/finalized privately/i);
+    expect(lostPublish.fileId).toMatch(/^file_/);
+    expect(lostPublish.resumeState?.stage).toBe("publishing");
+
+    // Server actually committed team publication even though the client lost the reply.
+    const afterCommit = (await listFiles()).filter((f) => !beforeIds.has(asString(f.id)));
+    expect(afterCommit.length).toBe(1);
+    expect(asString(afterCommit[0].state)).toBe("ready");
+    expect(asBool(afterCommit[0].team_readable)).toBe(true);
+
+    // Pass 2: retrying with visibility="private" must NOT report private success for a team-readable file.
+    const privateRetryCalls: string[] = [];
+    const privateRetry = await uploadFileWithContract({
+      source: makeSliceSource("lost-publish-reply.bin", fixture),
+      visibility: "private",
+      actorId: PREVIEW_IDS.mira,
+      resumeState: lostPublish.resumeState,
+      mutate: async (m, opId) => {
+        privateRetryCalls.push(m.kind);
+        return serverMutate(m, opId);
+      },
+    });
+
+    expect(privateRetry.ok).toBe(false);
+    if (privateRetry.ok) return;
+    expect(privateRetry.code).toBe("conflict");
+    expect(privateRetry.stage).toBe("publishing");
+    expect(privateRetry.error).toMatch(/already published to the team/i);
+    expect(privateRetry.fileId).toBe(lostPublish.fileId);
+    expect(privateRetry.resumeState).toEqual(lostPublish.resumeState);
+    expect(privateRetryCalls).toEqual(["fileBegin"]);
+
+    // Still exactly 1 file (zero duplicates).
+    const midFiles = (await listFiles()).filter((f) => !beforeIds.has(asString(f.id)));
+    expect(midFiles.length).toBe(1);
+
+    // Pass 3: retrying with visibility="team" reconciles actual team visibility via fileBegin replay.
+    const teamRetryCalls: string[] = [];
+    const teamRetry = await uploadFileWithContract({
+      source: makeSliceSource("lost-publish-reply.bin", fixture),
+      visibility: "team",
+      actorId: PREVIEW_IDS.mira,
+      resumeState: privateRetry.resumeState,
+      mutate: async (m, opId) => {
+        teamRetryCalls.push(m.kind);
+        return serverMutate(m, opId);
+      },
+    });
+
+    expect(teamRetry.ok).toBe(true);
+    if (!teamRetry.ok) return;
+    expect(teamRetryCalls).toEqual(["fileBegin"]);
+    expect(asString(teamRetry.file.id)).toBe(lostPublish.fileId);
+    expect(asString(teamRetry.file.state)).toBe("ready");
+    expect(asBool(teamRetry.file.team_readable)).toBe(true);
+    expect(asString(teamRetry.file.sha256)).toBe(expectedDigest);
+    expect(asNumber(teamRetry.file.size)).toBe(fixture.length);
+
+    const finalFiles = (await listFiles()).filter((f) => !beforeIds.has(asString(f.id)));
+    expect(finalFiles.length).toBe(1);
+    const bytes = await downloadAllChunks(lostPublish.fileId!, fixture.length);
+    expect(Buffer.compare(Buffer.from(bytes), Buffer.from(fixture))).toBe(0);
+  });
+
+  it("preserves upload checkpoint when a resumed upload is cancelled during hashing and avoids duplicates", async () => {
+    const fixture = makeDeterministicBinary(FILE_CHUNK_SIZE * 2 + 3072, 707);
+    const expectedDigest = crypto.createHash("sha256").update(fixture).digest("hex");
+    const beforeIds = new Set((await listFiles()).map((f) => asString(f.id)));
+    let chunkCalls = 0;
+
+    // Pass 1: fail on chunk 2 to leave a staged partial upload checkpoint.
+    const interrupted = await uploadFileWithContract({
+      source: makeSliceSource("cancel-resume-hash.bin", fixture),
+      visibility: "team",
+      actorId: PREVIEW_IDS.mira,
+      mutate: async (m, opId) => {
+        if (m.kind === "filePutChunk") {
+          chunkCalls++;
+          if (chunkCalls === 2) {
+            throw { code: "unavailable", message: "Interrupted on chunk 2", retryable: true };
+          }
+        }
+        return serverMutate(m, opId);
+      },
+    });
+
+    expect(interrupted.ok).toBe(false);
+    if (interrupted.ok) return;
+    expect(interrupted.stage).toBe("uploading");
+    expect(interrupted.fileId).toMatch(/^file_/);
+    expect(interrupted.resumeState).not.toBeNull();
+
+    // Pass 2: resume, then cancel mid-hashing. Checkpoint must be preserved and zero mutations sent.
+    const abortController = new AbortController();
+    const cancelledPassCalls: string[] = [];
+    let hashSlices = 0;
+    const cancellingSource: FileSliceSource = {
+      name: "cancel-resume-hash.bin",
+      type: "",
+      size: fixture.length,
+      sliceBytes: async (start, end) => {
+        hashSlices++;
+        if (hashSlices === 2) {
+          abortController.abort();
+        }
+        return fixture.subarray(start, end);
+      },
+    };
+
+    const cancelled = await uploadFileWithContract({
+      source: cancellingSource,
+      visibility: "team",
+      actorId: PREVIEW_IDS.mira,
+      resumeState: interrupted.resumeState,
+      signal: abortController.signal,
+      mutate: async (m, opId) => {
+        cancelledPassCalls.push(m.kind);
+        return serverMutate(m, opId);
+      },
+    });
+
+    expect(cancelled.ok).toBe(false);
+    if (cancelled.ok) return;
+    expect(cancelled.stage).toBe("hashing");
+    expect(cancelled.aborted).toBe(true);
+    expect(cancelled.fileId).toBe(interrupted.fileId);
+    expect(cancelled.resumeState).toEqual(interrupted.resumeState);
+    expect(cancelledPassCalls).toEqual([]);
+
+    // Pass 3: retry with the preserved checkpoint -> replays begin, skips chunk 0, zero duplicates.
+    const resumeCalls: Array<{ kind: string; offset?: number }> = [];
+    const resumed = await uploadFileWithContract({
+      source: makeSliceSource("cancel-resume-hash.bin", fixture),
+      visibility: "team",
+      actorId: PREVIEW_IDS.mira,
+      resumeState: cancelled.resumeState,
+      mutate: async (m, opId) => {
+        resumeCalls.push({ kind: m.kind, offset: asNumber(asObject(m.body)?.offset) });
+        return serverMutate(m, opId);
+      },
+    });
+
+    expect(resumed.ok).toBe(true);
+    if (!resumed.ok) return;
+    expect(asString(resumed.file.id)).toBe(interrupted.fileId);
+    expect(asString(resumed.file.state)).toBe("ready");
+    expect(asBool(resumed.file.team_readable)).toBe(true);
+    expect(asString(resumed.file.sha256)).toBe(expectedDigest);
+    expect(resumeCalls).toEqual([
+      { kind: "fileBegin", offset: undefined },
+      { kind: "filePutChunk", offset: FILE_CHUNK_SIZE },
+      { kind: "filePutChunk", offset: FILE_CHUNK_SIZE * 2 },
+      { kind: "fileFinalize", offset: undefined },
+      { kind: "filePublish", offset: undefined },
+    ]);
+
+    const finalFiles = (await listFiles()).filter((f) => !beforeIds.has(asString(f.id)));
+    expect(finalFiles.length).toBe(1);
+    expect(asString(finalFiles[0].id)).toBe(interrupted.fileId);
+    const bytes = await downloadAllChunks(interrupted.fileId!, fixture.length);
+    expect(Buffer.compare(Buffer.from(bytes), Buffer.from(fixture))).toBe(0);
+  });
 });

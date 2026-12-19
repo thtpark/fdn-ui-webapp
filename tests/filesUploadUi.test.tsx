@@ -348,4 +348,194 @@ describe("Shared Files Upload UI", () => {
     expect(asBool(finalMatches[0].team_readable)).toBe(false);
     expect(screen.getByText(/finalized privately/i)).toBeInTheDocument();
   });
+
+  it("reconciles visibility after a lost publish reply in UI, rejecting false private success and finishing without duplicates", async () => {
+    const engine = new PreviewCLIEngine();
+    const fixtureBytes = makeBinaryFixture(FILE_CHUNK_SIZE + 4096, 41);
+    const expectedSha = sha256Hex(fixtureBytes);
+    const beginOps: string[] = [];
+    let publishCalls = 0;
+
+    installPreviewFetch(engine, {
+      onMutate: (m, opId) => {
+        if (m.kind === "fileBegin") beginOps.push(opId);
+        if (m.kind === "filePublish") publishCalls++;
+      },
+      interceptMutate: (m, opId) => {
+        if (m.kind === "filePublish" && publishCalls === 1) {
+          // Server commits team publication, then the response is lost in transit.
+          engine.mutate(m, opId);
+          return {
+            status: 400,
+            error: {
+              code: "unavailable",
+              message: "Lost publish response after commit",
+              retryable: true,
+            },
+          };
+        }
+        return null;
+      },
+    });
+
+    await openUploadModal();
+
+    const file = new File([fixtureBytes], "lost-publish-ui.bin", { type: "" });
+    fireEvent.change(screen.getByTestId("file-upload-input"), { target: { files: [file] } });
+    // Default visibility is "team" (Publish to Entire Team)
+    fireEvent.click(screen.getByTestId("file-upload-submit"));
+
+    const errBox = await screen.findByTestId("file-upload-error");
+    expect(errBox).toHaveTextContent("Lost publish response after commit");
+    expect(errBox).not.toHaveTextContent(/finalized privately/i);
+    expect(screen.getByTestId("file-upload-submit")).toHaveTextContent(/Resume upload/i);
+    expect(screen.queryByText(/Uploaded lost-publish-ui\.bin/i)).not.toBeInTheDocument();
+
+    // Server already has the file finalized and team-readable
+    const midMatches = (
+      (engine.query({ kind: "files" }).data as { items: JSONObject[] }).items
+    ).filter((f) => asString(f.name) === "lost-publish-ui.bin");
+    expect(midMatches.length).toBe(1);
+    expect(asBool(midMatches[0].team_readable)).toBe(true);
+
+    // Switching visibility to Private and resuming must NOT report private success
+    fireEvent.change(screen.getByLabelText(/Visibility/i), { target: { value: "private" } });
+    fireEvent.click(screen.getByTestId("file-upload-submit"));
+
+    const conflictBox = await screen.findByTestId("file-upload-error");
+    expect(conflictBox).toHaveTextContent(/already published to the team/i);
+    expect(screen.getByText(/Upload & Share File/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Uploaded lost-publish-ui\.bin/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId("file-upload-submit")).toHaveTextContent(/Resume upload/i);
+
+    // Switching visibility back to Team and resuming reconciles actual state without duplicate publish/file
+    fireEvent.change(screen.getByLabelText(/Visibility/i), { target: { value: "team" } });
+    fireEvent.click(screen.getByTestId("file-upload-submit"));
+
+    await waitFor(() => {
+      expect(screen.queryByText(/Upload & Share File/i)).not.toBeInTheDocument();
+    });
+
+    expect(beginOps.length).toBe(3);
+    expect(beginOps[0]).toBe(beginOps[1]);
+    expect(beginOps[1]).toBe(beginOps[2]);
+    expect(publishCalls).toBe(1);
+
+    const finalMatches = (
+      (engine.query({ kind: "files" }).data as { items: JSONObject[] }).items
+    ).filter((f) => asString(f.name) === "lost-publish-ui.bin");
+    expect(finalMatches.length).toBe(1);
+    expect(asString(finalMatches[0].state)).toBe("ready");
+    expect(asBool(finalMatches[0].team_readable)).toBe(true);
+    expect(asString(finalMatches[0].sha256)).toBe(expectedSha);
+    expect(screen.getByText(/finalized and published to team/i)).toBeInTheDocument();
+  });
+
+  it("preserves checkpoint when cancelling a resumed upload during hashing in UI and avoids duplicates", async () => {
+    const engine = new PreviewCLIEngine();
+    const fixtureBytes = makeBinaryFixture(FILE_CHUNK_SIZE * 2 + 4096, 53);
+    const expectedSha = sha256Hex(fixtureBytes);
+    const beginOps: string[] = [];
+    let chunkAttempts = 0;
+    let finalizeCalls = 0;
+
+    installPreviewFetch(engine, {
+      onMutate: (m, opId) => {
+        if (m.kind === "fileBegin") beginOps.push(opId);
+        if (m.kind === "fileFinalize") finalizeCalls++;
+      },
+      interceptMutate: (m) => {
+        if (m.kind === "filePutChunk") {
+          chunkAttempts++;
+          if (chunkAttempts === 2) {
+            return {
+              status: 400,
+              error: {
+                code: "unavailable",
+                message: "Interrupted on chunk 2 before hash cancel",
+                retryable: true,
+              },
+            };
+          }
+        }
+        return null;
+      },
+    });
+
+    await openUploadModal();
+
+    const file = new File([fixtureBytes], "cancel-hash-resume-ui.bin", { type: "" });
+    const origSlice = file.slice.bind(file);
+    let pauseNextHashSlice = false;
+    const hashControl: {
+      notifyBlocked: (() => void) | null;
+      releaseSlice: (() => void) | null;
+    } = { notifyBlocked: null, releaseSlice: null };
+    const hashBlocked = new Promise<void>((resolve) => {
+      hashControl.notifyBlocked = resolve;
+    });
+
+    vi.spyOn(file, "slice").mockImplementation((start?: number, end?: number, contentType?: string) => {
+      const realBlob = origSlice(start, end, contentType);
+      if (pauseNextHashSlice) {
+        pauseNextHashSlice = false;
+        const gate = new Promise<void>((resolve) => {
+          hashControl.releaseSlice = resolve;
+        });
+        return {
+          arrayBuffer: async () => {
+            hashControl.notifyBlocked?.();
+            await gate;
+            const s = start ?? 0;
+            const e = end ?? fixtureBytes.length;
+            return fixtureBytes.slice(s, e).buffer;
+          },
+        } as unknown as Blob;
+      }
+      return realBlob;
+    });
+
+    fireEvent.change(screen.getByTestId("file-upload-input"), { target: { files: [file] } });
+    fireEvent.change(screen.getByLabelText(/Visibility/i), { target: { value: "private" } });
+    fireEvent.click(screen.getByTestId("file-upload-submit"));
+
+    // Pass 1 fails on chunk 2 and surfaces Resume upload
+    const errBox = await screen.findByTestId("file-upload-error");
+    expect(errBox).toHaveTextContent("Interrupted on chunk 2 before hash cancel");
+    expect(screen.getByTestId("file-upload-submit")).toHaveTextContent(/Resume upload/i);
+    expect(beginOps.length).toBe(1);
+
+    // Pass 2: start resume, pause during hashing, click Cancel upload
+    pauseNextHashSlice = true;
+    fireEvent.click(screen.getByTestId("file-upload-submit"));
+    await hashBlocked;
+    const cancelBtn = await screen.findByTestId("file-upload-cancel");
+    fireEvent.click(cancelBtn);
+    hashControl.releaseSlice?.();
+
+    const cancelErr = await screen.findByTestId("file-upload-error");
+    expect(cancelErr).toHaveTextContent(/Upload cancelled while hashing file/i);
+    // Checkpoint must remain intact (button still says Resume upload, no extra fileBegin sent)
+    expect(screen.getByTestId("file-upload-submit")).toHaveTextContent(/Resume upload/i);
+    expect(beginOps.length).toBe(1);
+
+    // Pass 3: click Resume upload again -> reuses original baseOperationId with zero duplicates
+    fireEvent.click(screen.getByTestId("file-upload-submit"));
+    await waitFor(() => {
+      expect(screen.queryByText(/Upload & Share File/i)).not.toBeInTheDocument();
+    });
+
+    expect(beginOps.length).toBe(2);
+    expect(beginOps[0]).toBe(beginOps[1]);
+    expect(finalizeCalls).toBe(1);
+
+    const finalMatches = (
+      (engine.query({ kind: "files" }).data as { items: JSONObject[] }).items
+    ).filter((f) => asString(f.name) === "cancel-hash-resume-ui.bin");
+    expect(finalMatches.length).toBe(1);
+    expect(asString(finalMatches[0].state)).toBe("ready");
+    expect(asString(finalMatches[0].sha256)).toBe(expectedSha);
+    expect(asBool(finalMatches[0].team_readable)).toBe(false);
+    expect(screen.getByText(/finalized privately/i)).toBeInTheDocument();
+  });
 });

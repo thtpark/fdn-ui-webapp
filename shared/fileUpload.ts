@@ -622,6 +622,9 @@ export async function computeSourceDigest(
       retryable: false,
     };
   }
+  if (options?.signal?.aborted) {
+    throw { code: "cancelled", message: "Upload cancelled while hashing file.", retryable: false };
+  }
   const hasher = new StreamingSha256();
   let offset = 0;
   while (offset < source.size) {
@@ -630,6 +633,9 @@ export async function computeSourceDigest(
     }
     const end = Math.min(offset + FILE_CHUNK_SIZE, source.size);
     const slice = await source.sliceBytes(offset, end);
+    if (options?.signal?.aborted) {
+      throw { code: "cancelled", message: "Upload cancelled while hashing file.", retryable: false };
+    }
     const expected = end - offset;
     if (slice.length !== expected) {
       throw {
@@ -695,15 +701,17 @@ export async function uploadFileWithContract(params: {
     }
   } catch (err) {
     const info = extractFailureInfo(err);
+    const preservedResume = params.resumeState ?? null;
     return {
       ok: false,
       stage: "begin",
       error: info.message,
       code: info.code,
       aborted: info.aborted,
+      fileId: preservedResume?.fileId,
       uploadedBytes: 0,
       totalBytes,
-      resumeState: null,
+      resumeState: preservedResume,
     };
   }
 
@@ -718,15 +726,17 @@ export async function uploadFileWithContract(params: {
     });
   } catch (err) {
     const info = extractFailureInfo(err);
+    const preservedResume = params.resumeState ?? null;
     return {
       ok: false,
       stage: "hashing",
       error: info.message,
       code: info.code,
       aborted: info.aborted,
+      fileId: preservedResume?.fileId,
       uploadedBytes: 0,
       totalBytes,
-      resumeState: null,
+      resumeState: preservedResume,
     };
   }
 
@@ -739,10 +749,13 @@ export async function uploadFileWithContract(params: {
     delete_after_download: deleteAfterDownload,
   };
   const declKey = declarationKey(declaration);
-  const baseOperationId =
+  const matchingResume =
     params.resumeState && params.resumeState.declarationKey === declKey
-      ? params.resumeState.baseOperationId
-      : params.baseOperationId || createBaseUploadOperationId();
+      ? params.resumeState
+      : null;
+  const baseOperationId = matchingResume
+    ? matchingResume.baseOperationId
+    : params.baseOperationId || createBaseUploadOperationId();
 
   // Stage 1: Begin (or replay exact begin to inspect resumed progress)
   if (signal?.aborted) {
@@ -752,11 +765,10 @@ export async function uploadFileWithContract(params: {
       error: "Upload cancelled before starting.",
       code: "cancelled",
       aborted: true,
+      fileId: matchingResume?.fileId,
       uploadedBytes: 0,
       totalBytes: declaration.size,
-      resumeState: params.resumeState && params.resumeState.declarationKey === declKey
-        ? params.resumeState
-        : null,
+      resumeState: matchingResume,
     };
   }
 
@@ -770,9 +782,20 @@ export async function uploadFileWithContract(params: {
     );
     fileRecord = parseSharedFile(res.data);
     beginInfo = assertBeginMatchesDeclaration(fileRecord, declaration);
+    if (beginInfo.state === "ready") {
+      const finalized = assertFinalizedMatchesDeclaration(fileRecord, beginInfo.id, declaration);
+      beginInfo = {
+        ...beginInfo,
+        uploadedBytes: declaration.size,
+        revision: finalized.revision,
+        teamReadable: finalized.teamReadable,
+      };
+    }
   } catch (err) {
     const info = extractFailureInfo(err);
-    const keepResume = !isDefiniteRejection(info.code, false);
+    const keepResume =
+      !isDefiniteRejection(info.code, info.aborted) ||
+      (matchingResume !== null && info.code !== "conflict" && Boolean(matchingResume.fileId));
     return {
       ok: false,
       stage: "begin",
@@ -781,17 +804,15 @@ export async function uploadFileWithContract(params: {
         : info.message,
       code: info.code,
       aborted: info.aborted,
+      fileId: matchingResume?.fileId,
       uploadedBytes: 0,
       totalBytes: declaration.size,
       resumeState: keepResume
         ? {
             baseOperationId,
             declarationKey: declKey,
-            fileId:
-              params.resumeState && params.resumeState.declarationKey === declKey
-                ? params.resumeState.fileId
-                : undefined,
-            stage: "begin",
+            fileId: matchingResume?.fileId,
+            stage: matchingResume?.stage ?? "begin",
           }
         : null,
     };
@@ -1028,27 +1049,27 @@ export async function uploadFileWithContract(params: {
         deriveFileOperationId(baseOperationId, "publish"),
       );
       fileRecord = parseSharedFile(pubRes.data);
-      if (
-        asString(fileRecord.id) !== fileId ||
-        asString(fileRecord.state) !== "ready" ||
-        asBool(fileRecord.team_readable) !== true ||
-        asNumber(fileRecord.size) !== declaration.size ||
-        asString(fileRecord.sha256) !== declaration.sha256
-      ) {
+      const published = assertFinalizedMatchesDeclaration(fileRecord, fileId, declaration);
+      if (!published.teamReadable) {
         throw {
           code: "internal",
           message: "Team publication response did not match the finalized upload.",
           retryable: false,
         };
       }
+      revision = published.revision;
+      teamReadable = published.teamReadable;
     } catch (err) {
       const info = extractFailureInfo(err);
+      const definiteRejection = isDefiniteRejection(info.code, info.aborted);
       return {
         ok: false,
         stage: "publishing",
         error: info.aborted
-          ? "Upload finalized privately, but team publication was interrupted. Retry to publish without creating a duplicate."
-          : `File finalized privately, but publishing to team failed: ${info.message}`,
+          ? "Upload finalized, but team publication was interrupted and its visibility is unconfirmed. Retry to verify visibility or complete publication without creating a duplicate."
+          : definiteRejection
+            ? `File finalized privately, but publishing to team failed: ${info.message}`
+            : `Upload finalized, but team publication could not be confirmed: ${info.message}. Retry to verify visibility or complete publication without creating a duplicate.`,
         code: info.code,
         aborted: info.aborted,
         fileId,
@@ -1057,6 +1078,58 @@ export async function uploadFileWithContract(params: {
         resumeState: publishingResume,
       };
     }
+  }
+
+  // Stage 5: Reconcile actual finalized visibility before reporting success.
+  const actualTeamReadable = asBool(fileRecord.team_readable) === true;
+  const actualTransferTo = asString(fileRecord.transfer_to) ?? "";
+  const publishResume: FileUploadResumeState = {
+    baseOperationId,
+    declarationKey: declKey,
+    fileId,
+    stage: "publishing",
+  };
+  if (visibility === "team" && !actualTeamReadable) {
+    return {
+      ok: false,
+      stage: "publishing",
+      error: "Upload finalized, but team visibility could not be verified.",
+      code: "internal",
+      aborted: false,
+      fileId,
+      uploadedBytes: declaration.size,
+      totalBytes: declaration.size,
+      resumeState: publishResume,
+    };
+  }
+  if (visibility === "private" && actualTeamReadable) {
+    return {
+      ok: false,
+      stage: "publishing",
+      error: "File is already published to the team and cannot be finalized privately.",
+      code: "conflict",
+      aborted: false,
+      fileId,
+      uploadedBytes: declaration.size,
+      totalBytes: declaration.size,
+      resumeState: publishResume,
+    };
+  }
+  if (
+    visibility === "transfer" &&
+    (actualTeamReadable || actualTransferTo !== declaration.transfer_to)
+  ) {
+    return {
+      ok: false,
+      stage: "publishing",
+      error: "Finalized file visibility does not match the requested direct transfer.",
+      code: "conflict",
+      aborted: false,
+      fileId,
+      uploadedBytes: declaration.size,
+      totalBytes: declaration.size,
+      resumeState: publishResume,
+    };
   }
 
   return {

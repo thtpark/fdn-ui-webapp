@@ -363,8 +363,8 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     };
   }
   if (mutation.kind === "workspaceBind") {
-    const wsPath = asString(body.path) ?? "";
-    if (!wsPath.startsWith("/")) {
+    const wsPath = (asString(body.path) ?? "").trim();
+    if (!wsPath.startsWith("/") || wsPath.includes("\0")) {
       throw new Error("Workspace binding requires an absolute folder path.");
     }
     const args = ["workspace", "bind", "--path", wsPath];

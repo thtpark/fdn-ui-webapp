@@ -85,4 +85,79 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(conflict.data.ok).toBe(false);
     expect(conflict.data.error.code).toBe("conflict");
   });
+
+  it("binds a local workspace without project association and leaves existing tasks untouched", async () => {
+    const tasksBefore = await post<{
+      ok: boolean;
+      response: { data: { items: Array<Record<string, unknown>> } };
+    }>("/api/query", { kind: "tasks", limit: 200 });
+    expect(tasksBefore.status).toBe(200);
+    const snapshotBefore = tasksBefore.data.response.data.items.map((t) => ({
+      id: t.id,
+      project_id: t.project_id,
+      workspace: t.workspace,
+      workspace_ref: t.workspace_ref,
+    }));
+
+    const bindPath = "/home/mira/workspace/isolated-local";
+    const bindRes = await post<{
+      ok: boolean;
+      response: { data: Record<string, unknown> };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "workspaceBind",
+        body: { path: bindPath, allow_tools: true },
+      },
+      operationId: "ui_test_workspace_bind_01",
+    });
+    expect(bindRes.status).toBe(200);
+    expect(bindRes.data.ok).toBe(true);
+    expect(bindRes.data.response.data.path).toBe(bindPath);
+    expect(bindRes.data.response.data.allow_tools).toBe(true);
+    expect(bindRes.data.response.data.enabled).toBe(true);
+    expect(bindRes.data.response.data).not.toHaveProperty("project_id");
+
+    const wsList = await post<{
+      ok: boolean;
+      response: { data: { items: Array<Record<string, unknown>> } };
+    }>("/api/query", { kind: "workspaces" });
+    expect(wsList.status).toBe(200);
+    const bound = wsList.data.response.data.items.find((w) => w.path === bindPath);
+    expect(bound).toBeDefined();
+    expect(bound).not.toHaveProperty("project_id");
+    expect(bound?.allow_tools).toBe(true);
+
+    const tasksAfter = await post<{
+      ok: boolean;
+      response: { data: { items: Array<Record<string, unknown>> } };
+    }>("/api/query", { kind: "tasks", limit: 200 });
+    expect(tasksAfter.status).toBe(200);
+    const snapshotAfter = tasksAfter.data.response.data.items.map((t) => ({
+      id: t.id,
+      project_id: t.project_id,
+      workspace: t.workspace,
+      workspace_ref: t.workspace_ref,
+    }));
+    expect(snapshotAfter).toEqual(snapshotBefore);
+
+    const invalidRelative = await post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+      mutation: {
+        kind: "workspaceBind",
+        body: { path: "relative/workspace", allow_tools: true },
+      },
+      operationId: "ui_test_workspace_bind_invalid",
+    });
+    expect(invalidRelative.data.ok).toBe(false);
+    expect(invalidRelative.data.error.code).toBe("invalid");
+
+    const missingToolsPerm = await post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+      mutation: {
+        kind: "workspaceBind",
+        body: { path: "/home/mira/workspace/no-tools", allow_tools: false },
+      },
+      operationId: "ui_test_workspace_bind_no_tools",
+    });
+    expect(missingToolsPerm.data.ok).toBe(false);
+    expect(missingToolsPerm.data.error.code).toBe("prerequisite");
+  });
 });

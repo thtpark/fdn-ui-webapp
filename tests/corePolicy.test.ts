@@ -83,12 +83,33 @@ describe("CLI commands, policies, and entity references", () => {
     expect(
       buildMutationArguments({
         kind: "workspaceBind",
-        body: { path: "/tmp/project", allow_tools: true },
+        body: { path: "  /tmp/project  ", allow_tools: true },
       }),
     ).toEqual({
       args: ["workspace", "bind", "--path", "/tmp/project", "--allow-tools"],
       usesStdin: false,
     });
+    expect(
+      buildMutationArguments({
+        kind: "workspaceBind",
+        body: { path: "/tmp/project", allow_tools: false },
+      }),
+    ).toEqual({
+      args: ["workspace", "bind", "--path", "/tmp/project"],
+      usesStdin: false,
+    });
+    expect(() =>
+      buildMutationArguments({
+        kind: "workspaceBind",
+        body: { path: "relative/project", allow_tools: true },
+      }),
+    ).toThrow(/absolute folder path/i);
+    expect(() =>
+      buildMutationArguments({
+        kind: "workspaceBind",
+        body: { path: "/tmp/bad\0path", allow_tools: true },
+      }),
+    ).toThrow(/absolute folder path/i);
 
     expect(queryKey({ kind: "files", archived: false })).toBe(queryKey({ kind: "files" }));
     expect(queryKey({ kind: "roomMessages", id: "room_1", limit: 0 })).toBe(

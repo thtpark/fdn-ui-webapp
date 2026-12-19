@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
@@ -93,6 +93,15 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [confirmClearNote, setConfirmClearNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
+  const submittingRef = useRef(false);
+
+  // Sync default project for New task if projects finish loading after modal mount
+  useEffect(() => {
+    if (request.kind === "taskCreate" && !projectId && projects.length > 0) {
+      const firstId = asString(projects[0]?.id) ?? "";
+      if (firstId) setProjectId(firstId);
+    }
+  }, [request.kind, projectId, projects]);
 
   // Restore saved private draft
   useEffect(() => {
@@ -508,10 +517,18 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   };
 
   const handleSubmit = async (bypassEmptyNote = false) => {
+    if (submittingRef.current || writing) return;
     setError(null);
     if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
       setConfirmClearNote(true);
       return;
+    }
+    if (request.kind === "workspaceBind") {
+      const wsPath = title.trim();
+      if (!wsPath.startsWith("/") || wsPath.includes("\0")) {
+        setError("Workspace binding requires an absolute folder path.");
+        return;
+      }
     }
     if (needsReason && !reason.trim()) {
       setError("A clear non-secret reason is required.");
@@ -521,12 +538,17 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       setError("Please confirm the acknowledgement checkbox before publishing.");
       return;
     }
-    const { mutation, refresh } = buildMutation();
-    const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
-    if (res.ok) {
-      closeEditor();
-    } else {
-      setError(res.error ?? "Failed to publish change.");
+    submittingRef.current = true;
+    try {
+      const { mutation, refresh } = buildMutation();
+      const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
+      if (res.ok) {
+        closeEditor();
+      } else {
+        setError(res.error ?? "Failed to publish change.");
+      }
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -558,10 +580,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {["taskCreate", "taskEdit", "projectCreate", "projectEdit", "knowledgeEdit", "publicationCreate", "publicationEdit", "workspaceBind"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">
+              <label className="field-label" htmlFor="editor-title-input">
                 {request.kind === "workspaceBind" ? "Local workspace absolute path" : "Title / Name"}
               </label>
               <input
+                id="editor-title-input"
                 className="input"
                 value={title}
                 onChange={(e) => {
@@ -570,13 +593,19 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                 }}
                 placeholder={request.kind === "workspaceBind" ? "/home/user/workspace/project" : "Enter title"}
               />
+              {request.kind === "workspaceBind" && (
+                <p className="small muted">
+                  Grants explicit local tool permissions for this directory on this computer. Workspace bindings are local and are not tied to a project or existing tasks.
+                </p>
+              )}
             </div>
           )}
 
-          {["taskCreate", "workspaceBind"].includes(request.kind) && (
+          {request.kind === "taskCreate" && (
             <div className="field-group">
-              <label className="field-label">Project</label>
+              <label className="field-label" htmlFor="editor-project-select">Project</label>
               <select
+                id="editor-project-select"
                 className="select"
                 value={projectId}
                 onChange={(e) => {

@@ -219,6 +219,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [chats, setChats] = useState<ChatConversation[]>([]);
 
   // Modals / Sheets
+  const editorSeqRef = useRef(0);
+  const nextEditorId = useCallback(() => `ed_${Date.now()}_${++editorSeqRef.current}`, []);
   const [editorRequest, setEditorRequest] = useState<EditorRequest | null>(null);
   const [announcementRequest, setAnnouncementRequest] = useState<AnnouncementRequest | null>(null);
   const [showAgentAddition, setShowAgentAddition] = useState(false);
@@ -720,7 +722,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         navigate("messages");
       } else if (e.shiftKey && e.key.toLowerCase() === "t" && snapshot.actor?.mode === "manual") {
         e.preventDefault();
-        setEditorRequest({ id: `ed_${Date.now()}`, kind: "taskCreate" });
+        setEditorRequest({ id: nextEditorId(), kind: "taskCreate" });
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -734,7 +736,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         navigate("chat");
         void createChat();
       } else if (action === "new_task") {
-        setEditorRequest({ id: `ed_${Date.now()}`, kind: "taskCreate" });
+        setEditorRequest({ id: nextEditorId(), kind: "taskCreate" });
       }
     });
 
@@ -742,7 +744,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       window.removeEventListener("keydown", onKeyDown);
       offMenu?.();
     };
-  }, [createChat, goBack, navigate, refreshCore, snapshot]);
+  }, [createChat, goBack, navigate, nextEditorId, refreshCore, snapshot]);
 
   // Derived caches (supports both top-level array and { items: [...] } responses)
   const agents = useMemo(
@@ -869,7 +871,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     sendChatPrompt,
     confirmChatAction,
     editorRequest,
-    openEditor: (req) => setEditorRequest({ ...req, id: `ed_${Date.now()}` }),
+    openEditor: (req) => setEditorRequest({ ...req, id: nextEditorId() }),
     closeEditor: () => setEditorRequest(null),
     announcementRequest,
     openAnnouncement: (req) => setAnnouncementRequest({ ...req, id: `ann_${Date.now()}` }),

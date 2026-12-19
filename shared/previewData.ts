@@ -787,18 +787,20 @@ function encodeUtf8Base64(text: string): string {
     this.sessions = [];
     this.workspaces = [
       {
+        ref: "workspace_fieldwork",
         id: "ws_fieldwork",
-        project_id: PREVIEW_IDS.project,
         path: "/home/mira/workspace/fieldwork",
         enabled: true,
+        allow_tools: true,
         git_branch: "main",
         clean: true,
       },
       {
+        ref: "workspace_foundation",
         id: "ws_foundation",
-        project_id: PREVIEW_IDS.foundationProject,
         path: "/home/mira/workspace/foundation",
         enabled: true,
+        allow_tools: true,
         git_branch: "main",
         clean: true,
       },
@@ -2000,11 +2002,40 @@ function encodeUtf8Base64(text: string): string {
         break;
       }
       case "workspaceBind": {
+        const wsPath = (asString(body.path) ?? "").trim();
+        if (!wsPath.startsWith("/") || wsPath.includes("\0")) {
+          throw {
+            code: "invalid",
+            message: "Workspace binding requires an absolute folder path.",
+            retryable: false,
+          };
+        }
+        if (asBool(body.allow_tools) === false) {
+          throw {
+            code: "prerequisite",
+            message: "explicit local tool authorization and a bounded timeout are required",
+            retryable: false,
+          };
+        }
+        const existing = this.workspaces.find((w) => asString(w.path) === wsPath);
+        if (existing) {
+          if (asBool(existing.enabled) === false) {
+            throw {
+              code: "prerequisite",
+              message: "binding is disabled; explicitly re-enable it rather than bypassing the decision",
+              retryable: false,
+            };
+          }
+          result = existing;
+          break;
+        }
+        const id = `ws_${this.seq++}`;
         const ws: JSONObject = {
-          id: `ws_${this.seq++}`,
-          project_id: asString(body.project_id) || PREVIEW_IDS.project,
-          path: asString(body.path) || "/home/mira/workspace/project",
+          ref: `workspace_${id}`,
+          id,
+          path: wsPath,
           enabled: true,
+          allow_tools: true,
           git_branch: "main",
           clean: true,
         };
@@ -2014,7 +2045,9 @@ function encodeUtf8Base64(text: string): string {
       }
       case "workspaceEnable":
       case "workspaceDisable": {
-        const ws = this.workspaces.find((w) => w.id === mutation.target);
+        const ws = this.workspaces.find(
+          (w) => w.id === mutation.target || w.ref === mutation.target,
+        );
         if (ws) ws.enabled = mutation.kind === "workspaceEnable";
         result = ws ?? { id: mutation.target ?? "", enabled: mutation.kind === "workspaceEnable" };
         break;

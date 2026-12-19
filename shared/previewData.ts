@@ -7,7 +7,7 @@ import type {
   ReadQuery,
 } from "./types.js";
 import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
-import { queryKey } from "./commands.js";
+import { queryKey, validateTaskCreateBody } from "./commands.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -1539,24 +1539,56 @@ function encodeUtf8Base64(text: string): string {
 
     switch (mutation.kind) {
       case "taskCreate": {
+        const validationError = validateTaskCreateBody(body);
+        if (validationError) {
+          throw {
+            code: "invalid",
+            message: validationError,
+            retryable: false,
+          };
+        }
+        const projectId = asString(body.project_id)!.trim();
+        const isAdhoc = projectId === "project_adhoc";
+        const isFoundation = projectId === "project_foundation";
+        const project = this.projects.find((p) => p.id === projectId);
+        if (!isAdhoc && !isFoundation && !project) {
+          throw { code: "not-found", message: `Project ${projectId} not found.`, retryable: false };
+        }
+        if (project && asBool(project.archived)) {
+          throw { code: "prerequisite", message: "project is archived", retryable: false };
+        }
+        const description = asString(body.description) ?? "";
+        const acceptanceCriteria = asString(body.acceptance_criteria) ?? "";
+        if ((isAdhoc || isFoundation) && (!description.trim() || !acceptanceCriteria.trim())) {
+          throw {
+            code: "invalid",
+            message: "description and acceptance criteria are required",
+            retryable: false,
+          };
+        }
+        const rawPriority = asNumber(body.priority) ?? 0;
+        const rawImportance = asNumber(body.importance) ?? 0;
         const id = makeHexId("task", 10000 + this.seq++);
         const task: JSONObject = {
           id,
-          title: asString(body.title) || "Untitled task",
-          project_id: asString(body.project_id) || PREVIEW_IDS.project,
-          assignee_id: asString(body.assignee_id) || PREVIEW_IDS.mira,
-          status: asString(body.status) || "todo",
-          priority: asNumber(body.priority) ?? 3,
-          importance: asString(body.importance) || "normal",
+          title: asString(body.title)!.trim(),
+          project_id: projectId,
+          assignee_id: isAdhoc ? PREVIEW_IDS.mira : "",
+          status: isAdhoc ? "todo" : "draft",
+          priority: rawPriority > 0 ? rawPriority : 2,
+          importance: rawImportance > 0 ? rawImportance : 2,
           provider: asString(body.provider) || "",
           model: asString(body.model) || "",
-          description: asString(body.description) || "",
-          acceptance_criteria: asString(body.acceptance_criteria) || "",
+          description,
+          acceptance_criteria: acceptanceCriteria,
+          parent_id: asString(body.parent_id) || "",
+          related_task_id: asString(body.related_task_id) || "",
           revision: 1,
           spec_generation: 1,
           result_generation: 0,
           repetitive: asBool(body.repetitive) ?? false,
           archived: false,
+          created_by: PREVIEW_IDS.mira,
           created_at: now,
           updated_at: now,
         };

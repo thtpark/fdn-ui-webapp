@@ -1,8 +1,156 @@
-import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
+import type { ConnectionSettings, JSONObject, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
 import { asArray, asBool, asNumber, asString } from "./types.js";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
+const UTF8_ENCODER = new TextEncoder();
+
+function utf8ByteLength(value: string): number {
+  return UTF8_ENCODER.encode(value).length;
+}
+
+export const SUPPORTED_TASK_CREATE_FIELDS = new Set<string>([
+  "operation_id",
+  "expected_revision",
+  "source",
+  "attachment_ids",
+  "input_file_ids",
+  "publication_version_ids",
+  "recurrence",
+  "project_id",
+  "title",
+  "description",
+  "acceptance_criteria",
+  "provider",
+  "model",
+  "parent_id",
+  "related_task_id",
+  "repetitive",
+  "priority",
+  "importance",
+]);
+
+export const SUPPORTED_PROVIDERS = new Set<string>(["codex", "copilot", "antigravity", "local"]);
+
+export interface TaskCreateInput {
+  projectId: string;
+  title: string;
+  description: string;
+  acceptanceCriteria: string;
+  priority: string | number;
+  provider?: string;
+  model?: string;
+}
+
+export function buildTaskCreatePayload(
+  input: TaskCreateInput,
+): { ok: true; body: JSONObject } | { ok: false; error: string } {
+  const title = input.title.trim();
+  if (!title) {
+    return { ok: false, error: "Task title is required." };
+  }
+  if (utf8ByteLength(title) > 512 || title.includes("\0")) {
+    return { ok: false, error: "Task title must be 512 bytes or fewer and contain no NUL bytes." };
+  }
+  if (utf8ByteLength(input.description) > 65536 || input.description.includes("\0")) {
+    return { ok: false, error: "Description must be 65536 bytes or fewer and contain no NUL bytes." };
+  }
+  if (utf8ByteLength(input.acceptanceCriteria) > 32768 || input.acceptanceCriteria.includes("\0")) {
+    return {
+      ok: false,
+      error: "Acceptance criteria must be 32768 bytes or fewer and contain no NUL bytes.",
+    };
+  }
+  const projectId = input.projectId.trim();
+  if (!projectId) {
+    return { ok: false, error: "Choose a project before creating a task." };
+  }
+  const priorityStr = String(input.priority).trim();
+  if (!/^\d+$/.test(priorityStr)) {
+    return { ok: false, error: "Priority must be a whole number from 1 (highest) to 4 (lowest)." };
+  }
+  const priority = Number.parseInt(priorityStr, 10);
+  if (!Number.isInteger(priority) || priority < 1 || priority > 4) {
+    return { ok: false, error: "Priority must be a whole number from 1 (highest) to 4 (lowest)." };
+  }
+  const provider = (input.provider ?? "").trim();
+  const model = (input.model ?? "").trim();
+  if (provider && !SUPPORTED_PROVIDERS.has(provider)) {
+    return { ok: false, error: "Choose a supported provider or leave Worker default selected." };
+  }
+  if (model && !provider) {
+    return { ok: false, error: "Choose a provider before selecting a specific model." };
+  }
+  if (utf8ByteLength(model) > 256 || model.includes("\0")) {
+    return { ok: false, error: "Preferred model must be 256 bytes or fewer and contain no NUL bytes." };
+  }
+  const body: JSONObject = {
+    project_id: projectId,
+    title,
+    description: input.description,
+    acceptance_criteria: input.acceptanceCriteria,
+    priority,
+  };
+  if (provider) {
+    body.provider = provider;
+    if (model) {
+      body.model = model;
+    }
+  }
+  return { ok: true, body };
+}
+
+export function validateTaskCreateBody(body: JSONObject): string | null {
+  for (const key of Object.keys(body)) {
+    if (!SUPPORTED_TASK_CREATE_FIELDS.has(key)) {
+      return `invalid JSON or unknown fields (unsupported field: ${key})`;
+    }
+  }
+  const projectId = asString(body.project_id)?.trim() ?? "";
+  if (!projectId) {
+    return "project_id is required";
+  }
+  const title = asString(body.title)?.trim() ?? "";
+  if (!title || utf8ByteLength(title) > 512 || title.includes("\0")) {
+    return "title is empty, too long, or contains a NUL byte";
+  }
+  if (body.description !== undefined) {
+    const desc = asString(body.description);
+    if (desc === undefined || utf8ByteLength(desc) > 65536 || desc.includes("\0")) {
+      return "description is empty, too long, or contains a NUL byte";
+    }
+  }
+  if (body.acceptance_criteria !== undefined) {
+    const ac = asString(body.acceptance_criteria);
+    if (ac === undefined || utf8ByteLength(ac) > 32768 || ac.includes("\0")) {
+      return "acceptance criteria is empty, too long, or contains a NUL byte";
+    }
+  }
+  if (body.priority !== undefined) {
+    const p = asNumber(body.priority);
+    if (p === undefined || !Number.isInteger(p) || (p !== 0 && (p < 1 || p > 4))) {
+      return "priority must be 1-4 and importance 1-3";
+    }
+  }
+  if (body.importance !== undefined) {
+    const imp = asNumber(body.importance);
+    if (imp === undefined || !Number.isInteger(imp) || (imp !== 0 && (imp < 1 || imp > 3))) {
+      return "priority must be 1-4 and importance 1-3";
+    }
+  }
+  const provider = asString(body.provider) ?? "";
+  const model = asString(body.model) ?? "";
+  if (provider && !SUPPORTED_PROVIDERS.has(provider)) {
+    return "provider must be codex, copilot, antigravity, local, or empty to inherit";
+  }
+  if (model && !provider) {
+    return "a model preference requires an explicit provider";
+  }
+  if (utf8ByteLength(model) > 256 || model.includes("\0")) {
+    return "preferred model is empty, too long, or contains a NUL byte";
+  }
+  return null;
+}
 
 export const PAGED_QUERY_KINDS = new Set<ReadQueryKind>([
   "tasks",

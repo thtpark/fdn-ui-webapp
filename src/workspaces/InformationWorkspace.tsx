@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
   CheckCircle2,
@@ -11,10 +11,10 @@ import {
   Terminal,
 } from "lucide-react";
 import type { ChatProviderId } from "@shared/types";
-import { asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import type { WorkspaceSection } from "@shared/navigation";
 import { useApp } from "../state/AppContext";
-import { EntityTimestamp, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
+import { EntityTimestamp, ErrorNotice, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
 import { AgentDiagnosticsView } from "./AgentDiagnosticsView";
 
@@ -35,6 +35,55 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
   } = useApp();
 
   const [selectedGuideId, setSelectedGuideId] = useState("");
+  const [inventoryRefreshing, setInventoryRefreshing] = useState(false);
+  const [inventoryRefreshError, setInventoryRefreshError] = useState<string | null>(null);
+  const [inventoryRefreshWarnings, setInventoryRefreshWarnings] = useState<string[]>([]);
+  const inventoryRefreshingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleRefreshInventory = async () => {
+    if (inventoryRefreshingRef.current) return;
+    inventoryRefreshingRef.current = true;
+    setInventoryRefreshing(true);
+    setInventoryRefreshError(null);
+    setInventoryRefreshWarnings([]);
+    try {
+      const refreshRes = await loadResource({ kind: "inventoryRefresh" });
+      if (refreshRes.failure) {
+        if (mountedRef.current) {
+          setInventoryRefreshError(`Inventory collection failed: ${refreshRes.failure}`);
+        }
+        return;
+      }
+      const showRes = await loadResource({ kind: "inventory" });
+      if (showRes.failure) {
+        if (mountedRef.current) {
+          setInventoryRefreshError(
+            `Inventory collected, but reloading displayed inventory failed: ${showRes.failure}`,
+          );
+        }
+        return;
+      }
+      if (mountedRef.current) {
+        const combinedWarnings = Array.from(
+          new Set([...(refreshRes.warnings ?? []), ...(showRes.warnings ?? [])]),
+        );
+        setInventoryRefreshWarnings(combinedWarnings);
+      }
+    } finally {
+      inventoryRefreshingRef.current = false;
+      if (mountedRef.current) {
+        setInventoryRefreshing(false);
+      }
+    }
+  };
 
   const guidesList = extractItems(getResource({ kind: "guides" }).value);
   const resolvedGuideId =
@@ -54,6 +103,8 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
       void loadResource({ kind: "events" });
       void loadResource({ kind: "mentions" });
     } else if (section === "workspaces") {
+      setInventoryRefreshError(null);
+      setInventoryRefreshWarnings([]);
       void loadResource({ kind: "workspaces" });
       void loadResource({ kind: "inventory" });
     } else if (section === "providers") {
@@ -359,6 +410,51 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
   if (section === "workspaces") {
     const wsItems = extractItems(getResource({ kind: "workspaces" }).value);
     const invState = getResource({ kind: "inventory" });
+    const hasInventory = invState.value !== undefined && invState.value !== null;
+    const activeError = inventoryRefreshError ?? invState.failure ?? null;
+    const isPrerequisite =
+      !hasInventory &&
+      !inventoryRefreshError &&
+      (invState.failureCode === "prerequisite" ||
+        (invState.failure?.toLowerCase().includes("collect local capabilities") ?? false));
+    const isStale = hasInventory && !inventoryRefreshing && Boolean(activeError);
+    const isCurrent = hasInventory && !inventoryRefreshing && !invState.loading && !activeError;
+    const invStatus = inventoryRefreshing
+      ? "refreshing"
+      : isStale
+        ? "stale"
+        : invState.loading && hasInventory
+          ? "refreshing"
+          : isCurrent
+            ? "current"
+            : isPrerequisite
+              ? "prerequisite"
+              : activeError
+                ? "failed"
+                : invState.loading
+                  ? "loading"
+                  : "empty";
+    const invBadgeText =
+      invStatus === "refreshing"
+        ? "Refreshing"
+        : invStatus === "stale"
+          ? "Stale"
+          : invStatus === "current"
+            ? "Current"
+            : invStatus === "prerequisite"
+              ? "Not collected"
+              : invStatus === "failed"
+                ? "Failed"
+                : null;
+    const invWarnings = Array.from(new Set([...invState.warnings, ...inventoryRefreshWarnings]));
+    const invObj = hasInventory ? asObject(invState.value) : undefined;
+    const invId = asString(invObj?.id);
+    const invCollectedAt = asNumber(invObj?.collected_at) ?? asNumber(invObj?.observed_at);
+    const invOs = asString(invObj?.os);
+    const invArch = asString(invObj?.arch);
+    const invCpus = asNumber(invObj?.cpus);
+    const invObservations = asArray(invObj?.observations);
+
     return (
       <div className="scroll-page">
         <div className="page-container">
@@ -373,9 +469,11 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => void loadResource({ kind: "inventoryRefresh" })}
+                disabled={inventoryRefreshing}
+                aria-busy={inventoryRefreshing}
+                onClick={() => void handleRefreshInventory()}
               >
-                <RefreshCw size={13} /> Refresh inventory
+                <RefreshCw size={13} /> {inventoryRefreshing ? "Refreshing..." : "Refresh inventory"}
               </button>
               <button
                 type="button"
@@ -428,11 +526,79 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
             </table>
           </div>
 
-          <div className="card">
-            <div className="card-title"><span className="row"><Cpu size={15} /> Local machine inventory</span></div>
-            <ResourceContent state={invState}>
-              {(val) => <JSONInspector value={val} title="Inventory details" defaultOpen />}
-            </ResourceContent>
+          <div className="card" data-testid="inventory-card" data-inventory-status={invStatus}>
+            <div className="card-title row-between">
+              <span className="row"><Cpu size={15} /> Local machine inventory</span>
+              {invBadgeText && <StateBadge text={invBadgeText} />}
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {activeError && <ErrorNotice message={activeError} />}
+              {isStale && (
+                <div className="small" style={{ color: "var(--orange)" }}>
+                  Showing stale inventory from the last successful load.{" "}
+                  {inventoryRefreshError
+                    ? "The latest refresh failed, so this data may be outdated."
+                    : "The latest inventory read failed, so this data may be outdated."}
+                </div>
+              )}
+              {isPrerequisite && (
+                <div className="small muted">
+                  No local inventory has been collected yet. Select Refresh inventory to collect it now.
+                </div>
+              )}
+              {inventoryRefreshing && !hasInventory && (
+                <span className="small muted">Collecting local inventory...</span>
+              )}
+              {!inventoryRefreshing && invState.loading && !hasInventory && (
+                <span className="small muted">Loading...</span>
+              )}
+              {invWarnings.map((w, idx) => (
+                <div key={idx} className="small" style={{ color: "var(--orange)" }}>
+                  {w}
+                </div>
+              ))}
+              {hasInventory ? (
+                <div
+                  data-testid="inventory-snapshot"
+                  data-inventory-freshness={isStale ? "stale" : invStatus === "refreshing" ? "refreshing" : "current"}
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                    ...(isStale
+                      ? {
+                          borderLeft: "3px solid var(--orange)",
+                          paddingLeft: 12,
+                        }
+                      : {}),
+                  }}
+                >
+                  {invObj && (
+                    <div className="row wrap small muted" style={{ gap: 12 }}>
+                      <strong>{isStale ? "Stale snapshot" : invStatus === "refreshing" ? "Refreshing snapshot" : "Current snapshot"}</strong>
+                      {invCollectedAt !== undefined && (
+                        <EntityTimestamp seconds={invCollectedAt} label="Collected" />
+                      )}
+                      {invId && <span className="mono">{invId}</span>}
+                      {(invOs || invArch) && (
+                        <span>{[invOs, invArch].filter(Boolean).join(" / ")}</span>
+                      )}
+                      {invCpus !== undefined && <span>{invCpus} CPUs</span>}
+                      {invObservations !== undefined && (
+                        <span>{invObservations.length} observations</span>
+                      )}
+                    </div>
+                  )}
+                  <JSONInspector
+                    value={invState.value!}
+                    title={isStale ? "Inventory details (stale)" : "Inventory details"}
+                    defaultOpen
+                  />
+                </div>
+              ) : !invState.loading && !inventoryRefreshing && !activeError ? (
+                <span className="small muted">Not loaded</span>
+              ) : null}
+            </div>
           </div>
         </div>
       </div>

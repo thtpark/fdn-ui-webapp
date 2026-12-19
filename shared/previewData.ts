@@ -58,6 +58,8 @@ export class PreviewCLIEngine {
   private sessions: JSONObject[] = [];
   private screens: JSONObject[] = [];
   private workspaces: JSONObject[] = [];
+  private inventory: JSONObject | null = null;
+  private inventoryRevision = 0;
   private operations: Record<string, JSONObject> = {};
   private receipts = new Map<string, { mutationKey: string; result: JSONValue }>();
   private events: JSONObject[] = [];
@@ -99,6 +101,53 @@ export class PreviewCLIEngine {
         // Ignore non-matching transient subscriptions
       }
     }
+  }
+
+  private collectPreviewInventory(collectedAt: number): JSONObject {
+    const rev = this.inventoryRevision;
+    return {
+      id: makeHexId("inventory", rev),
+      collected_at: collectedAt,
+      os: "linux",
+      arch: "amd64",
+      cpus: 16,
+      observations: [
+        { category: "tool", name: "git", present: true, availability: "unknown", permission: "not-checked" },
+        { category: "tool", name: "ssh", present: true, availability: "unknown", permission: "not-checked" },
+        { category: "tool", name: "tmux", present: true, availability: "unknown", permission: "not-checked" },
+        { category: "tool", name: "node", present: true, availability: "unknown", permission: "not-checked" },
+        { category: "tool", name: "npm", present: true, availability: "unknown", permission: "not-checked" },
+        { category: "tool", name: "codex", present: true, availability: "unknown", permission: "not-checked" },
+        { category: "tool", name: "copilot", present: true, availability: "unknown", permission: "not-checked" },
+        {
+          category: "hardware",
+          name: "physical-memory",
+          present: true,
+          availability: "available",
+          permission: "read-only",
+          count: 34_359_738_368,
+          unit: "bytes",
+        },
+        {
+          category: "network",
+          name: "up-non-loopback-interfaces",
+          present: true,
+          availability: "unknown",
+          permission: "not-probed",
+          count: 1,
+          unit: "interfaces",
+        },
+        {
+          category: "filesystem",
+          name: "private-state-free-space",
+          present: true,
+          availability: "available",
+          permission: "account-state-access",
+          count: 120_000_000_000 - rev * 4096,
+          unit: "bytes",
+        },
+      ],
+    };
   }
 
   private seed(): void {
@@ -803,6 +852,8 @@ function encodeUtf8Base64(text: string): string {
         clean: true,
       },
     ];
+    this.inventoryRevision = 1;
+    this.inventory = this.collectPreviewInventory(now - 120);
     this.events = [
       {
         id: "evt_001",
@@ -1366,18 +1417,23 @@ function encodeUtf8Base64(text: string): string {
       }
       case "workspaces":
         return ok({ items: this.workspaces });
-      case "inventory":
-      case "inventoryRefresh":
-        return ok({
-          os: "Ubuntu 24.04.2 LTS",
-          hostname: "mira-ubuntu-workstation",
-          observed_at: now,
-          tools: [
-            { name: "git", version: "2.43.0", available: true },
-            { name: "node", version: typeof process !== "undefined" ? process.version : "22.x", available: true },
-            { name: "agent-cli", version: "0.3.84-preview", available: true },
-          ],
-        });
+      case "inventory": {
+        if (!this.inventory) {
+          throw {
+            code: "prerequisite",
+            message: "collect local capabilities before the initial AI review",
+            retryable: false,
+          };
+        }
+        return ok(this.inventory);
+      }
+      case "inventoryRefresh": {
+        this.inventoryRevision += 1;
+        const prevCollected = asNumber(this.inventory?.collected_at) ?? 0;
+        const nextCollected = Math.max(now, prevCollected + 1);
+        this.inventory = this.collectPreviewInventory(nextCollected);
+        return ok(this.inventory);
+      }
       case "preferences":
         return ok(this.localPreferences);
       case "provider":

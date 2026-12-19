@@ -21,6 +21,8 @@ import { asNumber, asString, extractItems } from "@shared/types";
 import { queryKey } from "@shared/commands";
 import {
   collectTargetOperations,
+  findAcceptedProposalById,
+  findProposalByIdForMutation,
   isAgentOperationTerminal,
 } from "@shared/agentOperations";
 import {
@@ -122,7 +124,7 @@ export interface AppContextValue {
   }>;
   acknowledgeRoomRead: (roomId: string, upToMessageId?: string) => Promise<void>;
   proposals: ProposalRecord[];
-  refreshProposals: () => Promise<void>;
+  refreshProposals: () => Promise<ProposalRecord[] | null>;
 
   // Convenience caches
   agents: JSONObject[];
@@ -331,12 +333,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  const refreshProposals = useCallback(async () => {
+  const refreshProposals = useCallback(async (): Promise<ProposalRecord[] | null> => {
     try {
       const res = await api.listProposals();
       setProposals(res.items);
+      return res.items;
     } catch {
-      // Ignore
+      return null;
     }
   }, []);
 
@@ -547,16 +550,42 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (apiErr?.snapshot) {
           setSnapshot(apiErr.snapshot);
         }
+        const refreshedProposals = await refreshProposals();
+        const reconciled =
+          opts?.operationId && refreshedProposals
+            ? findAcceptedProposalById(refreshedProposals, opts.operationId, mutation)
+            : undefined;
+        if (reconciled) {
+          setNotice(null);
+          if (opts?.refreshQueries) {
+            await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
+          }
+          await Promise.all([
+            loadResource({ kind: "agents" }),
+            loadResource({ kind: "rooms" }),
+            loadResource({ kind: "tasks", limit: 200 }),
+            loadResource({ kind: "taskSummary" }),
+          ]);
+          return {
+            ok: true,
+            proposalState: reconciled.state,
+            operationId: reconciled.id,
+            result: reconciled.result,
+          };
+        }
         if (!opts?.suppressGlobalNotice) {
           setNotice(msg);
         }
-        await refreshProposals();
+        const matchedAfterFail =
+          opts?.operationId && refreshedProposals
+            ? findProposalByIdForMutation(refreshedProposals, opts.operationId, mutation)
+            : undefined;
         return {
           ok: false,
-          error: msg,
-          errorCode: apiErr?.code,
-          proposalState: apiErr?.proposal?.state,
-          operationId: apiErr?.proposal?.id ?? opts?.operationId,
+          error: apiErr?.message ?? matchedAfterFail?.failure?.message ?? msg,
+          errorCode: apiErr?.code ?? matchedAfterFail?.failure?.code,
+          proposalState: apiErr?.proposal?.state ?? matchedAfterFail?.state,
+          operationId: apiErr?.proposal?.id ?? matchedAfterFail?.id ?? opts?.operationId,
         };
       } finally {
         setWriting(false);

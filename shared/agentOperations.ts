@@ -1,4 +1,4 @@
-import type { JSONObject, JSONValue, MutationKind, ProposalRecord } from "./types.js";
+import type { JSONObject, JSONValue, Mutation, MutationKind, ProposalRecord } from "./types.js";
 import { asBool, asNumber, asObject, asString } from "./types.js";
 
 export const AGENT_OPERATION_MUTATION_KINDS = new Set<MutationKind>([
@@ -262,6 +262,37 @@ export function sameMutationBody(a?: JSONObject, b?: JSONObject): boolean {
   return canonicalizeValue(a ?? {}) === canonicalizeValue(b ?? {});
 }
 
+export function sameMutation(a: Mutation, b: Mutation): boolean {
+  return (
+    a.kind === b.kind &&
+    (a.target ?? "") === (b.target ?? "") &&
+    a.revision === b.revision &&
+    (a.localFilePath ?? "") === (b.localFilePath ?? "") &&
+    (a.inspectionID ?? "") === (b.inspectionID ?? "") &&
+    sameMutationBody(a.body, b.body)
+  );
+}
+
+export function findProposalByIdForMutation(
+  proposals: ProposalRecord[],
+  operationId: string,
+  mutation: Mutation,
+): ProposalRecord | undefined {
+  if (!operationId) return undefined;
+  return proposals.find((p) => p.id === operationId && sameMutation(p.mutation, mutation));
+}
+
+export function findAcceptedProposalById(
+  proposals: ProposalRecord[],
+  operationId: string,
+  mutation: Mutation,
+): ProposalRecord | undefined {
+  if (!operationId) return undefined;
+  return proposals.find(
+    (p) => p.id === operationId && p.state === "accepted" && sameMutation(p.mutation, mutation),
+  );
+}
+
 export function findUncertainAgentOperationProposal(
   proposals: ProposalRecord[],
   targetId: string,
@@ -271,7 +302,7 @@ export function findUncertainAgentOperationProposal(
   if (!targetId || !isAgentOperationMutationKind(kind)) return undefined;
   return proposals.find(
     (p) =>
-      p.state === "uncertain" &&
+      (p.state === "uncertain" || p.state === "sending") &&
       p.mutation.kind === kind &&
       p.mutation.target === targetId &&
       sameMutationBody(p.mutation.body, body),

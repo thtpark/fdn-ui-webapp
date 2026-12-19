@@ -2,11 +2,15 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   collectTargetOperations,
+  findAcceptedProposalById,
+  findProposalByIdForMutation,
+  findUncertainAgentOperationProposal,
   isAgentOperationFailure,
   isAgentOperationSuccess,
   isAgentOperationTerminal,
   mergeAgentOperation,
   parseAgentOperation,
+  sameMutation,
 } from "../shared/agentOperations";
 import type { JSONObject, Mutation, ProposalRecord, ReadQuery } from "../shared/types";
 import { App } from "../src/App";
@@ -90,7 +94,10 @@ function makeAgentOp(overrides: Partial<JSONObject> & { id: string; target_id: s
 
 interface MockBackendOptions {
   diagnosticsExtras?: Record<string, JSONObject>;
-  onMutate: (req: { mutation: Mutation; operationId?: string }) => Promise<{
+  onMutate: (
+    req: { mutation: Mutation; operationId?: string },
+    helpers: { upsertProposal: (proposal: ProposalRecord) => void },
+  ) => Promise<{
     status: number;
     body: Record<string, unknown>;
   }>;
@@ -98,6 +105,7 @@ interface MockBackendOptions {
     status: number;
     body: Record<string, unknown>;
   }>;
+  onProposals?: (current: ProposalRecord[]) => Promise<ProposalRecord[]>;
   proposals?: ProposalRecord[];
 }
 
@@ -106,6 +114,11 @@ function installMockBackend(opts: MockBackendOptions) {
   const mutateCalls: Array<{ mutation: Mutation; operationId?: string }> = [];
   const operationLookupCalls: string[] = [];
   const diagnosticsCalls: string[] = [];
+  const upsertProposal = (proposal: ProposalRecord) => {
+    const idx = proposals.findIndex((p) => p.id === proposal.id);
+    if (idx >= 0) proposals[idx] = proposal;
+    else proposals.unshift(proposal);
+  };
 
   vi.stubGlobal(
     "WebSocket",
@@ -128,7 +141,8 @@ function installMockBackend(opts: MockBackendOptions) {
       return jsonRes(200, { ok: true, snapshot: makeSnapshot(proposals.filter((p) => p.state === "uncertain").length) });
     }
     if (url === "/api/proposals") {
-      return jsonRes(200, { ok: true, items: proposals });
+      const items = opts.onProposals ? await opts.onProposals([...proposals]) : [...proposals];
+      return jsonRes(200, { ok: true, items });
     }
     if (url === "/api/subscriptions") {
       return jsonRes(200, { ok: true });
@@ -175,12 +189,10 @@ function installMockBackend(opts: MockBackendOptions) {
     if (url === "/api/mutate") {
       const req = body as { mutation: Mutation; operationId?: string };
       mutateCalls.push(req);
-      const result = await opts.onMutate(req);
+      const result = await opts.onMutate(req, { upsertProposal });
       const proposal = result.body.proposal as ProposalRecord | undefined;
       if (proposal) {
-        const idx = proposals.findIndex((p) => p.id === proposal.id);
-        if (idx >= 0) proposals[idx] = proposal;
-        else proposals.unshift(proposal);
+        upsertProposal(proposal);
       }
       return jsonRes(result.status, result.body);
     }
@@ -297,6 +309,52 @@ describe("shared/agentOperations helpers", () => {
     expect(alphaOps[0].id).toBe("agent_operation_1");
     expect(alphaOps[0].state).toBe("expired");
     expect(alphaOps[0].resultCode).toBe("operation-expired");
+  });
+
+  it("matches exact proposals by ID and mutation and treats both uncertain and sending proposals as reusable", () => {
+    const resetMutation: Mutation = {
+      kind: "runtimeReset",
+      target: FIXTURE_ALPHA.id,
+      body: { reason: "Inert exact reset" },
+    };
+    const otherReset: Mutation = {
+      kind: "runtimeReset",
+      target: FIXTURE_ALPHA.id,
+      body: { reason: "Different reason" },
+    };
+    expect(sameMutation(resetMutation, { ...resetMutation })).toBe(true);
+    expect(sameMutation(resetMutation, otherReset)).toBe(false);
+
+    const accepted: ProposalRecord = {
+      id: "ui_acc_1",
+      binding: FIXTURE_BINDING,
+      settings: { executable: "/usr/bin/agent-cli", configuration: "" },
+      mutation: resetMutation,
+      createdAt: 100,
+      updatedAt: 101,
+      state: "accepted",
+      warnings: [],
+    };
+    const sending: ProposalRecord = {
+      id: "ui_send_1",
+      binding: FIXTURE_BINDING,
+      settings: { executable: "/usr/bin/agent-cli", configuration: "" },
+      mutation: resetMutation,
+      createdAt: 102,
+      updatedAt: 102,
+      state: "sending",
+      warnings: [],
+    };
+
+    expect(findAcceptedProposalById([accepted, sending], "ui_acc_1", resetMutation)?.id).toBe("ui_acc_1");
+    expect(findAcceptedProposalById([accepted, sending], "ui_acc_1", otherReset)).toBeUndefined();
+    expect(findAcceptedProposalById([accepted, sending], "ui_send_1", resetMutation)).toBeUndefined();
+    expect(findProposalByIdForMutation([accepted, sending], "ui_send_1", resetMutation)?.state).toBe("sending");
+    expect(
+      findUncertainAgentOperationProposal([accepted, sending], FIXTURE_ALPHA.id, "runtimeReset", {
+        reason: "Inert exact reset",
+      })?.id,
+    ).toBe("ui_send_1");
   });
 });
 
@@ -934,5 +992,274 @@ describe("AgentDiagnosticsView queued operation tracking & status lookup", () =>
       expect(within(card).getByText(/automation may resume/)).toBeInTheDocument();
       expect(within(card).queryByText(/Temporary lookup outage/)).not.toBeInTheDocument();
     });
+  });
+
+  it("reconciles an accepted reset from /api/proposals after a dropped /api/mutate response, closes the confirmed form, and requires fresh confirmation", async () => {
+    let resetSeq = 0;
+    let resetOp: JSONObject = makeAgentOp({
+      id: "agent_operation_reset_lost_1",
+      target_id: FIXTURE_ALPHA.id,
+      kind: "runtime-reset",
+      state: "queued",
+      reason: "Inert lost-response reset",
+    });
+
+    const backend = installMockBackend({
+      onMutate: async ({ mutation, operationId }, { upsertProposal }) => {
+        if (mutation.kind === "runtimeReset") {
+          resetSeq++;
+          resetOp = makeAgentOp({
+            id: `agent_operation_reset_lost_${resetSeq}`,
+            target_id: mutation.target ?? FIXTURE_ALPHA.id,
+            kind: "runtime-reset",
+            state: "queued",
+            reason: String(mutation.body?.reason ?? ""),
+          });
+          // Simulate server accepting the reset and persisting the accepted proposal BEFORE the HTTP response is dropped
+          upsertProposal({
+            id: operationId ?? "ui_missing",
+            binding: FIXTURE_BINDING,
+            settings: { executable: "/usr/bin/agent-cli", configuration: "" },
+            mutation,
+            createdAt: 1797650600,
+            updatedAt: 1797650600,
+            state: "accepted",
+            result: resetOp,
+            warnings: [],
+          });
+          throw new TypeError("Failed to fetch");
+        }
+        return { status: 400, body: { ok: false, error: { code: "invalid", message: "Unexpected" } } };
+      },
+      onOperationLookup: async () => ({
+        status: 200,
+        body: { ok: true, response: { data: resetOp, warnings: [] } },
+      }),
+    });
+
+    await openDiagnosticsWorkspace();
+
+    // 1. Confirm and dispatch Reset runtime -> response drops after acceptance, /api/proposals returns accepted proposal
+    fireEvent.click(screen.getByRole("button", { name: /Reset runtime/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Explain why this recovery/i), {
+      target: { value: "Inert lost-response reset" },
+    });
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & dispatch/i }));
+
+    // 2. Acceptance is reconciled: operation card appears, error is cleared, confirmed form is closed, and only one reset occurred
+    const card = await screen.findByTestId("agent-operation-agent_operation_reset_lost_1");
+    expect(within(card).getByText("agent_operation_reset_lost_1")).toBeInTheDocument();
+    expect(within(card).getByText("queued")).toBeInTheDocument();
+    expect(screen.queryByTestId("diagnostics-control-error")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Confirm Founder Control/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Confirm & dispatch/i })).not.toBeInTheDocument();
+    expect(resetSeq).toBe(1);
+    expect(backend.mutateCalls).toHaveLength(1);
+
+    // 3. Reopening Reset runtime requires fresh reason and confirmation checkbox
+    fireEvent.click(screen.getByRole("button", { name: /Reset runtime/i }));
+    const reasonInput = screen.getByPlaceholderText(/Explain why this recovery/i) as HTMLInputElement;
+    const checkbox = screen.getByRole("checkbox") as HTMLInputElement;
+    const confirmBtn = screen.getByRole("button", { name: /Confirm & dispatch/i }) as HTMLButtonElement;
+    expect(reasonInput.value).toBe("");
+    expect(checkbox.checked).toBe(false);
+    expect(confirmBtn.disabled).toBe(true);
+    expect(resetSeq).toBe(1);
+    expect(backend.mutateCalls).toHaveLength(1);
+  });
+
+  it("keeps the operation ID bound to the submitted reset form even if a refresh clears the target error, preventing duplicate resets", async () => {
+    const receipts = new Map<string, JSONObject>();
+    let resetSeq = 0;
+    let firstResetDrop = true;
+    let proposalsUnavailable = true;
+
+    const backend = installMockBackend({
+      onProposals: async (current) => {
+        if (proposalsUnavailable) {
+          throw new TypeError("Temporary proposals outage");
+        }
+        return current;
+      },
+      onMutate: async ({ mutation, operationId }) => {
+        const opKey = operationId ?? "missing";
+        if (mutation.kind === "runtimeReset") {
+          const existing = receipts.get(opKey);
+          const op =
+            existing ??
+            makeAgentOp({
+              id: `agent_operation_bound_reset_${++resetSeq}`,
+              target_id: mutation.target ?? FIXTURE_ALPHA.id,
+              kind: "runtime-reset",
+              state: "queued",
+              reason: String(mutation.body?.reason ?? ""),
+            });
+          receipts.set(opKey, op);
+          if (firstResetDrop) {
+            firstResetDrop = false;
+            throw new TypeError("Connection reset before response");
+          }
+          proposalsUnavailable = false;
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              response: { data: op, operation_id: opKey, warnings: existing ? ["Replayed exact receipt."] : [] },
+              proposal: {
+                id: opKey,
+                binding: FIXTURE_BINDING,
+                settings: { executable: "/usr/bin/agent-cli", configuration: "" },
+                mutation,
+                createdAt: 1797650700,
+                updatedAt: 1797650705,
+                state: "accepted",
+                result: op,
+                warnings: [],
+              },
+              snapshot: makeSnapshot(),
+            },
+          };
+        }
+        if (mutation.kind === "diagnosticRefresh") {
+          const diagOp = makeAgentOp({
+            id: "agent_operation_diag_interleaved",
+            target_id: mutation.target ?? FIXTURE_ALPHA.id,
+            kind: "diagnostics",
+            state: "queued",
+          });
+          receipts.set(opKey, diagOp);
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              response: { data: diagOp, operation_id: opKey, warnings: [] },
+              proposal: {
+                id: opKey,
+                binding: FIXTURE_BINDING,
+                settings: { executable: "/usr/bin/agent-cli", configuration: "" },
+                mutation,
+                createdAt: 1797650702,
+                updatedAt: 1797650702,
+                state: "accepted",
+                result: diagOp,
+                warnings: [],
+              },
+              snapshot: makeSnapshot(),
+            },
+          };
+        }
+        return { status: 400, body: { ok: false, error: { code: "invalid", message: "Unexpected" } } };
+      },
+      onOperationLookup: async (id) => {
+        const found = Array.from(receipts.values()).find((o) => o.id === id);
+        return { status: 200, body: { ok: true, response: { data: found ?? null, warnings: [] } } };
+      },
+    });
+
+    await openDiagnosticsWorkspace();
+
+    // 1. Submit Reset runtime -> response drops AND immediate /api/proposals fails so form stays open bound to its ID
+    fireEvent.click(screen.getByRole("button", { name: /Reset runtime/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Explain why this recovery/i), {
+      target: { value: "Inert bound reset" },
+    });
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & dispatch/i }));
+
+    await screen.findByTestId("diagnostics-control-error");
+    const boundBanner = await screen.findByTestId("pending-control-bound-id");
+    const firstResetOpId = backend.mutateCalls[0].operationId;
+    expect(firstResetOpId).toBeTruthy();
+    expect(boundBanner).toHaveTextContent(firstResetOpId!);
+    expect((screen.getByPlaceholderText(/Explain why this recovery/i) as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByRole("checkbox") as HTMLInputElement).disabled).toBe(true);
+
+    // 2. Run Request fresh inspection -> succeeds and clears/replaces the per-target error
+    fireEvent.click(screen.getByRole("button", { name: /Request fresh inspection/i }));
+    await screen.findByTestId("agent-operation-agent_operation_diag_interleaved");
+    expect(screen.queryByTestId("diagnostics-control-error")).not.toBeInTheDocument();
+
+    // 3. The still-open reset form remains bound to the original operation ID and replays it without duplicating resets
+    expect(screen.getByTestId("pending-control-bound-id")).toHaveTextContent(firstResetOpId!);
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & dispatch/i }));
+    await screen.findByTestId("agent-operation-agent_operation_bound_reset_1");
+
+    const resetCalls = backend.mutateCalls.filter((c) => c.mutation.kind === "runtimeReset");
+    expect(resetCalls).toHaveLength(2);
+    expect(resetCalls[1].operationId).toBe(firstResetOpId);
+    expect(resetSeq).toBe(1);
+    expect(screen.queryByText(/Confirm Founder Control/i)).not.toBeInTheDocument();
+  });
+
+  it("closes the bound reset form and clears its error when a later /api/proposals reload reconciles acceptance", async () => {
+    let resetSeq = 0;
+    let exposeAcceptedInProposals = false;
+    const resetOp = makeAgentOp({
+      id: "agent_operation_reload_reconcile_1",
+      target_id: FIXTURE_ALPHA.id,
+      kind: "runtime-reset",
+      state: "queued",
+      reason: "Inert reload reconcile reset",
+    });
+
+    const backend = installMockBackend({
+      onProposals: async (current) => {
+        if (!exposeAcceptedInProposals) {
+          // Simulate /api/proposals still reporting sending immediately after the dropped /api/mutate response
+          return current.map((p) => (p.mutation.kind === "runtimeReset" ? { ...p, state: "sending", result: undefined } : p));
+        }
+        return current;
+      },
+      onMutate: async ({ mutation, operationId }, { upsertProposal }) => {
+        if (mutation.kind === "runtimeReset") {
+          resetSeq++;
+          upsertProposal({
+            id: operationId ?? "ui_missing",
+            binding: FIXTURE_BINDING,
+            settings: { executable: "/usr/bin/agent-cli", configuration: "" },
+            mutation,
+            createdAt: 1797650800,
+            updatedAt: 1797650800,
+            state: "accepted",
+            result: resetOp,
+            warnings: [],
+          });
+          throw new TypeError("Failed to fetch");
+        }
+        return { status: 400, body: { ok: false, error: { code: "invalid", message: "Unexpected" } } };
+      },
+      onOperationLookup: async () => ({
+        status: 200,
+        body: { ok: true, response: { data: resetOp, warnings: [] } },
+      }),
+    });
+
+    await openDiagnosticsWorkspace();
+
+    // 1. Submit reset -> dropped response while /api/proposals still shows sending leaves form bound with error
+    fireEvent.click(screen.getByRole("button", { name: /Reset runtime/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Explain why this recovery/i), {
+      target: { value: "Inert reload reconcile reset" },
+    });
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & dispatch/i }));
+
+    await screen.findByTestId("diagnostics-control-error");
+    await screen.findByTestId("pending-control-bound-id");
+
+    // 2. Server finishes persisting acceptance; clicking Reload fetches /api/proposals and reconciles without another /api/mutate
+    exposeAcceptedInProposals = true;
+    fireEvent.click(screen.getByRole("button", { name: /Reload/i }));
+
+    await screen.findByTestId("agent-operation-agent_operation_reload_reconcile_1");
+    await waitFor(() => {
+      expect(screen.queryByText(/Confirm Founder Control/i)).not.toBeInTheDocument();
+      expect(screen.queryByTestId("diagnostics-control-error")).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+    expect(resetSeq).toBe(1);
+    expect(backend.mutateCalls).toHaveLength(1);
   });
 });

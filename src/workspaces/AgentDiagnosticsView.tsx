@@ -1,19 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, RefreshCw, RotateCcw, ShieldAlert, Wrench } from "lucide-react";
-import type { JSONObject, Mutation, MutationKind } from "@shared/types";
+import type { JSONObject, Mutation, MutationKind, ProposalRecord } from "@shared/types";
 import { asArray, asNumber, asObject, asString, isOutcomeUnknown } from "@shared/types";
 import {
   AGENT_OPERATION_KIND_MAP,
   agentOperationKindLabel,
   collectTargetOperations,
   createClientOperationId,
+  findAcceptedProposalById,
+  findProposalByIdForMutation,
   findUncertainAgentOperationProposal,
   isAgentOperationFailure,
   isAgentOperationSuccess,
   isAgentOperationTerminal,
   mergeAgentOperation,
   parseAgentOperation,
-  sameMutationBody,
+  sameMutation,
   type TrackedAgentOperation,
 } from "@shared/agentOperations";
 import { useApp } from "../state/AppContext";
@@ -21,6 +23,7 @@ import { EntityTimestamp, ErrorNotice, JSONInspector, ResourceContent, StateBadg
 
 interface TargetControlError {
   message: string;
+  operationId?: string;
   uncertain?: {
     operationId: string;
     mutation: Mutation;
@@ -33,6 +36,10 @@ interface PendingControl {
   kind: MutationKind;
   title: string;
   description: string;
+  submitted?: {
+    operationId: string;
+    mutation: Mutation;
+  };
 }
 
 export const AgentDiagnosticsView: React.FC = () => {
@@ -44,6 +51,7 @@ export const AgentDiagnosticsView: React.FC = () => {
     loadResource,
     executeMutation,
     proposals,
+    refreshProposals,
     setNotice,
     writing,
     isFounder,
@@ -60,8 +68,35 @@ export const AgentDiagnosticsView: React.FC = () => {
   const dispatchingRef = useRef(false);
   const activeTargetRef = useRef(diagnosticsAgentId);
   activeTargetRef.current = diagnosticsAgentId;
+  const pendingControlRef = useRef<PendingControl | null>(pendingControl);
+  pendingControlRef.current = pendingControl;
+  const proposalsRef = useRef<ProposalRecord[]>(proposals);
+  proposalsRef.current = proposals;
   const refreshedForTerminalOpRef = useRef<Set<string>>(new Set());
   const lookedUpProposalOpsRef = useRef<Set<string>>(new Set());
+
+  const closePendingControl = useCallback(() => {
+    pendingControlRef.current = null;
+    setPendingControl(null);
+    setControlReason("");
+    setControlConfirmed(false);
+  }, []);
+
+  const closePendingControlIfMatches = useCallback(
+    (targetId: string, kind: MutationKind, operationId?: string) => {
+      const current = pendingControlRef.current;
+      if (!current || current.targetId !== targetId || current.kind !== kind) return;
+      if (
+        current.submitted &&
+        operationId &&
+        current.submitted.operationId !== operationId
+      ) {
+        return;
+      }
+      closePendingControl();
+    },
+    [closePendingControl],
+  );
 
   useEffect(() => {
     if (!diagnosticsAgentId && agents.length > 0) {
@@ -115,12 +150,10 @@ export const AgentDiagnosticsView: React.FC = () => {
     [loadResource, snapshot.connected],
   );
 
-  // Close any unconfirmed control form when switching target agents
+  // Close any open control form when switching target agents
   useEffect(() => {
-    setPendingControl(null);
-    setControlReason("");
-    setControlConfirmed(false);
-  }, [diagnosticsAgentId]);
+    closePendingControl();
+  }, [diagnosticsAgentId, closePendingControl]);
 
   // Load diagnostics and refresh any known non-terminal operations when target or connection changes
   useEffect(() => {
@@ -147,17 +180,60 @@ export const AgentDiagnosticsView: React.FC = () => {
     }
   }, [diagnosticsAgentId, snapshot.connected, trackedOperations, checkOperationStatus]);
 
-  // Clear target's uncertain dispatch error if that exact proposal was reconciled elsewhere (e.g. proposals table)
+  // Reconcile submitted control forms and uncertain errors whenever retained proposals update
   useEffect(() => {
+    const reconciledOperationIds = new Set<string>();
+    const pending = pendingControl;
+
+    if (pending?.submitted) {
+      const matched = findProposalByIdForMutation(
+        proposals,
+        pending.submitted.operationId,
+        pending.submitted.mutation,
+      );
+      if (matched?.state === "accepted") {
+        reconciledOperationIds.add(matched.id);
+        closePendingControl();
+      } else if (matched?.state === "rejected") {
+        const rejectionMsg = matched.failure?.message ?? `${pending.title} failed.`;
+        setPendingControl((prev) => {
+          if (
+            prev &&
+            prev.targetId === pending.targetId &&
+            prev.submitted?.operationId === pending.submitted?.operationId
+          ) {
+            const unbound = { ...prev, submitted: undefined };
+            pendingControlRef.current = unbound;
+            return unbound;
+          }
+          return prev;
+        });
+        setErrorByTarget((prev) => ({
+          ...prev,
+          [pending.targetId]: {
+            message: rejectionMsg,
+            operationId: matched.id,
+          },
+        }));
+      }
+    }
+
     setErrorByTarget((prev) => {
       let changed = false;
       const next: Record<string, TargetControlError> = {};
       for (const [tid, err] of Object.entries(prev)) {
-        const uncertainId = err.uncertain?.operationId;
-        if (
-          uncertainId &&
-          proposals.some((p) => p.id === uncertainId && p.state === "accepted")
-        ) {
+        const reconciledPending =
+          err.operationId !== undefined && reconciledOperationIds.has(err.operationId);
+        const reconciledUncertain =
+          err.uncertain !== undefined &&
+          Boolean(
+            findAcceptedProposalById(
+              proposals,
+              err.uncertain.operationId,
+              err.uncertain.mutation,
+            ),
+          );
+        if (reconciledPending || reconciledUncertain) {
           changed = true;
           continue;
         }
@@ -165,7 +241,7 @@ export const AgentDiagnosticsView: React.FC = () => {
       }
       return changed ? next : prev;
     });
-  }, [proposals]);
+  }, [proposals, pendingControl, closePendingControl]);
 
   // Refresh diagnostics once when a live observer snapshot moves an active target's operation to terminal success
   useEffect(() => {
@@ -190,15 +266,69 @@ export const AgentDiagnosticsView: React.FC = () => {
         label: string;
         explicitOperationId?: string;
         closePendingOnSuccess?: boolean;
+        boundToPendingControl?: boolean;
       },
     ) => {
       const targetId = mutation.target ?? diagnosticsAgentId;
       if (!targetId || !snapshot.connected || dispatchingRef.current || writing) return;
 
+      const targetMutation: Mutation = { ...mutation, target: targetId };
+      const priorError = errorByTarget[targetId];
+
+      const reusableUncertainId =
+        opts.explicitOperationId ??
+        (priorError?.uncertain && sameMutation(priorError.uncertain.mutation, targetMutation)
+          ? priorError.uncertain.operationId
+          : undefined) ??
+        findUncertainAgentOperationProposal(
+          proposalsRef.current,
+          targetId,
+          targetMutation.kind,
+          targetMutation.body,
+        )?.id;
+
+      const clientOperationId = reusableUncertainId || createClientOperationId();
+
+      // Reconcile directly if retained proposals already prove this exact operation was accepted
+      const alreadyAccepted = findAcceptedProposalById(
+        proposalsRef.current,
+        clientOperationId,
+        targetMutation,
+      );
+      if (alreadyAccepted) {
+        setNotice(null);
+        setErrorByTarget((prev) => {
+          if (!prev[targetId]) return prev;
+          const next = { ...prev };
+          delete next[targetId];
+          return next;
+        });
+        if (opts.closePendingOnSuccess) {
+          closePendingControlIfMatches(targetId, targetMutation.kind, clientOperationId);
+        }
+        const parsed = parseAgentOperation(
+          alreadyAccepted.result,
+          targetId,
+          AGENT_OPERATION_KIND_MAP[targetMutation.kind],
+          "proposal",
+        );
+        if (parsed) {
+          lookedUpProposalOpsRef.current.add(parsed.id);
+          setSessionOperations((prev) => {
+            const existing = prev[parsed.id];
+            return {
+              ...prev,
+              [parsed.id]: existing ? mergeAgentOperation(existing, parsed) : parsed,
+            };
+          });
+          void checkOperationStatus(parsed.id, parsed.targetId || targetId);
+        }
+        return;
+      }
+
       dispatchingRef.current = true;
       setDispatching(true);
 
-      const priorError = errorByTarget[targetId];
       setNotice(null);
       setErrorByTarget((prev) => {
         if (!prev[targetId]) return prev;
@@ -207,18 +337,6 @@ export const AgentDiagnosticsView: React.FC = () => {
         return next;
       });
 
-      const reusableUncertainId =
-        opts.explicitOperationId ??
-        (priorError?.uncertain &&
-        priorError.uncertain.mutation.kind === mutation.kind &&
-        priorError.uncertain.mutation.target === targetId &&
-        sameMutationBody(priorError.uncertain.mutation.body, mutation.body)
-          ? priorError.uncertain.operationId
-          : undefined) ??
-        findUncertainAgentOperationProposal(proposals, targetId, mutation.kind, mutation.body)?.id;
-
-      const clientOperationId = reusableUncertainId || createClientOperationId();
-      const targetMutation: Mutation = { ...mutation, target: targetId };
       const targetDiagQuery = { kind: "diagnostics" as const, id: targetId };
 
       try {
@@ -231,6 +349,7 @@ export const AgentDiagnosticsView: React.FC = () => {
         if (!res.ok) {
           const uncertain =
             res.proposalState === "uncertain" ||
+            res.proposalState === "sending" ||
             (res.proposalState === undefined &&
               (res.errorCode
                 ? isOutcomeUnknown({
@@ -240,13 +359,39 @@ export const AgentDiagnosticsView: React.FC = () => {
                   })
                 : true));
 
+          const failedOperationId = res.operationId ?? clientOperationId;
+
+          if (opts.boundToPendingControl) {
+            setPendingControl((prev) => {
+              if (
+                prev &&
+                prev.targetId === targetId &&
+                prev.submitted?.operationId === clientOperationId
+              ) {
+                const updated: PendingControl = uncertain
+                  ? {
+                      ...prev,
+                      submitted: {
+                        operationId: failedOperationId,
+                        mutation: targetMutation,
+                      },
+                    }
+                  : { ...prev, submitted: undefined };
+                pendingControlRef.current = updated;
+                return updated;
+              }
+              return prev;
+            });
+          }
+
           setErrorByTarget((prev) => ({
             ...prev,
             [targetId]: {
               message: res.error ?? `${opts.label} failed.`,
+              operationId: failedOperationId,
               uncertain: uncertain
                 ? {
-                    operationId: res.operationId ?? clientOperationId,
+                    operationId: failedOperationId,
                     mutation: targetMutation,
                     label: opts.label,
                   }
@@ -264,16 +409,18 @@ export const AgentDiagnosticsView: React.FC = () => {
           return next;
         });
 
-        if (opts.closePendingOnSuccess && activeTargetRef.current === targetId) {
-          setPendingControl(null);
-          setControlReason("");
-          setControlConfirmed(false);
+        if (opts.closePendingOnSuccess) {
+          closePendingControlIfMatches(
+            targetId,
+            targetMutation.kind,
+            res.operationId ?? clientOperationId,
+          );
         }
 
         const returnedOp = parseAgentOperation(
           res.result,
           targetId,
-          AGENT_OPERATION_KIND_MAP[mutation.kind],
+          AGENT_OPERATION_KIND_MAP[targetMutation.kind],
           "dispatch",
         );
 
@@ -282,6 +429,7 @@ export const AgentDiagnosticsView: React.FC = () => {
             ...prev,
             [targetId]: {
               message: `${opts.label} succeeded, but no operation ID was returned for status lookup.`,
+              operationId: res.operationId ?? clientOperationId,
             },
           }));
           return;
@@ -308,45 +456,81 @@ export const AgentDiagnosticsView: React.FC = () => {
       writing,
       errorByTarget,
       setNotice,
-      proposals,
       executeMutation,
       checkOperationStatus,
+      closePendingControlIfMatches,
     ],
   );
 
   const openControl = (kind: MutationKind, title: string, description: string) => {
     if (!diagnosticsAgentId) return;
-    setPendingControl({ targetId: diagnosticsAgentId, kind, title, description });
+    const next: PendingControl = { targetId: diagnosticsAgentId, kind, title, description };
+    pendingControlRef.current = next;
+    setPendingControl(next);
     setControlReason("");
     setControlConfirmed(false);
   };
 
   const submitControl = async () => {
+    const current = pendingControlRef.current;
     if (
-      !pendingControl ||
-      pendingControl.targetId !== diagnosticsAgentId ||
+      !current ||
+      current.targetId !== diagnosticsAgentId ||
       !diagnosticsAgentId ||
-      !controlReason.trim() ||
-      !controlConfirmed
+      !snapshot.connected ||
+      dispatchingRef.current ||
+      writing ||
+      (!current.submitted && (!controlReason.trim() || !controlConfirmed))
     ) {
       return;
     }
-    await dispatchOperation(
-      {
-        kind: pendingControl.kind,
-        target: pendingControl.targetId,
-        body: { reason: controlReason.trim() },
-      },
-      {
-        label: pendingControl.title,
-        closePendingOnSuccess: true,
-      },
-    );
+
+    const targetMutation: Mutation = current.submitted
+      ? current.submitted.mutation
+      : {
+          kind: current.kind,
+          target: current.targetId,
+          body: { reason: controlReason.trim() },
+        };
+
+    const priorError = errorByTarget[current.targetId];
+    const boundOperationId =
+      current.submitted?.operationId ??
+      (priorError?.uncertain && sameMutation(priorError.uncertain.mutation, targetMutation)
+        ? priorError.uncertain.operationId
+        : undefined) ??
+      findUncertainAgentOperationProposal(
+        proposalsRef.current,
+        current.targetId,
+        targetMutation.kind,
+        targetMutation.body,
+      )?.id ??
+      createClientOperationId();
+
+    if (!current.submitted) {
+      const boundControl: PendingControl = {
+        ...current,
+        submitted: {
+          operationId: boundOperationId,
+          mutation: targetMutation,
+        },
+      };
+      pendingControlRef.current = boundControl;
+      setPendingControl(boundControl);
+    }
+
+    await dispatchOperation(targetMutation, {
+      label: current.title,
+      explicitOperationId: boundOperationId,
+      closePendingOnSuccess: true,
+      boundToPendingControl: true,
+    });
   };
 
   const handleReload = () => {
     if (!diagnosticsAgentId || !snapshot.connected) return;
     void loadResource(query);
+    void refreshProposals();
     for (const op of trackedOperations) {
       if (!isAgentOperationTerminal(op.state)) {
         void checkOperationStatus(op.id, diagnosticsAgentId);
@@ -464,10 +648,14 @@ export const AgentDiagnosticsView: React.FC = () => {
                   onClick={() => {
                     const retry = activeError.uncertain;
                     if (!retry) return;
+                    const matchesPending =
+                      pendingControlRef.current?.targetId === diagnosticsAgentId &&
+                      pendingControlRef.current?.submitted?.operationId === retry.operationId;
                     void dispatchOperation(retry.mutation, {
                       label: retry.label,
                       explicitOperationId: retry.operationId,
                       closePendingOnSuccess: true,
+                      boundToPendingControl: matchesPending,
                     });
                   }}
                 >
@@ -493,6 +681,7 @@ export const AgentDiagnosticsView: React.FC = () => {
             <input
               className="input"
               value={controlReason}
+              disabled={controlsBusy || Boolean(activePendingControl.submitted)}
               onChange={(e) => setControlReason(e.target.value)}
               placeholder="Explain why this recovery/reset/restart is requested..."
             />
@@ -501,15 +690,24 @@ export const AgentDiagnosticsView: React.FC = () => {
             <input
               type="checkbox"
               checked={controlConfirmed}
+              disabled={controlsBusy || Boolean(activePendingControl.submitted)}
               onChange={(e) => setControlConfirmed(e.target.checked)}
             />
             I understand queued/checking is not completion and want to dispatch this exact operation.
           </label>
+          {activePendingControl.submitted && (
+            <p className="small muted mono" data-testid="pending-control-bound-id" style={{ margin: "0 0 10px" }}>
+              Bound to operation ID {activePendingControl.submitted.operationId} until resolved. Retrying replays this exact operation ID.
+            </p>
+          )}
           <div className="row">
             <button
               type="button"
               className="btn btn-danger btn-sm"
-              disabled={controlsBusy || !controlReason.trim() || !controlConfirmed}
+              disabled={
+                controlsBusy ||
+                (!activePendingControl.submitted && (!controlReason.trim() || !controlConfirmed))
+              }
               onClick={() => void submitControl()}
             >
               Confirm &amp; dispatch
@@ -518,7 +716,7 @@ export const AgentDiagnosticsView: React.FC = () => {
               type="button"
               className="btn btn-sm"
               disabled={controlsBusy}
-              onClick={() => setPendingControl(null)}
+              onClick={closePendingControl}
             >
               Cancel
             </button>

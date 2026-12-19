@@ -2,7 +2,23 @@ import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./t
 import { asArray, asBool, asNumber, asString } from "./types.js";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
+export const MAX_NOTE_CONTENT_BYTES = 64 * 1024;
+export const MAX_NOTE_REASON_BYTES = 8192;
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
+
+export function utf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).length;
+}
+
+export function validateNoteChangeReason(reason: string): string | null {
+  if (!reason.trim()) {
+    return "A clear non-secret reason is required.";
+  }
+  if (reason.includes("\0") || utf8ByteLength(reason) > MAX_NOTE_REASON_BYTES) {
+    return "Notes change reason must be 8192 bytes or fewer and cannot contain NUL bytes.";
+  }
+  return null;
+}
 
 export const PAGED_QUERY_KINDS = new Set<ReadQueryKind>([
   "tasks",

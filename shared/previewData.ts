@@ -7,7 +7,12 @@ import type {
   ReadQuery,
 } from "./types.js";
 import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
-import { queryKey } from "./commands.js";
+import {
+  MAX_NOTE_CONTENT_BYTES,
+  queryKey,
+  utf8ByteLength,
+  validateNoteChangeReason,
+} from "./commands.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -623,36 +628,61 @@ function encodeUtf8Base64(text: string): string {
 
     this.notes = {
       company: {
+        id: "note_company",
         scope: "company",
         target_id: "",
         content:
           "## Company Operating Notes\n\n- Every Foundation is independent and retains ownership of its identity and knowledge.\n- Destructive operations always require explicit Founder confirmation.",
         revision: 3,
+        created_by: PREVIEW_IDS.mira,
+        created_at: now - 86400 * 3,
         updated_by: PREVIEW_IDS.mira,
         updated_at: now - 7200,
       },
       [`project:${PREVIEW_IDS.project}`]: {
+        id: `note_${PREVIEW_IDS.project}`,
         scope: "project",
         target_id: PREVIEW_IDS.project,
         content:
           "## Fieldwork Project Notes\n\nCoordinate verification with @{Atlas} and @{Ember}. Keep previews deterministic.",
         revision: 2,
+        created_by: PREVIEW_IDS.mira,
+        created_at: now - 86400 * 2,
         updated_by: PREVIEW_IDS.atlas,
         updated_at: now - 3600,
       },
       [`agent:${PREVIEW_IDS.mira}`]: {
+        id: `note_${PREVIEW_IDS.mira}`,
         scope: "agent",
         target_id: PREVIEW_IDS.mira,
         content: "## Mira's Public Agent Note\n\nOperating in Manual mode for UI verification.",
         revision: 1,
+        created_by: PREVIEW_IDS.mira,
+        created_at: now - 14400,
         updated_by: PREVIEW_IDS.mira,
         updated_at: now - 14400,
       },
     };
     this.noteHistories = {
       company: [
-        { revision: 3, updated_by: PREVIEW_IDS.mira, updated_at: now - 7200, summary: "Added destructive confirmation reminder." },
-        { revision: 2, updated_by: PREVIEW_IDS.mira, updated_at: now - 86400, summary: "Clarified autonomy principles." },
+        {
+          sequence: 2,
+          source_id: "note_company",
+          actor_id: PREVIEW_IDS.mira,
+          action: "set",
+          reason: "Added destructive confirmation reminder.",
+          created_at: now - 7200,
+          revision: 3,
+        },
+        {
+          sequence: 1,
+          source_id: "note_company",
+          actor_id: PREVIEW_IDS.mira,
+          action: "set",
+          reason: "Clarified autonomy principles.",
+          created_at: now - 86400,
+          revision: 2,
+        },
       ],
     };
 
@@ -1750,22 +1780,81 @@ function encodeUtf8Base64(text: string): string {
         break;
       }
       case "noteSet": {
-        const scope = asString(body.scope) || "company";
-        const targetId = asString(body.target_id) || "";
+        const scope = asString(body.scope) ?? "";
+        const targetId = scope === "company" ? "" : (asString(body.target_id) ?? "");
+        const content = asString(body.content);
+        const reason = asString(body.reason) ?? "";
+        const expectedRev = mutation.revision ?? asNumber(body.expected_revision) ?? 0;
+        if (expectedRev < 0 || content === undefined) {
+          throw {
+            code: "invalid",
+            message: "notes require content (empty clears it) and a nonnegative expected_revision",
+            retryable: false,
+          };
+        }
+        if (content.includes("\0") || utf8ByteLength(content) > MAX_NOTE_CONTENT_BYTES) {
+          throw {
+            code: "invalid",
+            message: "shared notes is empty, too long, or contains a NUL byte",
+            retryable: false,
+          };
+        }
+        if (validateNoteChangeReason(reason)) {
+          throw {
+            code: "invalid",
+            message: "notes change reason is empty, too long, or contains a NUL byte",
+            retryable: false,
+          };
+        }
+        if (
+          (scope === "company" && asString(body.target_id)) ||
+          (scope === "project" && !targetId.startsWith("project_")) ||
+          (scope === "agent" && !targetId.startsWith("agent_")) ||
+          !["company", "project", "agent"].includes(scope)
+        ) {
+          throw {
+            code: "invalid",
+            message:
+              "notes require scope company without a target, project with a project ID, or agent with an agent ID",
+            retryable: false,
+          };
+        }
         const key = scope === "company" ? "company" : `${scope}:${targetId}`;
-        const prevRev = asNumber(this.notes[key]?.revision) ?? 0;
+        const prev = this.notes[key];
+        const prevRev = asNumber(prev?.revision) ?? 0;
+        if (prevRev !== expectedRev) {
+          throw {
+            code: "conflict",
+            message: "notes revision changed; read the current document before editing",
+            retryable: false,
+          };
+        }
+        const noteId = scope === "company" ? "note_company" : `note_${targetId}`;
         const note: JSONObject = {
+          id: noteId,
           scope,
           target_id: targetId,
-          content: asString(body.content) ?? "",
+          content,
           revision: prevRev + 1,
+          created_by: asString(prev?.created_by) ?? PREVIEW_IDS.mira,
+          created_at: asNumber(prev?.created_at) ?? now,
           updated_by: PREVIEW_IDS.mira,
           updated_at: now,
         };
         this.notes[key] = note;
+        const priorHistory = this.noteHistories[key] ?? [];
         this.noteHistories[key] = [
-          { revision: prevRev + 1, updated_by: PREVIEW_IDS.mira, updated_at: now, summary: "Updated note." },
-          ...(this.noteHistories[key] ?? []),
+          {
+            sequence: priorHistory.length + 1,
+            source_id: noteId,
+            actor_id: PREVIEW_IDS.mira,
+            action: "set",
+            reason,
+            created_at: now,
+            snapshot: note,
+            revision: prevRev + 1,
+          },
+          ...priorHistory,
         ].slice(0, 10);
         result = note;
         break;

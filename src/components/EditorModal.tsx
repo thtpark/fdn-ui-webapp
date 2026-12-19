@@ -14,6 +14,24 @@ function createClientOperationId(): string {
   return `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+interface UncertainOperation {
+  operationId: string;
+  fingerprint: string;
+}
+
+function upsertUncertainOp(
+  list: UncertainOperation[],
+  entry: UncertainOperation,
+): UncertainOperation[] {
+  return [
+    ...list.filter(
+      (item) =>
+        item.fingerprint !== entry.fingerprint && item.operationId !== entry.operationId,
+    ),
+    entry,
+  ];
+}
+
 function editorTitle(req: EditorRequest): string {
   const titles: Record<EditorRequest["kind"], string> = {
     taskCreate: "New task",
@@ -59,6 +77,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     executeMutation,
     agents,
     projects,
+    proposals,
     snapshot,
     manualAvailable,
     writing,
@@ -109,15 +128,8 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [confirmClearNote, setConfirmClearNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
-  const [uncertainOp, setUncertainOp] = useState<{
-    operationId: string;
-    fingerprint: string;
-  } | null>(null);
-  const pendingOpRef = useRef<{
-    operationId: string;
-    fingerprint: string;
-    uncertain: boolean;
-  } | null>(null);
+  const [uncertainOps, setUncertainOps] = useState<UncertainOperation[]>([]);
+  const uncertainOpsRef = useRef<UncertainOperation[]>([]);
   const submittingRef = useRef(false);
 
   const selectedProject = projects.find((p) => asString(p.id) === projectId);
@@ -162,12 +174,31 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         if (asString(d.provider) !== undefined) setProvider(asString(d.provider) ?? "");
         if (asString(d.model) !== undefined) setModel(asString(d.model) ?? "");
       }
+      const restoredOps: UncertainOperation[] = [];
+      const savedOps = asArray(d.pendingOps);
+      if (savedOps) {
+        for (const item of savedOps) {
+          const obj = asObject(item);
+          const opId = asString(obj?.operationId);
+          const fp = asString(obj?.fingerprint);
+          if (opId && fp) {
+            restoredOps.push({ operationId: opId, fingerprint: fp });
+          }
+        }
+      }
       const savedOp = asObject(d.pendingOp);
       const savedOpId = asString(savedOp?.operationId);
       const savedFp = asString(savedOp?.fingerprint);
       if (savedOpId && savedFp) {
-        pendingOpRef.current = { operationId: savedOpId, fingerprint: savedFp, uncertain: true };
-        setUncertainOp({ operationId: savedOpId, fingerprint: savedFp });
+        restoredOps.push({ operationId: savedOpId, fingerprint: savedFp });
+      }
+      if (restoredOps.length > 0) {
+        let merged = uncertainOpsRef.current;
+        for (const op of restoredOps) {
+          merged = upsertUncertainOp(merged, op);
+        }
+        uncertainOpsRef.current = merged;
+        setUncertainOps(merged);
       }
       setRestoredDraft(true);
       setDirty(true);
@@ -213,7 +244,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
   const markDirty = () => setDirty(true);
 
-  const saveDraftNow = async () => {
+  const saveDraftNow = async (ops: UncertainOperation[] = uncertainOpsRef.current) => {
     const draftPayload: JSONObject = { title, body, criteria, reason };
     if (request.kind === "taskCreate") {
       draftPayload.projectId = projectId;
@@ -221,11 +252,18 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       draftPayload.provider = provider;
       draftPayload.model = model;
     }
-    if (pendingOpRef.current?.uncertain) {
+    if (ops.length > 0) {
+      const latest = ops[ops.length - 1];
       draftPayload.pendingOp = {
-        operationId: pendingOpRef.current.operationId,
-        fingerprint: pendingOpRef.current.fingerprint,
+        operationId: latest.operationId,
+        fingerprint: latest.fingerprint,
       };
+      if (ops.length > 1) {
+        draftPayload.pendingOps = ops.map((op) => ({
+          operationId: op.operationId,
+          fingerprint: op.fingerprint,
+        }));
+      }
     }
     await api.saveDraft(draftKey, draftPayload);
   };
@@ -603,13 +641,31 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         })
       : null;
 
-  const isExactUncertainRetry = (() => {
-    if (!uncertainOp) return false;
+  const currentMutationFingerprint = (() => {
     if (request.kind === "taskCreate" && currentTaskCreateResult && !currentTaskCreateResult.ok) {
-      return false;
+      return null;
     }
-    return JSON.stringify(buildMutation().mutation) === uncertainOp.fingerprint;
+    return JSON.stringify(buildMutation().mutation);
   })();
+
+  const matchingUncertainOp: UncertainOperation | null = (() => {
+    if (!currentMutationFingerprint) return null;
+    const localMatch = uncertainOps.find((op) => op.fingerprint === currentMutationFingerprint);
+    if (localMatch) return localMatch;
+    const proposalMatch = proposals.find(
+      (p) =>
+        (p.state === "uncertain" || p.state === "sending") &&
+        JSON.stringify(p.mutation) === currentMutationFingerprint,
+    );
+    return proposalMatch
+      ? { operationId: proposalMatch.id, fingerprint: currentMutationFingerprint }
+      : null;
+  })();
+
+  const displayedUncertainOp =
+    matchingUncertainOp ?? uncertainOps[uncertainOps.length - 1] ?? null;
+
+  const isExactUncertainRetry = matchingUncertainOp !== null;
 
   const handleSubmit = async (bypassEmptyNote = false) => {
     if (submittingRef.current) return;
@@ -643,19 +699,25 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     }
     const { mutation, refresh } = buildMutation();
     const fingerprint = JSON.stringify(mutation);
-    const reuseOp =
-      pendingOpRef.current && pendingOpRef.current.fingerprint === fingerprint
-        ? pendingOpRef.current.operationId
-        : undefined;
-    const operationId = reuseOp ?? createClientOperationId();
-    pendingOpRef.current = { operationId, fingerprint, uncertain: false };
+    const localPrior = uncertainOpsRef.current.find((op) => op.fingerprint === fingerprint);
+    const proposalPrior = proposals.find(
+      (p) =>
+        (p.state === "uncertain" || p.state === "sending") &&
+        JSON.stringify(p.mutation) === fingerprint,
+    );
+    const priorUncertain: UncertainOperation | null =
+      localPrior ?? (proposalPrior ? { operationId: proposalPrior.id, fingerprint } : null);
+    const operationId = priorUncertain?.operationId ?? createClientOperationId();
 
     submittingRef.current = true;
     try {
       const res = await executeMutation(mutation, { operationId, draftKey, refreshQueries: refresh });
       if (res.ok) {
-        pendingOpRef.current = null;
-        setUncertainOp(null);
+        const remaining = uncertainOpsRef.current.filter(
+          (op) => op.fingerprint !== fingerprint && op.operationId !== operationId,
+        );
+        uncertainOpsRef.current = remaining;
+        setUncertainOps(remaining);
         if (request.kind === "taskCreate") {
           const createdId = asString(asObject(res.result)?.id);
           if (createdId) {
@@ -668,19 +730,28 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         }
         closeEditor();
       } else {
-        const definitivelyRejected =
+        const currentAttemptDefinitivelyRejected =
           res.proposalState === "rejected" ||
           (res.proposalState === undefined &&
             res.errorCode !== undefined &&
             !isOutcomeUnknown({ code: res.errorCode, message: res.error ?? "", retryable: false }));
-        if (definitivelyRejected) {
-          pendingOpRef.current = null;
-          setUncertainOp(null);
-        } else {
+        if (priorUncertain) {
+          // A prior submission with this operation ID had an uncertain outcome and may already have
+          // committed on Foundation. Preserve the original operation ID across subsequent rejections
+          // that do not resolve the first request's outcome (such as write-policy denials).
+          const nextOps = upsertUncertainOp(uncertainOpsRef.current, priorUncertain);
+          uncertainOpsRef.current = nextOps;
+          setUncertainOps(nextOps);
+          void saveDraftNow(nextOps).catch(() => {});
+        } else if (!currentAttemptDefinitivelyRejected) {
           const retainedOpId = res.operationId ?? operationId;
-          pendingOpRef.current = { operationId: retainedOpId, fingerprint, uncertain: true };
-          setUncertainOp({ operationId: retainedOpId, fingerprint });
-          void saveDraftNow().catch(() => {});
+          const nextOps = upsertUncertainOp(uncertainOpsRef.current, {
+            operationId: retainedOpId,
+            fingerprint,
+          });
+          uncertainOpsRef.current = nextOps;
+          setUncertainOps(nextOps);
+          void saveDraftNow(nextOps).catch(() => {});
         }
         setError(res.error ?? "Failed to publish change.");
       }
@@ -714,17 +785,17 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             <ErrorNotice message="Publishing requires connected Manual mode. Switch to Manual mode in Agent details first." />
           )}
           {error && <ErrorNotice message={error} />}
-          {uncertainOp && (
+          {displayedUncertainOp && (
             <div className="card small" style={{ borderColor: "var(--orange)", padding: "10px 12px" }}>
               {isExactUncertainRetry ? (
                 <span>
                   The previous submission outcome was uncertain. Click <strong>Retry publish</strong>{" "}
-                  to replay operation <code className="inline-code">{uncertainOp.operationId}</code>{" "}
+                  to replay operation <code className="inline-code">{displayedUncertainOp.operationId}</code>{" "}
                   without creating a duplicate record.
                 </span>
               ) : (
                 <span>
-                  Earlier operation <code className="inline-code">{uncertainOp.operationId}</code>{" "}
+                  Earlier operation <code className="inline-code">{displayedUncertainOp.operationId}</code>{" "}
                   had an uncertain outcome and remains retained in Diagnostics. Publishing modified
                   fields will send a separate request.
                 </span>

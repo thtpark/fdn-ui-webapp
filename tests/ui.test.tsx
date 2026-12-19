@@ -6,6 +6,9 @@ import { App } from "../src/App";
 function createConnectedFetchMock(options?: {
   founder?: boolean;
   failFirstCreateUncertain?: boolean;
+  denyFirstCreateByWritePolicy?: boolean;
+  denySecondCreateByWritePolicy?: boolean;
+  rejectSecondCreateWithProposal?: boolean;
 }) {
   const founder = options?.founder ?? true;
   const projects = [
@@ -136,6 +139,47 @@ function createConnectedFetchMock(options?: {
       mutateCalls.push({ operationId, mutation });
       if (mutation.kind === "taskCreate") {
         createAttempts += 1;
+        if (options?.denyFirstCreateByWritePolicy && createAttempts === 1) {
+          return respond(
+            {
+              ok: false,
+              error: {
+                code: "permission-denied",
+                message: "Publishing requires authoritative Manual mode. Switch to Manual mode first.",
+                retryable: false,
+              },
+            },
+            403,
+          );
+        }
+        if (options?.denySecondCreateByWritePolicy && createAttempts === 2) {
+          return respond(
+            {
+              ok: false,
+              error: {
+                code: "permission-denied",
+                message: "Publishing requires authoritative Manual mode. Switch to Manual mode first.",
+                retryable: false,
+              },
+            },
+            403,
+          );
+        }
+        if (options?.rejectSecondCreateWithProposal && createAttempts === 2) {
+          return respond(
+            {
+              ok: false,
+              error: {
+                code: "permission-denied",
+                message: "Actor authorization temporarily denied.",
+                retryable: false,
+              },
+              proposal: { id: operationId ?? "ui_denied", state: "rejected" },
+              snapshot,
+            },
+            400,
+          );
+        }
         const payload = mutation.body ?? {};
         for (const k of Object.keys(payload)) {
           if (!SUPPORTED_TASK_CREATE_FIELDS.has(k)) {
@@ -468,5 +512,149 @@ describe("Foundation React UI", () => {
     expect(mutateCalls[1].operationId).toBe(originalOpId);
     expect(mutateCalls[1].mutation).toEqual(mutateCalls[0].mutation);
     expect(tasks).toHaveLength(1);
+  });
+
+  it("preserves original operation ID when a retry after timeout is denied by write policy so a later unchanged publish creates no duplicate", async () => {
+    const { fetchMock, mutateCalls, tasks } = createConnectedFetchMock({
+      founder: true,
+      failFirstCreateUncertain: true,
+      denySecondCreateByWritePolicy: true,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", class {
+      close() {}
+    });
+
+    const firstMount = render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /New task/i }));
+
+    fireEvent.change(screen.getByLabelText("Title / Name"), {
+      target: { value: "Policy-denied retry task" },
+    });
+    fireEvent.change(screen.getByLabelText("Description"), {
+      target: { value: "Keep original op ID across write-policy denial." },
+    });
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), {
+      target: { value: "Exactly one task exists after policy recovery." },
+    });
+    fireEvent.change(screen.getByLabelText("Priority (1 highest - 4 lowest)"), {
+      target: { value: "2" },
+    });
+
+    // Attempt 1: committed on server, response timed out (uncertain)
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    const retryAfterTimeout = await screen.findByRole("button", { name: "Retry publish" });
+    expect(mutateCalls).toHaveLength(1);
+    const originalOpId = mutateCalls[0].operationId;
+    expect(originalOpId).toMatch(/^ui_/);
+    expect(tasks).toHaveLength(1);
+
+    // Attempt 2: retry blocked by write policy (403 permission-denied, no proposal)
+    fireEvent.click(retryAfterTimeout);
+    await waitFor(() => {
+      expect(mutateCalls).toHaveLength(2);
+    });
+    expect(mutateCalls[1].operationId).toBe(originalOpId);
+    expect(
+      (await screen.findAllByText(/Publishing requires authoritative Manual mode/i)).length,
+    ).toBeGreaterThanOrEqual(1);
+    // Original operation ID and Retry publish state must remain intact
+    expect(screen.getByRole("button", { name: "Retry publish" })).toBeInTheDocument();
+    expect(screen.getByText(originalOpId!)).toBeInTheDocument();
+
+    // Attempt 3: write policy allows publish again; unchanged submit replays original operation ID
+    fireEvent.click(screen.getByRole("button", { name: "Retry publish" }));
+    await waitFor(() => {
+      expect(mutateCalls).toHaveLength(3);
+    });
+    expect(mutateCalls[2].operationId).toBe(originalOpId);
+    expect(mutateCalls[2].mutation).toEqual(mutateCalls[0].mutation);
+    expect(tasks).toHaveLength(1);
+    expect(await screen.findByRole("heading", { name: "Policy-denied retry task" })).toBeInTheDocument();
+
+    // Reload still shows the single created task
+    firstMount.unmount();
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Policy-denied retry task" })).toBeInTheDocument();
+    expect(tasks).toHaveLength(1);
+  });
+
+  it("preserves original operation ID across reload after a write-policy denial and across rejected retry responses", async () => {
+    const { fetchMock, mutateCalls, tasks } = createConnectedFetchMock({
+      founder: true,
+      failFirstCreateUncertain: true,
+      rejectSecondCreateWithProposal: true,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", class {
+      close() {}
+    });
+
+    const firstMount = render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /New task/i }));
+
+    fireEvent.change(screen.getByLabelText("Title / Name"), {
+      target: { value: "Rejected retry reload task" },
+    });
+    fireEvent.change(screen.getByLabelText("Description"), {
+      target: { value: "Retain original op ID even across proposal rejection and reload." },
+    });
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), {
+      target: { value: "No duplicate task after reload and retry." },
+    });
+
+    // Attempt 1: committed on server, timed out
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    await screen.findByRole("button", { name: "Retry publish" });
+    const originalOpId = mutateCalls[0].operationId;
+    expect(tasks).toHaveLength(1);
+
+    // Attempt 2: retry rejected without resolving attempt 1
+    fireEvent.click(screen.getByRole("button", { name: "Retry publish" }));
+    await waitFor(() => {
+      expect(mutateCalls).toHaveLength(2);
+    });
+    expect(mutateCalls[1].operationId).toBe(originalOpId);
+    expect(screen.getByRole("button", { name: "Retry publish" })).toBeInTheDocument();
+
+    // Reload before Attempt 3
+    firstMount.unmount();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /New task/i }));
+
+    const retryAfterReload = await screen.findByRole("button", { name: "Retry publish" });
+    fireEvent.click(retryAfterReload);
+    await waitFor(() => {
+      expect(mutateCalls).toHaveLength(3);
+    });
+    expect(mutateCalls[2].operationId).toBe(originalOpId);
+    expect(mutateCalls[2].mutation).toEqual(mutateCalls[0].mutation);
+    expect(tasks).toHaveLength(1);
+  });
+
+  it("does not mark a fresh first-attempt write-policy denial as an uncertain retry", async () => {
+    const { fetchMock, mutateCalls, tasks } = createConnectedFetchMock({
+      founder: true,
+      denyFirstCreateByWritePolicy: true,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", class {
+      close() {}
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /New task/i }));
+    fireEvent.change(screen.getByLabelText("Title / Name"), {
+      target: { value: "First attempt denied task" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    expect(
+      (await screen.findAllByText(/Publishing requires authoritative Manual mode/i)).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(mutateCalls).toHaveLength(1);
+    expect(tasks).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: "Retry publish" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Publish" })).toBeInTheDocument();
   });
 });

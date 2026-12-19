@@ -558,26 +558,49 @@ export class FoundationLocalServer {
         draftKey?: string;
       }>(req);
 
+      const existingProposal = body.operationId
+        ? this.store.listProposals(this.binding).find((item) => item.id === body.operationId)
+        : undefined;
+      const existingUnresolved =
+        existingProposal &&
+        (existingProposal.state === "uncertain" || existingProposal.state === "sending")
+          ? existingProposal
+          : undefined;
+
       // Re-validate authoritative actor status before write
       const statusRes = await this.cli.query({ kind: "status" });
+      const prevActor = this.actor;
       this.actor = parseAgentSnapshot(statusRes.data);
+      const actorChanged =
+        prevActor.mode !== this.actor.mode ||
+        prevActor.revision !== this.actor.revision ||
+        prevActor.active !== this.actor.active;
       const policy = checkWritePolicy(this.actor, body.mutation);
       if (!policy.allowed) {
+        const snapshot = this.getConnectionSnapshot();
+        if (actorChanged) {
+          this.broadcastWs({ type: "connection_snapshot", snapshot });
+        }
         return sendJson(res, 403, {
           ok: false,
           error: { code: "permission-denied", message: policy.reason ?? "Write policy denied.", retryable: false },
+          ...(existingUnresolved ? { proposal: existingUnresolved } : {}),
+          snapshot,
         });
       }
 
       const opId = body.operationId || `ui_${crypto.randomUUID()}`;
       const now = Math.floor(Date.now() / 1000);
+      const sameMutationAsUnresolved =
+        existingUnresolved !== undefined &&
+        JSON.stringify(existingUnresolved.mutation) === JSON.stringify(body.mutation);
       const proposal: ProposalRecord = {
         id: opId,
         binding: this.binding,
         settings: this.settings,
         mutation: body.mutation,
-        draftKey: body.draftKey,
-        createdAt: now,
+        draftKey: body.draftKey ?? existingUnresolved?.draftKey,
+        createdAt: existingProposal?.createdAt ?? now,
         updatedAt: now,
         state: "sending",
         warnings: [],
@@ -608,7 +631,11 @@ export class FoundationLocalServer {
           message: (err as CLIFailure)?.message ?? (err instanceof Error ? err.message : String(err)),
           retryable: (err as CLIFailure)?.retryable ?? false,
         };
-        proposal.state = isOutcomeUnknown(failure) ? "uncertain" : "rejected";
+        const keepsPriorUncertainty =
+          sameMutationAsUnresolved &&
+          (failure.code === "permission-denied" || failure.code === "prerequisite");
+        proposal.state =
+          isOutcomeUnknown(failure) || keepsPriorUncertainty ? "uncertain" : "rejected";
         proposal.failure = failure;
         proposal.updatedAt = Math.floor(Date.now() / 1000);
         this.store.saveProposal(proposal);

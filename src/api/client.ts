@@ -17,16 +17,23 @@ export class ApiError extends Error {
   public readonly code?: string;
   public readonly retryable?: boolean;
   public readonly proposal?: ProposalRecord;
+  public readonly snapshot?: ConnectionSnapshot;
 
   constructor(
     message: string,
-    opts?: { code?: string; retryable?: boolean; proposal?: ProposalRecord },
+    opts?: {
+      code?: string;
+      retryable?: boolean;
+      proposal?: ProposalRecord;
+      snapshot?: ConnectionSnapshot;
+    },
   ) {
     super(message);
     this.name = "ApiError";
     this.code = opts?.code;
     this.retryable = opts?.retryable;
     this.proposal = opts?.proposal;
+    this.snapshot = opts?.snapshot;
   }
 }
 
@@ -42,6 +49,7 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     ok?: boolean;
     error?: { code: string; message: string; retryable?: boolean };
     proposal?: ProposalRecord;
+    snapshot?: ConnectionSnapshot;
   };
   if (!res.ok) {
     const msg = data?.error?.message ?? `HTTP ${res.status}`;
@@ -49,6 +57,7 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       code: data?.error?.code,
       retryable: data?.error?.retryable,
       proposal: data?.proposal,
+      snapshot: data?.snapshot,
     });
   }
   return data;

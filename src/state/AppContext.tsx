@@ -497,6 +497,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         const apiErr = err instanceof ApiError ? err : undefined;
+        if (apiErr?.snapshot) {
+          setSnapshot(apiErr.snapshot);
+        }
         setNotice(msg);
         await refreshProposals();
         return {

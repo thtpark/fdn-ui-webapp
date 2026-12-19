@@ -333,4 +333,227 @@ out({ ok: false, error: { code: "invalid", message: "unhandled command " + rest.
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("keeps an uncertain taskCreate proposal unresolved across write-policy and auth denials until replayed", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-uncertain-policy-test-"));
+    const stateFile = path.join(tmpDir, "state.json");
+    const fakeCli = path.join(tmpDir, "policy-agent-cli");
+    const storeRoot = path.join(tmpDir, "store");
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({ mode: "manual", createCalls: 0, failNextCreateDenied: false, ops: {}, tasks: [] }),
+      "utf8",
+    );
+    const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+const statePath = ${JSON.stringify(stateFile)};
+function loadState() { return JSON.parse(fs.readFileSync(statePath, "utf8")); }
+function saveState(s) { fs.writeFileSync(statePath, JSON.stringify(s), "utf8"); }
+const args = process.argv.slice(2);
+let opId = "";
+const rest = [];
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  if (a === "--json" || a === "--non-interactive") continue;
+  if (a === "--timeout" || a === "--config" || a === "--expected-rev") { i++; continue; }
+  if (a === "--operation-id") { opId = args[++i]; continue; }
+  rest.push(a);
+}
+function out(obj, code = 0) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+  process.exit(code);
+}
+if (rest[0] === "--version") {
+  out({ ok: true, data: { version: "0.3.85", api_version: 2, schema_version: 2 }, operation_id: null, warnings: [] });
+}
+if (rest[0] === "help") {
+  out({ ok: true, data: { commands: ["task create", "task list", "status", "agent identity"] }, operation_id: null, warnings: [] });
+}
+if (rest[0] === "agent" && rest[1] === "identity") {
+  out({ ok: true, data: { instance_id: "inst_1", agent_id: "agent_11111111111111111111111111111111", device_id: "dev_1", generation: 1 }, operation_id: null, warnings: [] });
+}
+if (rest[0] === "status") {
+  const s = loadState();
+  out({ ok: true, data: { agent: { id: "agent_11111111111111111111111111111111", name: "Founder", mode: s.mode, revision: 1, founder: true, active: true } }, operation_id: null, warnings: [] });
+}
+if (rest[0] === "observe") {
+  process.stdout.write(JSON.stringify({ protocol: 1, type: "ready", data: { api_version: 2, schema_version: 2 } }) + "\\n");
+  let buf = "";
+  process.stdin.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    let nl = buf.indexOf("\\n");
+    while (nl >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (line) {
+        const req = JSON.parse(line);
+        const s = loadState();
+        let data = {};
+        if (req.op === "get") {
+          const q = req.query || {};
+          if (q.kind === "version") data = { version: "0.3.85", api_version: 2, schema_version: 2 };
+          else if (q.kind === "help") data = { commands: ["task create", "task list", "status", "agent identity"] };
+          else if (q.kind === "identity") data = { instance_id: "inst_1", agent_id: "agent_11111111111111111111111111111111", device_id: "dev_1", generation: 1 };
+          else if (q.kind === "status") data = { agent: { id: "agent_11111111111111111111111111111111", name: "Founder", mode: s.mode, revision: 1, founder: true, active: true } };
+          else if (q.kind === "tasks") data = { items: s.tasks };
+        }
+        process.stdout.write(JSON.stringify({ protocol: 1, type: "result", id: req.id, data }) + "\\n");
+      }
+      nl = buf.indexOf("\\n");
+    }
+  });
+  return;
+}
+if (rest[0] === "task" && rest[1] === "create") {
+  let raw = "";
+  process.stdin.on("data", (c) => (raw += c.toString("utf8")));
+  process.stdin.on("end", () => {
+    const body = JSON.parse(raw || "{}");
+    const s = loadState();
+    s.createCalls += 1;
+    if (s.failNextCreateDenied) {
+      s.failNextCreateDenied = false;
+      saveState(s);
+      out({ ok: false, error: { code: "permission-denied", message: "actor auth temporarily denied", retryable: false }, operation_id: opId, warnings: [] }, 4);
+    }
+    const fp = JSON.stringify(body);
+    let task;
+    if (s.ops[opId]) {
+      task = s.ops[opId].task;
+    } else {
+      task = {
+        id: "task_" + String(s.tasks.length + 1).padStart(32, "0"),
+        project_id: body.project_id,
+        title: body.title,
+        description: body.description || "",
+        acceptance_criteria: body.acceptance_criteria || "",
+        priority: body.priority || 2,
+        status: "draft",
+        assignee_id: "",
+        revision: 1,
+      };
+      s.tasks.push(task);
+      s.ops[opId] = { fp, task };
+    }
+    saveState(s);
+    if (s.createCalls === 1) {
+      out({ ok: false, error: { code: "unavailable", message: "timed out after server commit", retryable: true }, operation_id: opId, warnings: [] }, 7);
+    }
+    out({ ok: true, data: task, operation_id: opId, warnings: [] });
+  });
+  return;
+}
+out({ ok: false, error: { code: "invalid", message: "unhandled " + rest.join(" "), retryable: false }, operation_id: null, warnings: [] }, 2);
+`;
+    fs.writeFileSync(fakeCli, script, { mode: 0o755 });
+    const liveServer = new FoundationLocalServer({ port: 0, storeRoot });
+    try {
+      const bound = await liveServer.start();
+      const postLive = async <T>(p: string, b: unknown) => {
+        const r = await fetch(`${bound.url}${p}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(b),
+        });
+        return { status: r.status, data: (await r.json()) as T };
+      };
+      const getLive = async <T>(p: string) => {
+        const r = await fetch(`${bound.url}${p}`);
+        return { status: r.status, data: (await r.json()) as T };
+      };
+
+      const conn = await postLive<{ ok: boolean }>("/api/connect", {
+        preview: false,
+        settings: { executable: fakeCli, configuration: "" },
+      });
+      expect(conn.status).toBe(200);
+
+      const opId = "ui_uncertain_policy_01";
+      const mutation = {
+        kind: "taskCreate",
+        body: {
+          project_id: "project_44444444444444444444444444444444",
+          title: "Uncertain commit then policy denial",
+          description: "Preserve proposal state across denials.",
+          acceptance_criteria: "Single task after replay.",
+          priority: 2,
+        },
+      };
+
+      // 1. Committed on server, response timed out -> uncertain
+      const attempt1 = await postLive<{
+        ok: boolean;
+        error: { code: string };
+        proposal: { id: string; state: string };
+        snapshot: { unresolvedCount: number };
+      }>("/api/mutate", { mutation, operationId: opId });
+      expect(attempt1.status).toBe(400);
+      expect(attempt1.data.error.code).toBe("unavailable");
+      expect(attempt1.data.proposal.state).toBe("uncertain");
+      expect(attempt1.data.snapshot.unresolvedCount).toBe(1);
+
+      // 2. Switch actor to AI mode -> write policy denies retry without losing uncertain proposal
+      const st1 = JSON.parse(fs.readFileSync(stateFile, "utf8")) as Record<string, unknown>;
+      st1.mode = "ai";
+      fs.writeFileSync(stateFile, JSON.stringify(st1), "utf8");
+
+      const attempt2 = await postLive<{
+        ok: boolean;
+        error: { code: string };
+        proposal?: { id: string; state: string };
+        snapshot?: { unresolvedCount: number; actor?: { mode: string } };
+      }>("/api/mutate", { mutation, operationId: opId });
+      expect(attempt2.status).toBe(403);
+      expect(attempt2.data.error.code).toBe("permission-denied");
+      expect(attempt2.data.proposal?.id).toBe(opId);
+      expect(attempt2.data.proposal?.state).toBe("uncertain");
+      expect(attempt2.data.snapshot?.unresolvedCount).toBe(1);
+      expect(attempt2.data.snapshot?.actor?.mode).toBe("ai");
+
+      // 3. Switch back to manual mode, simulate CLI permission-denied -> proposal remains uncertain
+      const st2 = JSON.parse(fs.readFileSync(stateFile, "utf8")) as Record<string, unknown>;
+      st2.mode = "manual";
+      st2.failNextCreateDenied = true;
+      fs.writeFileSync(stateFile, JSON.stringify(st2), "utf8");
+
+      const attempt3 = await postLive<{
+        ok: boolean;
+        error: { code: string };
+        proposal: { id: string; state: string };
+        snapshot: { unresolvedCount: number };
+      }>("/api/mutate", { mutation, operationId: opId });
+      expect(attempt3.status).toBe(400);
+      expect(attempt3.data.error.code).toBe("permission-denied");
+      expect(attempt3.data.proposal.id).toBe(opId);
+      expect(attempt3.data.proposal.state).toBe("uncertain");
+      expect(attempt3.data.snapshot.unresolvedCount).toBe(1);
+
+      const propsBeforeReplay = await getLive<{
+        ok: boolean;
+        items: Array<{ id: string; state: string }>;
+      }>("/api/proposals");
+      expect(propsBeforeReplay.data.items.find((p) => p.id === opId)?.state).toBe("uncertain");
+
+      // 4. Final replay with same operationId succeeds with zero duplicates
+      const attempt4 = await postLive<{
+        ok: boolean;
+        proposal: { id: string; state: string };
+        response: { data: { id: string; title: string } };
+        snapshot: { unresolvedCount: number };
+      }>("/api/mutate", { mutation, operationId: opId });
+      expect(attempt4.status).toBe(200);
+      expect(attempt4.data.proposal.state).toBe("accepted");
+      expect(attempt4.data.snapshot.unresolvedCount).toBe(0);
+      expect(attempt4.data.response.data.title).toBe("Uncertain commit then policy denial");
+
+      const listed = await postLive<{
+        ok: boolean;
+        response: { data: { items: Array<{ id: string }> } };
+      }>("/api/query", { kind: "tasks", limit: 200 });
+      expect(listed.data.response.data.items).toHaveLength(1);
+    } finally {
+      await liveServer.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

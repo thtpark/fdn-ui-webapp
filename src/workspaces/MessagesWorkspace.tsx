@@ -56,6 +56,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     setRoomFilter,
     selectedRoomId,
     setSelectedRoomId,
+    roomNavigation,
     getResource,
     loadResource,
     executeMutation,
@@ -80,6 +81,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   const [showAlerts, setShowAlerts] = useState(true);
   const [showInbox, setShowInbox] = useState(true);
   const [selectedInboxMessageId, setSelectedInboxMessageId] = useState<string | undefined>(undefined);
+  const [loadedRoomNavSeq, setLoadedRoomNavSeq] = useState(0);
 
   // New conversation modal fields
   const [newRoomKind, setNewRoomKind] = useState<"direct" | "group" | "project">("direct");
@@ -112,11 +114,20 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     setShowingAssistant(initialAssistant);
     if (initialAssistant) {
       setSelectedInboxMessageId(undefined);
+      setSelectedRoomId(undefined);
     }
-  }, [initialAssistant]);
+  }, [initialAssistant, setSelectedRoomId]);
+
+  useEffect(() => {
+    if (roomNavigation?.roomId) {
+      setShowingAssistant(false);
+      setSelectedInboxMessageId(undefined);
+    }
+  }, [roomNavigation?.roomId, roomNavigation?.seq]);
 
   useEffect(() => {
     setSelectedInboxMessageId(undefined);
+    setLoadedRoomNavSeq(0);
     setReplyTo(null);
     setQueuedAttachments([]);
     setComposerText("");
@@ -217,11 +228,11 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     });
   }, [rooms, roomFilter, search, resolveEntityLabel]);
 
-  useEffect(() => {
-    if (!showingAssistant && !selectedInboxMessageId && !selectedRoomId && filteredRooms.length > 0) {
-      setSelectedRoomId(asString(filteredRooms[0].id));
-    }
-  }, [showingAssistant, selectedInboxMessageId, selectedRoomId, filteredRooms, setSelectedRoomId]);
+  const isIntentionallyOpenedRoom =
+    Boolean(selectedRoomId) &&
+    roomNavigation?.roomId === selectedRoomId &&
+    !showingAssistant &&
+    !selectedInboxMessageId;
 
   const roomsState = getResource({ kind: "rooms" });
   const singleRoomState = selectedRoomId ? getResource({ kind: "room", id: selectedRoomId }) : undefined;
@@ -237,11 +248,28 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   }, [rooms, selectedRoomId, singleRoomState?.value, singleRoomState?.loadedAt, roomsState.loadedAt]);
 
   useEffect(() => {
-    if (selectedRoomId && !showingAssistant && !selectedInboxMessageId) {
-      void loadResource({ kind: "room", id: selectedRoomId });
-      void loadResource({ kind: "roomMessages", id: selectedRoomId });
+    if (!snapshot.connected || !isIntentionallyOpenedRoom || !selectedRoomId || !roomNavigation) {
+      return;
     }
-  }, [selectedRoomId, showingAssistant, selectedInboxMessageId, loadResource]);
+    const navSeq = roomNavigation.seq;
+    let cancelled = false;
+    void loadResource({ kind: "room", id: selectedRoomId });
+    void loadResource({ kind: "roomMessages", id: selectedRoomId }).then((state) => {
+      if (!cancelled && !state.failure && state.loadedAt) {
+        setLoadedRoomNavSeq(navSeq);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    snapshot.connected,
+    isIntentionallyOpenedRoom,
+    selectedRoomId,
+    roomNavigation?.roomId,
+    roomNavigation?.seq,
+    loadResource,
+  ]);
 
   const roomMessagesState = selectedRoomId
     ? getResource({ kind: "roomMessages", id: selectedRoomId })
@@ -261,16 +289,19 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     });
   }, [selectedRoomId, roomMessagesState?.value]);
 
-  // Automatically acknowledge unread messages once displayed in the currently open room
+  // Only acknowledge unread messages after intentional room navigation and a fresh message load
   useEffect(() => {
     const actorId = snapshot.actor?.id;
     if (
       !snapshot.connected ||
       !actorId ||
       !selectedRoomId ||
-      selectedInboxMessageId ||
-      showingAssistant ||
+      !isIntentionallyOpenedRoom ||
+      !roomNavigation ||
+      loadedRoomNavSeq !== roomNavigation.seq ||
       !tabVisible ||
+      roomMessagesState?.loading ||
+      roomMessagesState?.failure ||
       !roomMessagesState?.loadedAt
     ) {
       return;
@@ -300,9 +331,12 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     snapshot.connected,
     snapshot.actor?.id,
     selectedRoomId,
-    selectedInboxMessageId,
-    showingAssistant,
+    isIntentionallyOpenedRoom,
+    roomNavigation,
+    loadedRoomNavSeq,
     tabVisible,
+    roomMessagesState?.loading,
+    roomMessagesState?.failure,
     roomMessagesState?.loadedAt,
     roomMessages,
     activeRoom?.unread_count,
@@ -310,7 +344,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   ]);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
+    endRef.current?.scrollIntoView?.({ behavior: "smooth" });
   }, [roomMessages.length, selectedRoomId]);
 
   const activeRoomMembers = useMemo(
@@ -483,6 +517,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
               className={`list-row ${showingAssistant ? "active" : ""}`}
               style={{ border: "1px solid var(--border)", marginBottom: 6 }}
               onClick={() => {
+                setSelectedRoomId(undefined);
                 setSelectedInboxMessageId(undefined);
                 setShowingAssistant(true);
               }}
@@ -601,6 +636,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
                             className="btn btn-sm"
                             onClick={() => {
                               setShowingAssistant(false);
+                              setSelectedRoomId(undefined);
                               setSelectedInboxMessageId(alertId);
                             }}
                           >
@@ -674,6 +710,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
                         style={{ border: "1px solid var(--border)" }}
                         onClick={() => {
                           setShowingAssistant(false);
+                          setSelectedRoomId(undefined);
                           setSelectedInboxMessageId(msgId);
                         }}
                       >
@@ -726,7 +763,8 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
                 <button
                   key={id}
                   type="button"
-                  className={`list-row ${!showingAssistant && !selectedInboxMessageId && selectedRoomId === id ? "active" : ""}`}
+                  data-testid={`room-row-${id}`}
+                  className={`list-row ${isIntentionallyOpenedRoom && selectedRoomId === id ? "active" : ""}`}
                   onClick={() => {
                     setShowingAssistant(false);
                     setSelectedInboxMessageId(undefined);
@@ -919,7 +957,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
             </div>
           );
         })()
-      ) : activeRoom ? (
+      ) : isIntentionallyOpenedRoom && activeRoom ? (
         <div className="split-detail">
           {/* Room Header */}
           <div
@@ -989,7 +1027,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
           </div>
 
           {/* Messages Timeline */}
-          <div className="chat-timeline">
+          <div className="chat-timeline" data-testid="room-timeline">
             {roomMessages.map((msg) => {
               const mid = asString(msg.id) ?? "";
               const senderId = asString(msg.sender_id) ?? "";

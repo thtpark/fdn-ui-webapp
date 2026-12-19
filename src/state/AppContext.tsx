@@ -80,6 +80,7 @@ export interface AppContextValue {
   setSelectedTaskId: (id: string | undefined) => void;
   selectedRoomId: string | undefined;
   setSelectedRoomId: (id: string | undefined) => void;
+  roomNavigation: { roomId: string; seq: number } | null;
   selectedChatId: string | undefined;
   setSelectedChatId: (id: string | undefined) => void;
   selectedAgentId: string | undefined;
@@ -208,7 +209,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [section, setSection] = useState<WorkspaceSection>("connection");
   const [history, setHistory] = useState<WorkspaceRoute[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | undefined>();
-  const [selectedRoomId, setSelectedRoomId] = useState<string | undefined>();
+  const [selectedRoomId, setSelectedRoomIdState] = useState<string | undefined>();
+  const [roomNavigation, setRoomNavigation] = useState<{ roomId: string; seq: number } | null>(null);
+  const roomNavSeqRef = useRef(0);
+  const setSelectedRoomId = useCallback((id: string | undefined) => {
+    const trimmed = id?.trim() || undefined;
+    setSelectedRoomIdState(trimmed);
+    if (trimmed) {
+      roomNavSeqRef.current += 1;
+      setRoomNavigation({ roomId: trimmed, seq: roomNavSeqRef.current });
+    } else {
+      setRoomNavigation(null);
+    }
+  }, []);
   const [selectedChatId, setSelectedChatId] = useState<string | undefined>();
   const [selectedAgentId, setSelectedAgentId] = useState<string | undefined>();
   const [selectedProjectId, setSelectedProjectId] = useState<string | undefined>();
@@ -244,7 +257,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     setSnapshot(next);
     return changed;
-  }, []);
+  }, [setSelectedRoomId]);
 
   // Founder Chat
   const [chatProviders, setChatProviders] = useState<ChatProviderOption[]>([]);
@@ -277,7 +290,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setHistory((prev) => [...prev.slice(-30), currentRouteRef.current]);
     setSection(nextSection);
     if (opts?.taskId !== undefined) setSelectedTaskId(opts.taskId);
-    if (opts?.roomId !== undefined) setSelectedRoomId(opts.roomId);
+    if (opts?.roomId !== undefined) {
+      setSelectedRoomId(opts.roomId);
+    } else {
+      setSelectedRoomId(undefined);
+    }
     if (opts?.chatId !== undefined) setSelectedChatId(opts.chatId);
     if (opts?.agentId !== undefined) setSelectedAgentId(opts.agentId);
     if (opts?.projectId !== undefined) setSelectedProjectId(opts.projectId);
@@ -286,7 +303,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (opts?.roomFilter !== undefined) setRoomFilter(opts.roomFilter);
     if (opts?.usageAgentId !== undefined) setUsageAgentId(opts.usageAgentId);
     if (opts?.diagnosticsAgentId !== undefined) setDiagnosticsAgentId(opts.diagnosticsAgentId);
-  }, []);
+  }, [setSelectedRoomId]);
 
   const goBack = useCallback(() => {
     setHistory((prev) => {
@@ -294,7 +311,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const last = prev[prev.length - 1];
       setSection(last.section);
       setSelectedTaskId(last.taskId);
-      setSelectedRoomId(last.roomId);
+      setSelectedRoomId(last.section === "messages" ? last.roomId : undefined);
       setSelectedChatId(last.chatId);
       setSelectedAgentId(last.agentId);
       setSelectedProjectId(last.projectId);
@@ -306,7 +323,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (last.referenceId) setSelectedReference(parseEntityId(last.referenceId));
       return prev.slice(0, -1);
     });
-  }, []);
+  }, [setSelectedRoomId]);
 
   const getResource = useCallback(
     (q: ReadQuery): ResourceState => resources[queryKey(q)] ?? EMPTY_RESOURCE,
@@ -488,7 +505,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setConnecting(false);
       }
     },
-    [applyConnectionSnapshot, refreshCore],
+    [applyConnectionSnapshot, refreshCore, setSelectedRoomId],
   );
 
   const disconnect = useCallback(async () => {
@@ -502,7 +519,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSelectedChatId(undefined);
     setSelectedReference(null);
     setSection("connection");
-  }, [applyConnectionSnapshot, writing]);
+  }, [applyConnectionSnapshot, setSelectedRoomId, writing]);
 
   const executeMutation = useCallback(
     async (
@@ -892,6 +909,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSelectedTaskId,
     selectedRoomId,
     setSelectedRoomId,
+    roomNavigation,
     selectedChatId,
     setSelectedChatId,
     selectedAgentId,

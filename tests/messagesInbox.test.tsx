@@ -66,8 +66,10 @@ class MockWebSocket {
 interface HarnessOptions {
   initialSnapshot: ConnectionSnapshot;
   handleInboxQuery: (snapshot: ConnectionSnapshot, query: ReadQuery) => Promise<Response> | Response;
-  rooms?: JSONObject[];
+  rooms?: JSONObject[] | ((snapshot: ConnectionSnapshot) => JSONObject[]);
+  roomMessagesByRoomId?: Record<string, JSONObject[]> | ((snapshot: ConnectionSnapshot, roomId: string) => JSONObject[]);
   agents?: JSONObject[];
+  onMutate?: (body: unknown, snapshot: ConnectionSnapshot) => void;
 }
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -110,6 +112,7 @@ function setupHarness(opts: HarnessOptions) {
     }
     if (url === "/api/mutate") {
       mutationCalls.push({ url, body });
+      opts.onMutate?.(body, currentSnapshot);
       return jsonResponse({ ok: true, proposal: { id: "ui_unexpected", state: "accepted" }, snapshot: currentSnapshot });
     }
     if (url === "/api/query") {
@@ -122,7 +125,22 @@ function setupHarness(opts: HarnessOptions) {
         return jsonResponse({ ok: true, response: { data: { items: opts.agents ?? AGENTS }, warnings: [] } });
       }
       if (query.kind === "rooms") {
-        return jsonResponse({ ok: true, response: { data: { items: opts.rooms ?? [] }, warnings: [] } });
+        const roomItems =
+          typeof opts.rooms === "function" ? opts.rooms(currentSnapshot) : (opts.rooms ?? []);
+        return jsonResponse({ ok: true, response: { data: { items: roomItems }, warnings: [] } });
+      }
+      if (query.kind === "room" && query.id) {
+        const roomItems =
+          typeof opts.rooms === "function" ? opts.rooms(currentSnapshot) : (opts.rooms ?? []);
+        const found = roomItems.find((r) => r.id === query.id) ?? { id: query.id };
+        return jsonResponse({ ok: true, response: { data: found, warnings: [] } });
+      }
+      if (query.kind === "roomMessages" && query.id) {
+        const messages =
+          typeof opts.roomMessagesByRoomId === "function"
+            ? opts.roomMessagesByRoomId(currentSnapshot, query.id)
+            : (opts.roomMessagesByRoomId?.[query.id] ?? []);
+        return jsonResponse({ ok: true, response: { data: { items: messages, next_cursor: null }, warnings: [] } });
       }
       const emptyData: JSONValue =
         query.kind === "taskSummary" || query.kind === "work"
@@ -285,6 +303,293 @@ describe("MessagesWorkspace inbox separation, error states, refresh, account iso
 
     // Zero mutations fired during load or passive viewing of ordinary messages, requests, or alerts
     expect(harness.mutationCalls).toHaveLength(0);
+  });
+
+  it("keeps unrelated unread rooms unread during passive inbox entry, refresh, and detail viewing, and acknowledges reads only after intentional room navigation", async () => {
+    const founderSnap = makeSnapshot({ id: FOUNDER_ID, name: "SimFounder", founder: true });
+    let roomUnreadCount = 1;
+    let roomMessages: JSONObject[] = [
+      {
+        id: "rmsg_unread_01",
+        room_id: "room_unread_01",
+        sender_id: WORKER_ID,
+        origin: "ai",
+        body: "Incoming unread room update from SimWorker.",
+        read_by: [],
+        created_at: 1797600450,
+      },
+    ];
+    let inboxItems: JSONObject[] = [
+      {
+        id: "message_mix_01",
+        sender_id: WORKER_ID,
+        recipient_id: FOUNDER_ID,
+        kind: "direct",
+        origin: "ai",
+        state: "pending",
+        urgent: false,
+        body: "Mixed fixture ordinary message #1.",
+        created_at: 1797600100,
+      },
+      {
+        id: "message_mix_02",
+        sender_id: DELEGATE_ID,
+        recipient_id: FOUNDER_ID,
+        kind: "request",
+        origin: "human",
+        state: "pending",
+        urgent: false,
+        body: "Mixed fixture operational request #2.",
+        request: {
+          action: { kind: "work", project_id: "project_mvp", task_id: "task_100" },
+          state: "pending",
+        },
+        created_at: 1797600200,
+      },
+      {
+        id: "message_mix_03",
+        sender_id: WORKER_ID,
+        recipient_id: FOUNDER_ID,
+        kind: "direct",
+        origin: "service",
+        state: "pending",
+        urgent: false,
+        body: "Mixed fixture ordinary message #3.",
+        created_at: 1797600300,
+      },
+      {
+        id: "message_help_mix_01",
+        sender_id: WORKER_ID,
+        recipient_id: FOUNDER_ID,
+        kind: "session",
+        origin: "service",
+        urgent: true,
+        state: "pending",
+        body: "Mixed fixture protected help alert.",
+        help: {
+          mode: "tmux",
+          purpose: "authentication",
+          provider: "codex",
+        },
+        created_at: 1797600400,
+      },
+    ];
+
+    const harness = setupHarness({
+      initialSnapshot: founderSnap,
+      rooms: () => [
+        {
+          id: "room_unread_01",
+          kind: "direct",
+          name: "Worker Direct Room",
+          member_ids: [FOUNDER_ID, WORKER_ID],
+          unread_count: roomUnreadCount,
+          last_message_preview: "Incoming unread room update from SimWorker.",
+          last_message_at: 1797600450,
+        },
+      ],
+      roomMessagesByRoomId: (_snap, roomId) => (roomId === "room_unread_01" ? roomMessages : []),
+      handleInboxQuery: () =>
+        jsonResponse({ ok: true, response: { data: { items: inboxItems, next_cursor: null }, warnings: [] } }),
+      onMutate: (body, snap) => {
+        const mutation = (body as { mutation?: { kind?: string; target?: string } })?.mutation;
+        if (mutation?.kind === "roomRead" && mutation.target === "room_unread_01") {
+          roomUnreadCount = 0;
+          const actorId = snap.actor?.id;
+          if (actorId) {
+            roomMessages = roomMessages.map((msg) => ({
+              ...msg,
+              read_by: [actorId],
+            }));
+          }
+        }
+      },
+    });
+
+    render(<App />);
+    await openMessagesWorkspace();
+
+    const alertsSection = screen.getByTestId("inbox-alerts-section");
+    const messagesSection = screen.getByTestId("inbox-messages-section");
+    const roomsSection = screen.getByTestId("rooms-section");
+
+    // 1. Passive entry: inbox items and unread room render without selecting or acknowledging the room
+    await waitFor(() => {
+      expect(within(alertsSection).getByText(/Protected alerts & handoffs \(1\)/)).toBeInTheDocument();
+      expect(within(messagesSection).getByText(/Inbox messages \(3\)/)).toBeInTheDocument();
+      expect(within(roomsSection).getByTestId("room-row-room_unread_01")).toBeInTheDocument();
+    });
+    expect(within(roomsSection).getByText("1")).toBeInTheDocument();
+    expect(screen.getByText("Select an inbox message, alert, or room to view.")).toBeInTheDocument();
+    expect(screen.queryByTestId("room-timeline")).not.toBeInTheDocument();
+    expect(harness.mutationCalls).toHaveLength(0);
+
+    // 2. Refresh (both Refresh inbox and topbar Refresh) and filter changes while passively on Messages: unread room remains untouched
+    inboxItems = [
+      ...inboxItems,
+      {
+        id: "message_mix_04",
+        sender_id: DELEGATE_ID,
+        recipient_id: FOUNDER_ID,
+        kind: "direct",
+        origin: "human",
+        state: "pending",
+        body: "Mixed fixture ordinary message #4 after refresh.",
+        created_at: 1797600500,
+      },
+    ];
+    fireEvent.click(screen.getByRole("button", { name: "Refresh inbox" }));
+    await waitFor(() => {
+      expect(within(messagesSection).getByText(/Inbox messages \(4\)/)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    fireEvent.click(screen.getByRole("button", { name: "Direct" }));
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    expect(within(roomsSection).getByText("1")).toBeInTheDocument();
+    expect(screen.queryByTestId("room-timeline")).not.toBeInTheDocument();
+    expect(harness.mutationCalls).toHaveLength(0);
+
+    // 3. Passive inbox detail viewing (ordinary message, request, alert, refresh while open, and close)
+    fireEvent.click(within(messagesSection).getByTestId("inbox-message-message_mix_02"));
+    const detailPane = await screen.findByTestId("inbox-detail-pane");
+    expect(within(detailPane).getByText("Operational request")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh inbox" }));
+    fireEvent.click(within(alertsSection).getByRole("button", { name: "View alert" }));
+    expect(
+      within(await screen.findByTestId("inbox-detail-pane")).getByText("Mixed fixture protected help alert."),
+    ).toBeInTheDocument();
+    fireEvent.click(within(screen.getByTestId("inbox-detail-pane")).getByRole("button", { name: /Close/i }));
+    expect(screen.getByText("Select an inbox message, alert, or room to view.")).toBeInTheDocument();
+    expect(screen.queryByTestId("room-timeline")).not.toBeInTheDocument();
+    expect(within(roomsSection).getByText("1")).toBeInTheDocument();
+    expect(harness.mutationCalls).toHaveLength(0);
+
+    // 4. Intentional room navigation: clicking the unread room opens it and acknowledges read once
+    fireEvent.click(within(roomsSection).getByTestId("room-row-room_unread_01"));
+    const timeline = await screen.findByTestId("room-timeline");
+    expect(within(timeline).getByText("Incoming unread room update from SimWorker.")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(harness.mutationCalls).toHaveLength(1);
+    });
+    expect(harness.mutationCalls[0]?.body).toMatchObject({
+      mutation: {
+        kind: "roomRead",
+        target: "room_unread_01",
+        body: { up_to_message_id: "rmsg_unread_01" },
+      },
+    });
+    await waitFor(() => {
+      expect(within(roomsSection).queryByText("1")).not.toBeInTheDocument();
+    });
+
+    // 5. Navigating away and returning passively to Messages after a new unread message must not mark it read
+    fireEvent.click(screen.getByTestId("sidebar-tasks"));
+    roomUnreadCount = 1;
+    roomMessages = [
+      ...roomMessages,
+      {
+        id: "rmsg_unread_02",
+        room_id: "room_unread_01",
+        sender_id: WORKER_ID,
+        origin: "ai",
+        body: "Second unread room update while user was on Tasks.",
+        read_by: [],
+        created_at: 1797600600,
+      },
+    ];
+    await openMessagesWorkspace();
+    await waitFor(() => {
+      expect(within(screen.getByTestId("rooms-section")).getByText("1")).toBeInTheDocument();
+    });
+    expect(screen.getByText("Select an inbox message, alert, or room to view.")).toBeInTheDocument();
+    expect(harness.mutationCalls).toHaveLength(1);
+  });
+
+  it("acknowledges room reads when intentionally navigating to a room via an entity link inside an inbox message", async () => {
+    const founderSnap = makeSnapshot({ id: FOUNDER_ID, name: "SimFounder", founder: true });
+    const targetRoomId = "room_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let roomUnreadCount = 1;
+    const roomMessages: JSONObject[] = [
+      {
+        id: "rmsg_linked_01",
+        room_id: targetRoomId,
+        sender_id: DELEGATE_ID,
+        origin: "human",
+        body: "Linked room message awaiting read.",
+        read_by: [],
+        created_at: 1797600700,
+      },
+    ];
+
+    const harness = setupHarness({
+      initialSnapshot: founderSnap,
+      rooms: () => [
+        {
+          id: targetRoomId,
+          kind: "group",
+          name: "Release Room",
+          member_ids: [FOUNDER_ID, DELEGATE_ID],
+          unread_count: roomUnreadCount,
+          last_message_preview: "Linked room message awaiting read.",
+          last_message_at: 1797600700,
+        },
+      ],
+      roomMessagesByRoomId: (_snap, roomId) => (roomId === targetRoomId ? roomMessages : []),
+      handleInboxQuery: () =>
+        jsonResponse({
+          ok: true,
+          response: {
+            data: {
+              items: [
+                {
+                  id: "message_with_room_ref",
+                  sender_id: DELEGATE_ID,
+                  recipient_id: FOUNDER_ID,
+                  kind: "direct",
+                  origin: "human",
+                  state: "pending",
+                  body: `Please check @${targetRoomId} when ready.`,
+                  created_at: 1797600710,
+                },
+              ],
+              next_cursor: null,
+            },
+            warnings: [],
+          },
+        }),
+      onMutate: (body) => {
+        const mutation = (body as { mutation?: { kind?: string; target?: string } })?.mutation;
+        if (mutation?.kind === "roomRead" && mutation.target === targetRoomId) {
+          roomUnreadCount = 0;
+        }
+      },
+    });
+
+    render(<App />);
+    await openMessagesWorkspace();
+
+    // Passive entry and passive inbox detail view do not acknowledge the unread room
+    const msgRow = await screen.findByTestId("inbox-message-message_with_room_ref");
+    fireEvent.click(msgRow);
+    const detailPane = await screen.findByTestId("inbox-detail-pane");
+    expect(harness.mutationCalls).toHaveLength(0);
+
+    // Intentionally clicking the @room_... entity link navigates into that room and acknowledges read
+    const roomLinkBtn = within(detailPane).getByRole("button", { name: new RegExp(targetRoomId) });
+    fireEvent.click(roomLinkBtn);
+
+    await waitFor(() => {
+      expect(harness.mutationCalls).toHaveLength(1);
+    });
+    expect(harness.mutationCalls[0]?.body).toMatchObject({
+      mutation: {
+        kind: "roomRead",
+        target: targetRoomId,
+        body: { up_to_message_id: "rmsg_linked_01" },
+      },
+    });
+    const timeline = await screen.findByTestId("room-timeline");
+    expect(within(timeline).getByText("Linked room message awaiting read.")).toBeInTheDocument();
   });
 
   it("supports preview help_scope alerts alongside ordinary from/to messages without mutations", async () => {
@@ -522,6 +827,33 @@ describe("MessagesWorkspace inbox separation, error states, refresh, account iso
 
     const harness = setupHarness({
       initialSnapshot: founderSnap,
+      rooms: (snap) =>
+        snap.actor?.id === WORKER_ID
+          ? [
+              {
+                id: "room_worker_unread",
+                kind: "direct",
+                name: "Founder Direct",
+                member_ids: [FOUNDER_ID, WORKER_ID],
+                unread_count: 1,
+                last_message_preview: "Unread room message on switched account.",
+                last_message_at: 1797603250,
+              },
+            ]
+          : [],
+      roomMessagesByRoomId: (snap, roomId) =>
+        snap.actor?.id === WORKER_ID && roomId === "room_worker_unread"
+          ? [
+              {
+                id: "rmsg_worker_unread_1",
+                room_id: "room_worker_unread",
+                sender_id: FOUNDER_ID,
+                body: "Unread room message on switched account.",
+                read_by: [],
+                created_at: 1797603250,
+              },
+            ]
+          : [],
       handleInboxQuery: (snap) => {
         if (snap.actor?.id === FOUNDER_ID) {
           const founderPayload = jsonResponse({

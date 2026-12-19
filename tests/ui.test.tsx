@@ -8,7 +8,11 @@ function createMockBackend() {
   const engine = new PreviewCLIEngine();
   const drafts = new Map<string, JSONValue>();
   const mutateCalls: Array<{ mutation: Mutation; operationId?: string; draftKey?: string }> = [];
+  const draftPutCalls: Array<{ key: string; value: JSONValue }> = [];
   let failNextMutateWithUncertainAfterApply = false;
+  let draftSaveFailure:
+    | { status: number; body?: unknown; invalidJson?: boolean }
+    | null = null;
 
   const snapshot = {
     connected: true,
@@ -69,6 +73,30 @@ function createMockBackend() {
         return jsonResponse(200, { ok: true, draft: drafts.get(key) ?? null });
       }
       if (method === "PUT") {
+        draftPutCalls.push({ key, value: parsedBody.value });
+        if (draftSaveFailure) {
+          const failure = draftSaveFailure;
+          if (failure.invalidJson) {
+            return {
+              ok: false,
+              status: failure.status,
+              json: async () => {
+                throw new SyntaxError("Unexpected token S in JSON");
+              },
+            };
+          }
+          return jsonResponse(
+            failure.status,
+            failure.body ?? {
+              ok: false,
+              error: {
+                code: "unavailable",
+                message: "Draft storage temporarily unavailable",
+                retryable: true,
+              },
+            },
+          );
+        }
         drafts.set(key, parsedBody.value);
         return jsonResponse(200, { ok: true });
       }
@@ -137,9 +165,15 @@ function createMockBackend() {
     engine,
     drafts,
     mutateCalls,
+    draftPutCalls,
     fetchMock,
     failNextMutateOnceAfterApply: () => {
       failNextMutateWithUncertainAfterApply = true;
+    },
+    setDraftSaveFailure: (
+      failure: { status: number; body?: unknown; invalidJson?: boolean } | null,
+    ) => {
+      draftSaveFailure = failure;
     },
   };
 }
@@ -442,5 +476,221 @@ describe("Foundation React UI", () => {
       (within(reopenedPanel).getByLabelText(/Non-secret reason/i) as HTMLInputElement).value,
     ).toBe(draftReason);
     expect(within(reopenedPanel).getByText("Current server note (Rev 3)")).toBeInTheDocument();
+  });
+
+  it("keeps the note editor open on failed draft storage after a revision conflict and restores edits after retry and reopen", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", class {
+      close() {}
+    });
+
+    await openSharedNotes();
+    fireEvent.click(screen.getByRole("button", { name: "Project" }));
+    const editBtn = await screen.findByRole("button", { name: "Edit notes" });
+    await waitFor(() => expect(editBtn).not.toBeDisabled());
+    fireEvent.click(editBtn);
+
+    const panel = (await screen.findByText(/Edit shared notes/i)).closest(".modal-panel") as HTMLElement;
+    expect(within(panel).getByText("Expected revision: 2")).toBeInTheDocument();
+
+    const newerServerContent = "## Newer Server Revision 3\n\nPreserved despite 503 draft failure.";
+    backend.engine.mutate(
+      {
+        kind: "noteSet",
+        revision: 2,
+        body: {
+          scope: "project",
+          target_id: PREVIEW_IDS.project,
+          content: newerServerContent,
+          reason: "External delegate saved revision 3",
+        },
+      },
+      "op_external_rev3_draft_fail",
+    );
+
+    const draftMarkdown = "## Unpublished Local Edits\n\nMust survive 503 draft write failures.";
+    const draftReason = "Save edits after conflict draft retry";
+    fireEvent.change(within(panel).getByLabelText("Markdown content"), {
+      target: { value: draftMarkdown },
+    });
+    fireEvent.change(within(panel).getByLabelText(/Non-secret reason/i), {
+      target: { value: draftReason },
+    });
+
+    // Fail draft writes with 503 during conflict handling
+    backend.setDraftSaveFailure({ status: 503 });
+    fireEvent.click(within(panel).getByRole("button", { name: "Publish" }));
+
+    const alertAfterConflict = await within(panel).findByRole("alert");
+    expect(alertAfterConflict).toHaveTextContent("notes revision changed");
+    expect(alertAfterConflict).toHaveTextContent("Draft storage temporarily unavailable");
+    expect(alertAfterConflict).toHaveTextContent(/saving your local draft failed/i);
+    expect(alertAfterConflict).not.toHaveTextContent(/draft is saved/i);
+    expect(within(panel).getByRole("button", { name: "Retry saving draft" })).toBeInTheDocument();
+    expect((within(panel).getByLabelText("Markdown content") as HTMLTextAreaElement).value).toBe(
+      draftMarkdown,
+    );
+    expect((within(panel).getByLabelText(/Non-secret reason/i) as HTMLInputElement).value).toBe(
+      draftReason,
+    );
+    expect(backend.drafts.size).toBe(0);
+
+    // Server note must stay intact at Rev 3
+    const serverNote = backend.engine.query({
+      kind: "note",
+      scope: "project",
+      id: PREVIEW_IDS.project,
+    }).data as { revision: number; content: string };
+    expect(serverNote.revision).toBe(3);
+    expect(serverNote.content).toBe(newerServerContent);
+
+    // Clicking "Keep draft & close" while draft storage still fails keeps editor open with edits intact
+    fireEvent.click(within(panel).getByRole("button", { name: /Keep draft & close/i }));
+    await waitFor(() => expect(backend.draftPutCalls.length).toBe(2));
+    expect(screen.getByText(/Edit shared notes/i)).toBeInTheDocument();
+    const alertAfterCloseAttempt = within(panel).getByRole("alert");
+    expect(alertAfterCloseAttempt).toHaveTextContent("Draft storage temporarily unavailable");
+    expect(alertAfterCloseAttempt).not.toHaveTextContent(/draft is saved/i);
+    expect((within(panel).getByLabelText("Markdown content") as HTMLTextAreaElement).value).toBe(
+      draftMarkdown,
+    );
+    expect((within(panel).getByLabelText(/Non-secret reason/i) as HTMLInputElement).value).toBe(
+      draftReason,
+    );
+    expect(backend.drafts.size).toBe(0);
+
+    // Clicking Cancel -> "Keep draft & close" inside the discard prompt also stays open on 503
+    fireEvent.click(within(panel).getByRole("button", { name: "Cancel" }));
+    const discardCard = (await within(panel).findByText("Discard unpublished changes?")).closest(
+      ".card",
+    ) as HTMLElement;
+    backend.setDraftSaveFailure({ status: 503, invalidJson: true });
+    fireEvent.click(within(discardCard).getByRole("button", { name: /Keep draft & close/i }));
+    await waitFor(() => expect(backend.draftPutCalls.length).toBe(3));
+    expect(screen.getByText(/Edit shared notes/i)).toBeInTheDocument();
+    expect(within(panel).getByRole("alert")).toHaveTextContent("HTTP 503");
+    expect((within(panel).getByLabelText("Markdown content") as HTMLTextAreaElement).value).toBe(
+      draftMarkdown,
+    );
+    expect((within(panel).getByLabelText(/Non-secret reason/i) as HTMLInputElement).value).toBe(
+      draftReason,
+    );
+    expect(backend.drafts.size).toBe(0);
+
+    // Draft storage recovers -> retrying via "Keep draft & close" saves and closes cleanly
+    backend.setDraftSaveFailure(null);
+    fireEvent.click(within(panel).getByRole("button", { name: /Keep draft & close/i }));
+    await waitFor(() => expect(screen.queryByText(/Edit shared notes/i)).not.toBeInTheDocument());
+    expect(backend.drafts.size).toBe(1);
+    expect(await screen.findByText("Rev 3")).toBeInTheDocument();
+    expect(screen.getByText(/Preserved despite 503 draft failure\./)).toBeInTheDocument();
+
+    // Reopen -> exact Markdown and reason are restored on Expected revision 3
+    fireEvent.click(screen.getByRole("button", { name: "Edit notes" }));
+    const reopenedPanel = (await screen.findByText(/Edit shared notes/i)).closest(
+      ".modal-panel",
+    ) as HTMLElement;
+    expect(within(reopenedPanel).getByText("Expected revision: 3")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(reopenedPanel).getByText("Restored unpublished private draft for this identity."),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      (within(reopenedPanel).getByLabelText("Markdown content") as HTMLTextAreaElement).value,
+    ).toBe(draftMarkdown);
+    expect(
+      (within(reopenedPanel).getByLabelText(/Non-secret reason/i) as HTMLInputElement).value,
+    ).toBe(draftReason);
+    expect(within(reopenedPanel).getByText("Current server note (Rev 3)")).toBeInTheDocument();
+
+    // Publishing the restored draft succeeds against Rev 3 and advances to Rev 4
+    fireEvent.click(within(reopenedPanel).getByRole("button", { name: "Publish" }));
+    await waitFor(() => expect(screen.queryByText(/Edit shared notes/i)).not.toBeInTheDocument());
+    const finalNote = backend.engine.query({
+      kind: "note",
+      scope: "project",
+      id: PREVIEW_IDS.project,
+    }).data as { revision: number; content: string };
+    expect(finalNote.revision).toBe(4);
+    expect(finalNote.content).toBe(draftMarkdown);
+    expect(backend.drafts.size).toBe(0);
+  });
+
+  it("allows in-place retry via Retry saving draft after conflict storage failure", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", class {
+      close() {}
+    });
+
+    await openSharedNotes();
+    fireEvent.click(screen.getByRole("button", { name: "Project" }));
+    const editBtn = await screen.findByRole("button", { name: "Edit notes" });
+    await waitFor(() => expect(editBtn).not.toBeDisabled());
+    fireEvent.click(editBtn);
+
+    const panel = (await screen.findByText(/Edit shared notes/i)).closest(".modal-panel") as HTMLElement;
+
+    backend.engine.mutate(
+      {
+        kind: "noteSet",
+        revision: 2,
+        body: {
+          scope: "project",
+          target_id: PREVIEW_IDS.project,
+          content: "## Server Rev 3",
+          reason: "External update",
+        },
+      },
+      "op_external_rev3_inline_retry",
+    );
+
+    const draftMarkdown = "## Inline Retry Draft";
+    const draftReason = "Retry draft save in place";
+    fireEvent.change(within(panel).getByLabelText("Markdown content"), {
+      target: { value: draftMarkdown },
+    });
+    fireEvent.change(within(panel).getByLabelText(/Non-secret reason/i), {
+      target: { value: draftReason },
+    });
+
+    backend.setDraftSaveFailure({ status: 503 });
+    fireEvent.click(within(panel).getByRole("button", { name: "Publish" }));
+
+    const retryBtn = await within(panel).findByRole("button", { name: "Retry saving draft" });
+    expect(within(panel).getByRole("alert")).not.toHaveTextContent(/draft is saved/i);
+
+    // Recover draft storage and retry in place
+    backend.setDraftSaveFailure(null);
+    fireEvent.click(retryBtn);
+
+    await waitFor(() =>
+      expect(within(panel).getByText("Private draft saved locally.")).toBeInTheDocument(),
+    );
+    expect(within(panel).queryByRole("button", { name: "Retry saving draft" })).not.toBeInTheDocument();
+    expect(within(panel).getByRole("alert")).toHaveTextContent(/your draft is saved/i);
+    expect(backend.drafts.size).toBe(1);
+
+    // Close and reopen to confirm persisted draft
+    fireEvent.click(within(panel).getByRole("button", { name: /Keep draft & close/i }));
+    await waitFor(() => expect(screen.queryByText(/Edit shared notes/i)).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit notes" }));
+    const reopenedPanel = (await screen.findByText(/Edit shared notes/i)).closest(
+      ".modal-panel",
+    ) as HTMLElement;
+    await waitFor(() =>
+      expect(
+        within(reopenedPanel).getByText("Restored unpublished private draft for this identity."),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      (within(reopenedPanel).getByLabelText("Markdown content") as HTMLTextAreaElement).value,
+    ).toBe(draftMarkdown);
+    expect(
+      (within(reopenedPanel).getByLabelText(/Non-secret reason/i) as HTMLInputElement).value,
+    ).toBe(draftReason);
   });
 });

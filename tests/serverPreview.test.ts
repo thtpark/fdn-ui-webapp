@@ -229,4 +229,16 @@ describe("PreviewCLI & Localhost REST API", () => {
       "## Fieldwork Notes\n\nExact markdown with `code`.\n",
     );
   });
+
+  it("rejects invalid draft writes instead of reporting silent success", async () => {
+    const res = await fetch(`${baseUrl}/api/drafts`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: "   ", value: { body: "draft" } }),
+    });
+    const data = (await res.json()) as { ok: boolean; error?: { code?: string } };
+    expect(res.status).toBe(400);
+    expect(data.ok).toBe(false);
+    expect(data.error?.code).toBe("invalid");
+  });
 });

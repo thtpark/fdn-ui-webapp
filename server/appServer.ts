@@ -655,9 +655,27 @@ export class FoundationLocalServer {
 
     if (p === "/api/drafts" && method === "PUT") {
       const body = await readJsonBody<{ key: string; value: JSONValue }>(req);
-      if (this.binding && body.key) {
-        this.store.saveDraft(this.binding, body.key, body.value);
+      if (!this.binding) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "prerequisite",
+            message: "Connect to Foundation before saving a local draft.",
+            retryable: false,
+          },
+        });
       }
+      if (!body.key || !body.key.trim()) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "invalid",
+            message: "Draft key is required.",
+            retryable: false,
+          },
+        });
+      }
+      this.store.saveDraft(this.binding, body.key, body.value);
       return sendJson(res, 200, { ok: true });
     }
 

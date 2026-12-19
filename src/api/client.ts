@@ -11,22 +11,108 @@ import type {
   ProposalRecord,
   ReadQuery,
 } from "@shared/types";
+import { isOutcomeUnknown } from "@shared/types";
 import type { SavedTaskFilter } from "@shared/navigation";
 
-async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-  const data = (await res.json()) as T & { ok?: boolean; error?: { code: string; message: string } };
-  if (!res.ok) {
-    const msg = data?.error?.message ?? `HTTP ${res.status}`;
-    throw new Error(msg);
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly code: string;
+  public readonly retryable: boolean;
+  public readonly proposal?: ProposalRecord;
+  public readonly snapshot?: ConnectionSnapshot;
+  public readonly outcomeUnknown: boolean;
+
+  constructor(params: {
+    message: string;
+    status: number;
+    code: string;
+    retryable: boolean;
+    proposal?: ProposalRecord;
+    snapshot?: ConnectionSnapshot;
+    outcomeUnknown: boolean;
+  }) {
+    super(params.message);
+    this.name = "ApiError";
+    this.status = params.status;
+    this.code = params.code;
+    this.retryable = params.retryable;
+    this.proposal = params.proposal;
+    this.snapshot = params.snapshot;
+    this.outcomeUnknown = params.outcomeUnknown;
   }
-  return data;
+}
+
+async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new ApiError({
+      message: msg || "Network request failed before a response was received.",
+      status: 0,
+      code: "transport",
+      retryable: true,
+      outcomeUnknown: true,
+    });
+  }
+
+  let data:
+    | (T & {
+        ok?: boolean;
+        error?: { code?: string; message?: string; retryable?: boolean };
+        proposal?: ProposalRecord;
+        snapshot?: ConnectionSnapshot;
+      })
+    | undefined;
+  try {
+    data = (await res.json()) as typeof data;
+  } catch {
+    if (!res.ok) {
+      throw new ApiError({
+        message: `HTTP ${res.status}`,
+        status: res.status,
+        code: "unavailable",
+        retryable: res.status >= 500 || res.status === 408 || res.status === 429,
+        outcomeUnknown: true,
+      });
+    }
+    throw new ApiError({
+      message: "Received an invalid JSON response from the local Foundation bridge.",
+      status: res.status,
+      code: "incompatible",
+      retryable: false,
+      outcomeUnknown: true,
+    });
+  }
+
+  if (!res.ok) {
+    const code =
+      typeof data?.error?.code === "string" && data.error.code ? data.error.code : "unavailable";
+    const msg = data?.error?.message ?? `HTTP ${res.status}`;
+    const retryable = data?.error?.retryable === true;
+    const proposal = data?.proposal;
+    const outcomeUnknown =
+      proposal?.state === "uncertain" ||
+      proposal?.state === "sending" ||
+      isOutcomeUnknown({ code, message: msg, retryable });
+    throw new ApiError({
+      message: msg,
+      status: res.status,
+      code,
+      retryable,
+      proposal,
+      snapshot: data?.snapshot,
+      outcomeUnknown,
+    });
+  }
+  return data as T;
 }
 
 export const api = {

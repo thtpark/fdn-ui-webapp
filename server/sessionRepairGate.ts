@@ -35,6 +35,7 @@ export async function verifySessionRepairBeforeMutate(
     };
   }
 
+  const fetchedAtMs = Date.now();
   let diagResponse;
   try {
     diagResponse = await cli.query({ kind: "operation", id: inspectionID });
@@ -52,6 +53,7 @@ export async function verifySessionRepairBeforeMutate(
     mutation,
     actorId: actor.id,
     diagnosticOperation: diagResponse.data,
+    fetchedAtMs,
     nowMs: Date.now(),
   });
   if (!check.ok) {

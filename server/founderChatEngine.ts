@@ -14,6 +14,8 @@ import type {
 } from "../shared/types.js";
 import { asArray, asObject } from "../shared/types.js";
 import { classifyChatAction } from "../shared/chatCommandPolicy.js";
+import { describeRepairDispatchFailure } from "../shared/fenceRepair.js";
+import type { CLIFailure } from "../shared/types.js";
 import type { AgentCLIAdapter } from "./cliClient.js";
 import { verifySessionRepairBeforeMutate } from "./sessionRepairGate.js";
 
@@ -491,7 +493,29 @@ export class FounderChatService {
         mutationToSend = gate.sanitizedMutation;
       }
       const opId = `ui_${crypto.randomUUID()}`;
-      await cli.mutate(mutationToSend, opId);
+      try {
+        await cli.mutate(mutationToSend, opId);
+      } catch (err) {
+        if (mutationToSend.kind === "sessionRepair") {
+          const failure = err as Partial<CLIFailure> | undefined;
+          const presentation = describeRepairDispatchFailure({
+            error:
+              typeof failure?.message === "string"
+                ? failure.message
+                : err instanceof Error
+                  ? err.message
+                  : String(err),
+            errorCode: typeof failure?.code === "string" ? failure.code : undefined,
+            operationId: opId,
+          });
+          return {
+            ok: false,
+            operationId: opId,
+            summary: presentation.message,
+          };
+        }
+        throw err;
+      }
       return {
         ok: true,
         operationId: opId,

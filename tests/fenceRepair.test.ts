@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { buildMutationArguments } from "../shared/commands";
 import {
+  describeRepairDispatchFailure,
   describeRepairOperationOutcome,
   evaluateFenceRepairEvidence,
   validateSessionRepairAgainstDiagnostics,
@@ -519,6 +520,168 @@ describe("fenceRepair validation & fresh-diagnostic binding", () => {
     });
     expect(expiredBlocked.ok).toBe(false);
 
+    // Diagnostic missing server_observed_at is blocked even when local clock lags behind expires_at
+    const futureBase = Math.floor(Date.now() / 1000) + 7200;
+    const missingServerClock = makeRefreshedDiagnostic({
+      op: {
+        created_at: futureBase,
+        expires_at: futureBase + 900,
+        started_at: futureBase + 1,
+        finished_at: futureBase + 2,
+      },
+      result: { captured_at: futureBase + 2 },
+      observation: { observed_at: futureBase + 2 },
+    });
+    delete missingServerClock.server_observed_at;
+    currentOp = missingServerClock;
+    const missingClockBlocked = await verifySessionRepairBeforeMutate(cli, actor, {
+      kind: "sessionRepair",
+      target: TARGET_A,
+      inspectionID: DIAG_OP_ID,
+      body: {
+        session_id: SESSION_CLOSED,
+        expected_fence: FENCE_SHA,
+        reason: "Attempt without server_observed_at",
+      },
+    });
+    expect(missingClockBlocked.ok).toBe(false);
+    if (!missingClockBlocked.ok) {
+      expect(missingClockBlocked.code).toBe("invalid");
+      expect(missingClockBlocked.message).toMatch(/server-clock|server_observed_at/i);
+      expect(missingClockBlocked.message).toMatch(/no fence cleanup occurred/i);
+    }
+
     expect(cli.mutate).not.toHaveBeenCalled();
+  });
+
+  it("rejects diagnostics missing or invalid server_observed_at without falling back to local clock", () => {
+    const baseNow = 1797600000;
+    // Simulate an expired server inspection whose server_observed_at is omitted while local clock lags behind expires_at
+    const omittedServerClock = makeRefreshedDiagnostic({
+      op: {
+        created_at: baseNow,
+        expires_at: baseNow + 900,
+        started_at: baseNow + 1,
+        finished_at: baseNow + 2,
+      },
+      result: { captured_at: baseNow + 2 },
+    });
+    delete omittedServerClock.server_observed_at;
+
+    const laggingLocalNowMs = (baseNow - 3600) * 1000;
+    const evalOmitted = evaluateFenceRepairEvidence({
+      targetAgentId: TARGET_A,
+      actorId: FOUNDER_ID,
+      diagnosticOperation: omittedServerClock,
+      fetchedAtMs: laggingLocalNowMs,
+      nowMs: laggingLocalNowMs,
+      // Even a separate passive diagnostics timestamp before expires_at must not substitute for op.server_observed_at
+      passiveDiagnostics: {
+        agent_id: TARGET_A,
+        state: "healthy",
+        observed_at: baseNow + 5,
+      },
+    });
+    expect(evalOmitted).toMatchObject({
+      eligible: false,
+      code: "invalid",
+    });
+    expect(evalOmitted.operationSummary?.effectiveServerNow).toBeUndefined();
+    expect(evalOmitted.operationSummary?.remainingSeconds).toBeUndefined();
+
+    // Also reject zero, negative, non-integer, null, and pre-creation server_observed_at values
+    for (const badServerObservedAt of [0, -10, 1797600010.5, baseNow - 1, null]) {
+      const badOp = makeRefreshedDiagnostic({
+        op: { server_observed_at: badServerObservedAt },
+      });
+      const res = evaluateFenceRepairEvidence({
+        targetAgentId: TARGET_A,
+        actorId: FOUNDER_ID,
+        diagnosticOperation: badOp,
+        fetchedAtMs: laggingLocalNowMs,
+        nowMs: laggingLocalNowMs,
+      });
+      expect(res).toMatchObject({
+        eligible: false,
+        code: "invalid",
+      });
+    }
+
+    // Reject captured_at that precedes created_at
+    const preCreationCapture = evaluateFenceRepairEvidence({
+      targetAgentId: TARGET_A,
+      actorId: FOUNDER_ID,
+      diagnosticOperation: makeRefreshedDiagnostic({
+        result: { captured_at: baseNow - 1 },
+      }),
+      fetchedAtMs: laggingLocalNowMs,
+      nowMs: laggingLocalNowMs,
+    });
+    expect(preCreationCapture).toMatchObject({
+      eligible: false,
+      code: "invalid",
+    });
+
+    // Cross-check validation also rejects missing server_observed_at even with lagging local clock
+    const crossCheck = validateSessionRepairAgainstDiagnostics({
+      mutation: {
+        kind: "sessionRepair",
+        target: TARGET_A,
+        inspectionID: DIAG_OP_ID,
+        body: {
+          session_id: SESSION_CLOSED,
+          expected_fence: FENCE_SHA,
+          reason: "Should fail without server_observed_at",
+        },
+      },
+      actorId: FOUNDER_ID,
+      diagnosticOperation: omittedServerClock,
+      fetchedAtMs: laggingLocalNowMs,
+      nowMs: laggingLocalNowMs,
+    });
+    expect(crossCheck.ok).toBe(false);
+    if (!crossCheck.ok) {
+      expect(crossCheck.code).toBe("invalid");
+    }
+  });
+
+  it("distinguishes uncertain dispatch failures from confirmed rejections without claiming no cleanup on timeout", () => {
+    const timedOut = describeRepairDispatchFailure({
+      error: "CLI command timed out. Preserve any operation proposal for reconciliation.",
+      errorCode: "unavailable",
+      uncertain: true,
+      proposalState: "uncertain",
+      operationId: "ui_timeout_01",
+    });
+    expect(timedOut.outcome).toBe("uncertain");
+    expect(timedOut.headline).toMatch(/uncertain/i);
+    expect(timedOut.message).toMatch(/uncertain/i);
+    expect(timedOut.message).toMatch(/ui_timeout_01/);
+    expect(timedOut.message).toMatch(/may have accepted/i);
+    expect(timedOut.message).not.toMatch(/rejected/i);
+    expect(timedOut.message).not.toMatch(/no (?:session )?fence cleanup|no cleanup occurred/i);
+
+    for (const unknownCode of ["unavailable", "transport", "internal", "incompatible", "cancelled"]) {
+      const res = describeRepairDispatchFailure({
+        error: `Failure (${unknownCode})`,
+        errorCode: unknownCode,
+      });
+      expect(res.outcome).toBe("uncertain");
+      expect(res.message).not.toMatch(/rejected/i);
+      expect(res.message).not.toMatch(/no (?:session )?fence cleanup|no cleanup occurred/i);
+    }
+
+    // Confirmed server rejections still explicitly state no cleanup occurred
+    for (const confirmedCode of ["invalid", "prerequisite", "permission-denied", "conflict", "not-found"]) {
+      const res = describeRepairDispatchFailure({
+        error: "runtime recovery requires an already terminal session",
+        errorCode: confirmedCode,
+        uncertain: false,
+        proposalState: "rejected",
+      });
+      expect(res.outcome).toBe("rejected");
+      expect(res.message).toMatch(/Fence repair rejected/i);
+      expect(res.message).toMatch(/No session fence cleanup or clearance occurred/i);
+    }
   });
 });

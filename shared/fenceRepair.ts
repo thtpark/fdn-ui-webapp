@@ -1,5 +1,5 @@
 import type { JSONObject, JSONValue, Mutation } from "./types.js";
-import { asBool, asNumber, asObject, asString } from "./types.js";
+import { asBool, asNumber, asObject, asString, isOutcomeUnknown } from "./types.js";
 
 export const VALID_OPERATION_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 export const CANONICAL_SHA256_PATTERN = /^[0-9a-f]{64}$/;
@@ -43,6 +43,10 @@ export function isActiveSessionState(state: string | undefined): boolean {
 
 function utf8ByteLength(value: string): number {
   return new TextEncoder().encode(value).byteLength;
+}
+
+function isPositiveSafeInteger(value: number | undefined): value is number {
+  return value !== undefined && Number.isSafeInteger(value) && value > 0;
 }
 
 export interface SessionRepairBody {
@@ -286,22 +290,21 @@ export function evaluateFenceRepairEvidence(
   const observedFence = parseSessionFence(asObject(observationObj?.session_fence));
 
   const nowMs = input.nowMs ?? Date.now();
+  const hasValidServerObservedAt = isPositiveSafeInteger(serverObservedAt);
   let effectiveServerNow: number | undefined;
-  if (serverObservedAt !== undefined && serverObservedAt > 0) {
+  if (hasValidServerObservedAt) {
     const elapsedSec =
       input.fetchedAtMs !== undefined && Number.isFinite(input.fetchedAtMs)
         ? Math.max(0, Math.floor((nowMs - input.fetchedAtMs) / 1000))
         : 0;
     effectiveServerNow = serverObservedAt + elapsedSec;
-  } else {
-    effectiveServerNow = Math.floor(nowMs / 1000);
-  }
-  if (passiveServerNow !== undefined && passiveServerNow > effectiveServerNow) {
-    effectiveServerNow = passiveServerNow;
+    if (isPositiveSafeInteger(passiveServerNow) && passiveServerNow > effectiveServerNow) {
+      effectiveServerNow = passiveServerNow;
+    }
   }
 
   const remainingSeconds =
-    expiresAt !== undefined && effectiveServerNow !== undefined
+    isPositiveSafeInteger(expiresAt) && effectiveServerNow !== undefined
       ? Math.max(0, expiresAt - effectiveServerNow)
       : undefined;
 
@@ -434,17 +437,24 @@ export function evaluateFenceRepairEvidence(
   }
 
   if (
-    createdAt === undefined ||
-    createdAt <= 0 ||
-    expiresAt === undefined ||
+    !isPositiveSafeInteger(createdAt) ||
+    !isPositiveSafeInteger(expiresAt) ||
     expiresAt <= createdAt ||
-    capturedAt === undefined ||
-    capturedAt <= 0
+    !isPositiveSafeInteger(capturedAt) ||
+    capturedAt < createdAt ||
+    !hasValidServerObservedAt ||
+    effectiveServerNow === undefined ||
+    serverObservedAt < createdAt ||
+    (finishedAt !== undefined &&
+      (!Number.isSafeInteger(finishedAt) ||
+        finishedAt < 0 ||
+        (finishedAt > 0 && finishedAt < createdAt)))
   ) {
     return {
       eligible: false,
       code: "invalid",
-      reason: "Diagnostic inspection is missing valid server-clock timestamps.",
+      reason:
+        "Diagnostic inspection is missing valid server-clock evidence (server_observed_at, created_at, captured_at, or expires_at); cannot verify freshness.",
       operationSummary,
       observedFence,
     };
@@ -780,5 +790,60 @@ export function describeRepairOperationOutcome(
     tone,
     headline,
     detail,
+  };
+}
+
+export interface RepairDispatchFailurePresentation {
+  outcome: "rejected" | "uncertain";
+  headline: string;
+  message: string;
+  operationId?: string;
+  errorCode?: string;
+}
+
+export function describeRepairDispatchFailure(params: {
+  error?: string;
+  errorCode?: string;
+  uncertain?: boolean;
+  proposalState?: string;
+  operationId?: string;
+}): RepairDispatchFailurePresentation {
+  const isUncertain =
+    params.uncertain === true ||
+    params.proposalState === "uncertain" ||
+    params.proposalState === "sending" ||
+    (params.errorCode !== undefined
+      ? isOutcomeUnknown({
+          code: params.errorCode,
+          message: params.error ?? "",
+          retryable: false,
+        })
+      : params.uncertain !== false);
+
+  if (isUncertain) {
+    const rawErr =
+      params.error?.trim() || "Dispatch timed out or ended without a confirmed server response.";
+    const punctuated = /[.!?]$/.test(rawErr) ? rawErr : `${rawErr}.`;
+    const opLabel = params.operationId ? ` (operation ${params.operationId})` : "";
+    return {
+      outcome: "uncertain",
+      headline: "Fence repair dispatch uncertain",
+      message: `Fence repair dispatch outcome is uncertain${opLabel}: ${punctuated} Foundation may have accepted the request and fence state may still change or already have changed. Do not start a new repair; reconcile the preserved operation proposal or check fresh diagnostics to confirm actual server state.`,
+      operationId: params.operationId,
+      errorCode: params.errorCode,
+    };
+  }
+
+  const rawErr = params.error?.trim() || "Fence repair request was rejected.";
+  const punctuated = /[.!?]$/.test(rawErr) ? rawErr : `${rawErr}.`;
+  const message = rawErr.toLowerCase().includes("no fence cleanup")
+    ? rawErr
+    : `Fence repair rejected: ${punctuated} No session fence cleanup or clearance occurred.`;
+  return {
+    outcome: "rejected",
+    headline: "Fence repair rejected",
+    message,
+    operationId: params.operationId,
+    errorCode: params.errorCode,
   };
 }

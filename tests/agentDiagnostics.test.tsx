@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppProvider } from "../src/state/AppContext";
 import { AgentDiagnosticsView } from "../src/workspaces/AgentDiagnosticsView";
-import type { JSONObject, Mutation } from "../shared/types";
+import type { JSONObject, Mutation, ProposalRecord } from "../shared/types";
 
 const FOUNDER_ID = "agent_11111111111111111111111111111111";
 const WORKER_A = "agent_22222222222222222222222222222222";
@@ -94,15 +94,28 @@ function makeDiagOperation(overrides: {
 
 interface HarnessOptions {
   operations?: Record<string, JSONObject>;
+  proposals?: ProposalRecord[];
   onDiagnosticRefresh?: (target: string) => JSONObject;
-  onSessionRepair?: (mutation: Mutation) =>
-    | { ok: true; data: JSONObject }
-    | { ok: false; status?: number; code: string; message: string };
+  onSessionRepair?: (
+    mutation: Mutation,
+    operationId?: string,
+  ) =>
+    | { ok: true; data: JSONObject; operationId?: string }
+    | {
+        ok: false;
+        status?: number;
+        code: string;
+        message: string;
+        retryable?: boolean;
+        proposal?: ProposalRecord;
+      }
+    | { networkError: string };
 }
 
 function setupMockApi(options: HarnessOptions = {}) {
   const operations: Record<string, JSONObject> = { ...(options.operations ?? {}) };
-  const mutateCalls: Mutation[] = [];
+  const proposals: ProposalRecord[] = [...(options.proposals ?? [])];
+  const mutateCalls: Array<{ mutation: Mutation; operationId?: string }> = [];
   const snapshot = makeSnapshot(true);
 
   vi.stubGlobal(
@@ -125,7 +138,7 @@ function setupMockApi(options: HarnessOptions = {}) {
       return respond(200, { ok: true, snapshot });
     }
     if (url === "/api/proposals") {
-      return respond(200, { ok: true, items: [] });
+      return respond(200, { ok: true, items: [...proposals] });
     }
     if (url === "/api/saved-filters" || url === "/api/chat/conversations") {
       return respond(200, { ok: true, items: [] });
@@ -188,7 +201,8 @@ function setupMockApi(options: HarnessOptions = {}) {
     }
     if (url === "/api/mutate") {
       const mutation = body.mutation as Mutation;
-      mutateCalls.push(mutation);
+      const requestedOpId = typeof body.operationId === "string" ? body.operationId : undefined;
+      mutateCalls.push({ mutation, operationId: requestedOpId });
       if (mutation.kind === "diagnosticRefresh") {
         const target = mutation.target ?? WORKER_A;
         const created = options.onDiagnosticRefresh
@@ -203,11 +217,25 @@ function setupMockApi(options: HarnessOptions = {}) {
         });
       }
       if (mutation.kind === "sessionRepair") {
-        const custom = options.onSessionRepair?.(mutation);
+        const custom = options.onSessionRepair?.(mutation, requestedOpId);
+        if (custom && "networkError" in custom) {
+          throw new Error(custom.networkError);
+        }
         if (custom && !custom.ok) {
+          if (custom.proposal) {
+            const idx = proposals.findIndex((p) => p.id === custom.proposal!.id);
+            if (idx >= 0) proposals[idx] = custom.proposal;
+            else proposals.push(custom.proposal);
+          }
           return respond(custom.status ?? 400, {
             ok: false,
-            error: { code: custom.code, message: custom.message, retryable: false },
+            error: {
+              code: custom.code,
+              message: custom.message,
+              retryable: custom.retryable ?? false,
+            },
+            ...(custom.proposal ? { proposal: custom.proposal } : {}),
+            snapshot,
           });
         }
         const repairOp: JSONObject = custom?.data ?? {
@@ -225,11 +253,21 @@ function setupMockApi(options: HarnessOptions = {}) {
           expires_at: Math.floor(Date.now() / 1000) + 900,
           server_observed_at: Math.floor(Date.now() / 1000),
         };
+        const resolvedOpId = custom?.operationId ?? requestedOpId ?? "ui_repair";
+        const idx = proposals.findIndex((p) => p.id === resolvedOpId);
+        if (idx >= 0) {
+          proposals[idx] = {
+            ...proposals[idx],
+            state: "accepted",
+            result: repairOp,
+            failure: undefined,
+          };
+        }
         operations[String(repairOp.id)] = repairOp;
         return respond(200, {
           ok: true,
-          response: { data: repairOp, operation_id: "ui_repair", warnings: [] },
-          proposal: { id: "ui_repair", state: "accepted", result: repairOp },
+          response: { data: repairOp, operation_id: resolvedOpId, warnings: [] },
+          proposal: { id: resolvedOpId, state: "accepted", result: repairOp },
           snapshot,
         });
       }
@@ -299,7 +337,9 @@ describe("AgentDiagnosticsView fence repair binding", () => {
     fireEvent.click(screen.getByRole("button", { name: /Confirm & dispatch/i }));
 
     await waitFor(() => {
-      const repairs = harness.mutateCalls.filter((m) => m.kind === "sessionRepair");
+      const repairs = harness.mutateCalls
+        .map((c) => c.mutation)
+        .filter((m) => m.kind === "sessionRepair");
       expect(repairs).toHaveLength(1);
       expect(repairs[0]).toEqual({
         kind: "sessionRepair",
@@ -391,7 +431,7 @@ describe("AgentDiagnosticsView fence repair binding", () => {
       expect(screen.getByRole("button", { name: /Recover fence/i })).toBeDisabled();
     }
 
-    expect(harness.mutateCalls.filter((m) => m.kind === "sessionRepair")).toHaveLength(0);
+    expect(harness.mutateCalls.filter((c) => c.mutation.kind === "sessionRepair")).toHaveLength(0);
   });
 
   it("closes the confirmation panel and isolates evidence when switching targets", async () => {
@@ -425,7 +465,7 @@ describe("AgentDiagnosticsView fence repair binding", () => {
       expect(screen.queryByTestId("repair-bound-evidence")).not.toBeInTheDocument();
     });
     expect(screen.getByRole("button", { name: /Recover fence/i })).toBeDisabled();
-    expect(harness.mutateCalls.filter((m) => m.kind === "sessionRepair")).toHaveLength(0);
+    expect(harness.mutateCalls.filter((c) => c.mutation.kind === "sessionRepair")).toHaveLength(0);
   });
 
   it("shows server rejection and terminal rejected repair outcomes clearly without implying cleanup", async () => {
@@ -524,7 +564,7 @@ describe("AgentDiagnosticsView fence repair binding", () => {
       expect(screen.getByRole("button", { name: /Recover fence/i })).toBeDisabled();
       expect(screen.getByTestId("repair-gate-reason")).toHaveTextContent(/already superseded/i);
     });
-    expect(harness.mutateCalls.filter((m) => m.kind === "sessionRepair")).toHaveLength(2);
+    expect(harness.mutateCalls.filter((c) => c.mutation.kind === "sessionRepair")).toHaveLength(2);
   });
 
   it("blocks dispatch when the bound diagnostic expires while the confirmation panel is open", async () => {
@@ -568,6 +608,215 @@ describe("AgentDiagnosticsView fence repair binding", () => {
       { timeout: 3500 },
     );
 
-    expect(harness.mutateCalls.filter((m) => m.kind === "sessionRepair")).toHaveLength(0);
+    expect(harness.mutateCalls.filter((c) => c.mutation.kind === "sessionRepair")).toHaveLength(0);
+  });
+
+  it("blocks Recover fence when server_observed_at is missing even if local clock lags behind expires_at", async () => {
+    const futureSec = Math.floor(Date.now() / 1000) + 7200;
+    const missingClockOp = makeDiagOperation({
+      id: "agent_operation_no_server_clock",
+      targetId: WORKER_A,
+      nowSec: futureSec,
+    });
+    delete missingClockOp.server_observed_at;
+
+    const harness = setupMockApi({
+      operations: {
+        agent_operation_no_server_clock: missingClockOp,
+      },
+    });
+
+    render(
+      <AppProvider>
+        <AgentDiagnosticsView />
+      </AppProvider>,
+    );
+
+    const lookupInput = await screen.findByLabelText(/Diagnostic inspection operation ID/i);
+    fireEvent.change(lookupInput, { target: { value: "agent_operation_no_server_clock" } });
+    fireEvent.click(screen.getByRole("button", { name: /Load inspection/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("repair-gate-reason")).toHaveTextContent(
+        /missing valid server-clock evidence/i,
+      );
+    });
+    expect(screen.getByRole("button", { name: /Recover fence/i })).toBeDisabled();
+    expect(harness.mutateCalls.filter((c) => c.mutation.kind === "sessionRepair")).toHaveLength(0);
+  });
+
+  it("distinguishes uncertain dispatch timeout from confirmed rejection without claiming no cleanup, blocks duplicates, and reconciles exact op", async () => {
+    let attempts = 0;
+    const preservedOpId = "ui_repair_timeout_exact_01";
+    const harness = setupMockApi({
+      onDiagnosticRefresh: (target) =>
+        makeDiagOperation({
+          id: "agent_operation_diag_timeout",
+          targetId: target,
+          state: "refreshed",
+        }),
+      onSessionRepair: (mutation, operationId) => {
+        attempts += 1;
+        if (attempts === 1) {
+          const proposal: ProposalRecord = {
+            id: preservedOpId,
+            binding: makeSnapshot(true).binding,
+            settings: makeSnapshot(true).settings,
+            mutation,
+            createdAt: Math.floor(Date.now() / 1000),
+            updatedAt: Math.floor(Date.now() / 1000),
+            state: "uncertain",
+            failure: {
+              code: "unavailable",
+              message: "CLI command timed out. Preserve any operation proposal for reconciliation.",
+              retryable: true,
+            },
+            warnings: [],
+          };
+          return {
+            ok: false,
+            status: 400,
+            code: "unavailable",
+            message: "CLI command timed out. Preserve any operation proposal for reconciliation.",
+            retryable: true,
+            proposal,
+          };
+        }
+        // Second call must replay the exact preserved operation ID
+        expect(operationId).toBe(preservedOpId);
+        return {
+          ok: true,
+          operationId: preservedOpId,
+          data: {
+            version: 1,
+            id: "agent_operation_repair_reconciled",
+            revision: 3,
+            kind: "session-recovery",
+            requester_id: FOUNDER_ID,
+            target_id: mutation.target ?? WORKER_A,
+            state: "recovered",
+            session_id: String(mutation.body?.session_id ?? ""),
+            expected_fence: String(mutation.body?.expected_fence ?? ""),
+            reason: String(mutation.body?.reason ?? ""),
+            created_at: Math.floor(Date.now() / 1000),
+            expires_at: Math.floor(Date.now() / 1000) + 900,
+            finished_at: Math.floor(Date.now() / 1000),
+            server_observed_at: Math.floor(Date.now() / 1000),
+            result: {
+              code: "session-recovered",
+              captured_at: Math.floor(Date.now() / 1000),
+              mode_at_check: "manual",
+              automation_may_resume: false,
+            },
+          },
+        };
+      },
+    });
+
+    render(
+      <AppProvider>
+        <AgentDiagnosticsView />
+      </AppProvider>,
+    );
+
+    const refreshBtn = await screen.findByRole("button", { name: /Request fresh inspection/i });
+    await waitFor(() => expect(refreshBtn).toBeEnabled());
+    fireEvent.click(refreshBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Recover fence/i })).toBeEnabled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Recover fence/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Explain why this recovery/i), {
+      target: { value: "Recover inert closed fence (timeout case)" },
+    });
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & dispatch/i }));
+
+    // Timeout surfaces as uncertain — NEVER as a confirmed rejection claiming no cleanup occurred
+    await waitFor(() => {
+      const uncertainAlert = screen.getByTestId("repair-dispatch-uncertain");
+      expect(uncertainAlert).toHaveAttribute("role", "alert");
+      expect(uncertainAlert).toHaveTextContent(/uncertain/i);
+      expect(uncertainAlert).toHaveTextContent(preservedOpId);
+      expect(uncertainAlert).toHaveTextContent(/may have accepted/i);
+      expect(uncertainAlert).not.toHaveTextContent(/rejected/i);
+      expect(uncertainAlert).not.toHaveTextContent(/no (?:session )?fence cleanup|no cleanup occurred/i);
+    });
+
+    // Duplicate Recover fence dispatch stays blocked while uncertain proposal is unresolved
+    expect(screen.getByRole("button", { name: /Recover fence/i })).toBeDisabled();
+    expect(screen.getByTestId("repair-gate-reason")).toHaveTextContent(/uncertain outcome/i);
+
+    // Switching target isolates the uncertain notice to WorkerA
+    fireEvent.change(screen.getByLabelText(/Diagnostics target agent/i), {
+      target: { value: WORKER_B },
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("repair-dispatch-uncertain")).not.toBeInTheDocument();
+    });
+
+    // Switching back to WorkerA preserves the uncertain reconciliation prompt
+    fireEvent.change(screen.getByLabelText(/Diagnostics target agent/i), {
+      target: { value: WORKER_A },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("repair-dispatch-uncertain")).toBeInTheDocument();
+    });
+
+    // Reconciling the exact preserved proposal resolves to the actual server outcome
+    fireEvent.click(screen.getByRole("button", { name: /Reconcile exact repair op/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("repair-dispatch-uncertain")).not.toBeInTheDocument();
+      expect(screen.getByTestId("repair-operation-status")).toHaveTextContent(
+        /Closed-session fence retired/i,
+      );
+    });
+
+    const repairCalls = harness.mutateCalls.filter((c) => c.mutation.kind === "sessionRepair");
+    expect(repairCalls).toHaveLength(2);
+    expect(repairCalls[0].operationId).toBeUndefined();
+    expect(repairCalls[1].operationId).toBe(preservedOpId);
+  });
+
+  it("treats network/transport failure during sessionRepair dispatch as uncertain without claiming no cleanup occurred", async () => {
+    setupMockApi({
+      onDiagnosticRefresh: (target) =>
+        makeDiagOperation({
+          id: "agent_operation_diag_neterr",
+          targetId: target,
+          state: "refreshed",
+        }),
+      onSessionRepair: () => ({ networkError: "Failed to fetch: connection reset" }),
+    });
+
+    render(
+      <AppProvider>
+        <AgentDiagnosticsView />
+      </AppProvider>,
+    );
+
+    const refreshBtn = await screen.findByRole("button", { name: /Request fresh inspection/i });
+    await waitFor(() => expect(refreshBtn).toBeEnabled());
+    fireEvent.click(refreshBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Recover fence/i })).toBeEnabled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Recover fence/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Explain why this recovery/i), {
+      target: { value: "Recover inert closed fence (transport drop)" },
+    });
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & dispatch/i }));
+
+    await waitFor(() => {
+      const uncertainAlert = screen.getByTestId("repair-dispatch-uncertain");
+      expect(uncertainAlert).toHaveTextContent(/uncertain/i);
+      expect(uncertainAlert).toHaveTextContent(/connection reset/i);
+      expect(uncertainAlert).not.toHaveTextContent(/rejected/i);
+      expect(uncertainAlert).not.toHaveTextContent(/no (?:session )?fence cleanup|no cleanup occurred/i);
+    });
+    expect(screen.getByRole("button", { name: /Recover fence/i })).toBeDisabled();
   });
 });

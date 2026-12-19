@@ -598,7 +598,7 @@ export class FoundationLocalServer {
           : undefined;
         const isExactUncertainReplay = Boolean(
           existingProposal &&
-            existingProposal.state === "uncertain" &&
+            (existingProposal.state === "uncertain" || existingProposal.state === "sending") &&
             existingProposal.mutation.kind === "sessionRepair" &&
             existingProposal.mutation.target === canonicalCandidate.target &&
             existingProposal.mutation.inspectionID === canonicalCandidate.inspectionID &&

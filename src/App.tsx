@@ -375,7 +375,12 @@ const WorkspaceShell: React.FC = () => {
       </div>
 
       {/* Global Native-style Sheets / Modals */}
-      {editorRequest && <EditorModal request={editorRequest} />}
+      {editorRequest && (
+        <EditorModal
+          key={`${editorRequest.id}:${editorRequest.kind}:${editorRequest.target ?? ""}`}
+          request={editorRequest}
+        />
+      )}
       {announcementRequest && <AnnouncementModal request={announcementRequest} />}
       {showAgentAddition && <AgentAdditionModal />}
       {humanHelpRequest && <HumanHelpModal request={humanHelpRequest} />}

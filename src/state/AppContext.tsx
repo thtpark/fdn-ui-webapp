@@ -26,8 +26,19 @@ import {
   type WorkspaceSection,
 } from "@shared/navigation";
 import { parseEntityId, type EntityReference } from "@shared/entityReference";
+import { INBOX_QUERY } from "@shared/inbox";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
 import { api, connectEventSocket } from "../api/client";
+
+function accountIdentityKey(snap: ConnectionSnapshot): string {
+  if (!snap.connected) return "";
+  const binding = snap.binding;
+  const actorId = snap.actor?.id ?? "";
+  if (binding) {
+    return `${binding.instance_id}:${binding.agent_id}:${binding.device_id}:${binding.generation}:${actorId}:${snap.preview ? "preview" : "live"}`;
+  }
+  return `${actorId}:${snap.preview ? "preview" : "live"}`;
+}
 
 declare global {
   interface Window {
@@ -213,6 +224,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Resources & Proposals
   const [resources, setResources] = useState<Record<string, ResourceState>>({});
   const [proposals, setProposals] = useState<ProposalRecord[]>([]);
+  const connectionEpochRef = useRef(0);
+  const activeAccountKeyRef = useRef("");
+
+  const applyConnectionSnapshot = useCallback((next: ConnectionSnapshot): boolean => {
+    const nextKey = accountIdentityKey(next);
+    const changed = nextKey !== activeAccountKeyRef.current;
+    if (changed) {
+      activeAccountKeyRef.current = nextKey;
+      connectionEpochRef.current += 1;
+      setResources({});
+      setSelectedRoomId(undefined);
+      setSelectedChatId(undefined);
+      setSelectedReference(null);
+      if (!next.connected) {
+        setProposals([]);
+        setChats([]);
+      }
+    }
+    setSnapshot(next);
+    return changed;
+  }, []);
 
   // Founder Chat
   const [chatProviders, setChatProviders] = useState<ChatProviderOption[]>([]);
@@ -283,12 +315,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loadResource = useCallback(async (q: ReadQuery): Promise<ResourceState> => {
     const key = queryKey(q);
+    const requestEpoch = connectionEpochRef.current;
     setResources((prev) => ({
       ...prev,
       [key]: { ...(prev[key] ?? EMPTY_RESOURCE), loading: true, failure: undefined },
     }));
     try {
       const { response } = await api.query(q);
+      if (connectionEpochRef.current !== requestEpoch) {
+        return EMPTY_RESOURCE;
+      }
       const next: ResourceState = {
         loading: false,
         loadedAt: Date.now(),
@@ -298,6 +334,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setResources((prev) => ({ ...prev, [key]: next }));
       return next;
     } catch (err) {
+      if (connectionEpochRef.current !== requestEpoch) {
+        return EMPTY_RESOURCE;
+      }
       const failure = err instanceof Error ? err.message : String(err);
       let nextState: ResourceState = { loading: false, failure, warnings: [] };
       setResources((prev) => {
@@ -344,7 +383,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       { kind: "files" },
       { kind: "publications" },
       { kind: "work" },
-      { kind: "inbox", limit: 50 },
+      INBOX_QUERY,
     ];
     if (selectedRoomId) {
       list.push({ kind: "room", id: selectedRoomId });
@@ -381,7 +420,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       { kind: "files" },
       { kind: "publications" },
       { kind: "work" },
-      { kind: "inbox", limit: 50 },
+      INBOX_QUERY,
     ];
     await Promise.all(coreQueries.map((q) => loadResource(q)));
     void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
@@ -418,11 +457,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (opts: { preview?: boolean; settings?: ConnectionSettings }) => {
       setConnecting(true);
       setConnectionError(null);
+      const startEpoch = connectionEpochRef.current;
       try {
         const res = await api.connect(opts);
-        setSnapshot(res.snapshot);
-        setResources({});
-        setSection("tasks");
+        const accountChanged = applyConnectionSnapshot(res.snapshot);
+        if (!accountChanged && connectionEpochRef.current === startEpoch) {
+          connectionEpochRef.current += 1;
+          setResources({});
+          setSelectedRoomId(undefined);
+          setSelectedChatId(undefined);
+          setSelectedReference(null);
+        }
+        setProposals([]);
+        setChats([]);
+        if (currentRouteRef.current.section === "connection") {
+          setSection("tasks");
+        }
         await refreshCore();
         const [filtersRes, chatsRes, providersRes] = await Promise.all([
           api.listSavedFilters().catch(() => ({ items: [] })),
@@ -438,18 +488,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setConnecting(false);
       }
     },
-    [refreshCore],
+    [applyConnectionSnapshot, refreshCore],
   );
 
   const disconnect = useCallback(async () => {
     if (writing) return;
     const res = await api.disconnect();
-    setSnapshot(res.snapshot);
+    applyConnectionSnapshot(res.snapshot);
     setResources({});
     setProposals([]);
     setChats([]);
+    setSelectedRoomId(undefined);
+    setSelectedChatId(undefined);
+    setSelectedReference(null);
     setSection("connection");
-  }, [writing]);
+  }, [applyConnectionSnapshot, writing]);
 
   const executeMutation = useCallback(
     async (
@@ -589,7 +642,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const { snapshot: initial } = await api.getConnection();
         if (!active) return;
-        setSnapshot(initial);
+        applyConnectionSnapshot(initial);
         const urlParams = new URLSearchParams(window.location.search);
         if (initial.connected) {
           setSection("tasks");
@@ -620,8 +673,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return connectEventSocket(
       (msg) => {
         if (msg.type === "connection_snapshot") {
-          setSnapshot(msg.snapshot);
+          const accountChanged = applyConnectionSnapshot(msg.snapshot);
+          if (accountChanged && msg.snapshot.connected) {
+            void refreshCore();
+          }
         } else if (msg.type === "observation") {
+          if (!activeAccountKeyRef.current) return;
           if (msg.event.type === "snapshot") {
             const { queryKey: qk, response } = msg.event;
             setResources((prev) => ({
@@ -630,7 +687,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 loading: false,
                 loadedAt: Date.now(),
                 value: response.data,
+                failure: undefined,
                 warnings: response.warnings,
+              },
+            }));
+          } else if (msg.event.type === "failure" && msg.event.queryKey) {
+            const qk = msg.event.queryKey;
+            const failure = msg.event.failure.message;
+            setResources((prev) => ({
+              ...prev,
+              [qk]: {
+                loading: false,
+                value: prev[qk]?.value,
+                loadedAt: prev[qk]?.loadedAt,
+                failure,
+                warnings: [],
               },
             }));
           }
@@ -651,17 +722,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       },
       () => {
-        // Re-sync live observer subscriptions and visible room state after a WS reconnect
+        // Re-sync live observer subscriptions and visible room/inbox state after a WS reconnect
         void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
         const roomId = currentRouteRef.current.roomId;
         void loadResource({ kind: "rooms" });
+        void loadResource(INBOX_QUERY);
         if (roomId) {
           void loadResource({ kind: "room", id: roomId });
           void loadResource({ kind: "roomMessages", id: roomId });
         }
       },
     );
-  }, [navigate, loadResource]);
+  }, [applyConnectionSnapshot, navigate, loadResource, refreshCore]);
 
   // Re-sync subscriptions and visible data when returning to the browser tab
   useEffect(() => {
@@ -670,6 +742,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (document.visibilityState !== "visible") return;
       void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
       void loadResource({ kind: "rooms" });
+      void loadResource(INBOX_QUERY);
       const roomId = currentRouteRef.current.roomId;
       if (roomId) {
         void loadResource({ kind: "room", id: roomId });

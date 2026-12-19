@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import { INBOX_QUERY } from "@shared/inbox";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
@@ -458,7 +459,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
               response_requested: true,
             },
           },
-          refresh: [{ kind: "inbox" }],
+          refresh: [INBOX_QUERY],
         };
       case "publicationCreate":
         return {
@@ -501,7 +502,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         }
         return {
           mutation: { kind: "messageSend", body: fields },
-          refresh: [{ kind: "inbox" }],
+          refresh: [INBOX_QUERY],
         };
       }
     }

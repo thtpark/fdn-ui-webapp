@@ -119,10 +119,19 @@ export function buildReadArguments(query: ReadQuery): string[] {
       }
       return args;
     }
-    case "announcementAudience":
-      args = ["announcement", "audience", "--scope", query.scope || "global"];
-      if (query.project) args.push("--project", query.project);
+    case "announcementAudience": {
+      const scope = query.scope ?? "global";
+      if (!["global", "project"].includes(scope)) {
+        throw new Error("Choose global or project announcement scope.");
+      }
+      args = ["announcement", "audience", "--scope", scope];
+      if (scope === "project") {
+        args.push("--project", assertEntityId(query.project, "project ID"));
+      } else if (query.project) {
+        throw new Error("Global announcement audience does not accept a project ID.");
+      }
       return args;
+    }
     case "additionStatus":
       return ["agent", "add-status", assertEntityId(query.id, "operation ID")];
     case "assistanceStatus":

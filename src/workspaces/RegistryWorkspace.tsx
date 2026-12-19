@@ -19,6 +19,7 @@ import { EnvironmentSection } from "../components/EnvironmentSection";
 
 export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ kind }) => {
   const {
+    snapshot,
     agents,
     projects,
     rooms,
@@ -35,6 +36,14 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
   } = useApp();
 
   const [search, setSearch] = useState("");
+  const actorId = snapshot.actor?.id ?? "";
+  const canAnnounceGlobal =
+    isFounder ||
+    projects.some(
+      (p) =>
+        !asBool(p.archived) &&
+        (asArray(p.delegates) ?? []).some((d) => asString(d) === actorId),
+    );
 
   const list = kind === "agents" ? agents : projects;
   const filtered = useMemo(() => {
@@ -69,25 +78,25 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
           <div className="row-between">
             <strong>{kind === "agents" ? "Agents" : "Projects"}</strong>
             <div className="row">
+              {kind === "agents" && canAnnounceGlobal && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => openAnnouncement({ scope: "global" })}
+                  title="Announce to all active agents"
+                >
+                  <Megaphone size={13} /> Announce
+                </button>
+              )}
               {kind === "agents" && isFounder && (
-                <>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => openAnnouncement({ scope: "global" })}
-                    title="Announce to all active agents"
-                  >
-                    <Megaphone size={13} /> Announce
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={!manualAvailable}
-                    onClick={() => setShowAgentAddition(true)}
-                  >
-                    <UserPlus size={13} /> Add agent
-                  </button>
-                </>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!manualAvailable}
+                  onClick={() => setShowAgentAddition(true)}
+                >
+                  <UserPlus size={13} /> Add agent
+                </button>
               )}
               {kind === "projects" && (
                 <button
@@ -391,12 +400,16 @@ const ProjectDetail: React.FC<{
   projectRoomId?: string;
   resolveName: (id: string) => string;
 }> = ({ project, projectRoomId, resolveName }) => {
-  const { manualAvailable, isFounder, openEditor, openAnnouncement, navigate, setTaskFilters } =
+  const { snapshot, manualAvailable, isFounder, openEditor, openAnnouncement, navigate, setTaskFilters } =
     useApp();
   const id = asString(project.id) ?? "";
   const name = asString(project.name) ?? id;
   const rev = asNumber(project.revision) ?? 1;
   const delegates = (asArray(project.delegates) ?? []).map((d) => asString(d) ?? "").filter(Boolean);
+  const actorId = snapshot.actor?.id ?? "";
+  const canAnnounceProject =
+    !asBool(project.archived) &&
+    (isFounder || asString(project.owner_id) === actorId || delegates.includes(actorId));
 
   return (
     <div className="scroll-page">
@@ -435,7 +448,7 @@ const ProjectDetail: React.FC<{
             >
               Shared notes
             </button>
-            {isFounder && !asBool(project.archived) && (
+            {canAnnounceProject && (
               <button
                 type="button"
                 className="btn btn-sm"

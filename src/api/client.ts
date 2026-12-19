@@ -13,6 +13,18 @@ import type {
 } from "@shared/types";
 import type { SavedTaskFilter } from "@shared/navigation";
 
+export class ApiError extends Error {
+  public readonly code?: string;
+  public readonly retryable?: boolean;
+
+  constructor(message: string, code?: string, retryable?: boolean) {
+    super(message);
+    this.name = "ApiError";
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -21,10 +33,13 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const data = (await res.json()) as T & { ok?: boolean; error?: { code: string; message: string } };
+  const data = (await res.json()) as T & {
+    ok?: boolean;
+    error?: { code?: string; message?: string; retryable?: boolean };
+  };
   if (!res.ok) {
     const msg = data?.error?.message ?? `HTTP ${res.status}`;
-    throw new Error(msg);
+    throw new ApiError(msg, data?.error?.code, data?.error?.retryable);
   }
   return data;
 }

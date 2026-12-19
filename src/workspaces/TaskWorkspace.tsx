@@ -16,8 +16,21 @@ import {
 import type { JSONObject, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
+import {
+  extractSubmittedResult,
+  extractTaskDetailMetadata,
+  formatTaskPriority,
+  resolveSelectedTask,
+  sanitizeTaskForTechnicalDetails,
+} from "@shared/taskDetail";
 import { useApp } from "../state/AppContext";
-import { EntityTimestamp, formatRelative, JSONInspector, StateBadge } from "../components/Common";
+import {
+  EntityTimestamp,
+  ErrorNotice,
+  formatRelative,
+  JSONInspector,
+  StateBadge,
+} from "../components/Common";
 import { EntityLinkButton } from "../components/EntityLink";
 import { MarkdownContent } from "../components/MarkdownContent";
 
@@ -136,11 +149,14 @@ export const TaskWorkspace: React.FC = () => {
     }
   }, [taskTab, selectedTaskId, awaitingVerification, assignedToMe, visibleTasks, setSelectedTaskId]);
 
-  const selectedTask = useMemo(() => {
-    if (!selectedTaskId) return undefined;
-    const fromDetail = asObject(getResource({ kind: "task", id: selectedTaskId }).value);
-    return fromDetail ?? allTasks.find((t) => asString(t.id) === selectedTaskId);
-  }, [selectedTaskId, getResource, allTasks]);
+  const selectedTaskResource = selectedTaskId
+    ? getResource({ kind: "task", id: selectedTaskId })
+    : undefined;
+
+  const selectedTask = useMemo(
+    () => resolveSelectedTask(selectedTaskId, selectedTaskResource?.value, allTasks, rawTasks),
+    [selectedTaskId, selectedTaskResource?.value, allTasks, rawTasks],
+  );
 
   useEffect(() => {
     if (!selectedTaskId) return;
@@ -200,6 +216,7 @@ export const TaskWorkspace: React.FC = () => {
   const renderTaskRow = (task: JSONObject) => {
     const id = asString(task.id) ?? "";
     const status = asString(task.status) ?? "todo";
+    const priorityInfo = formatTaskPriority(task.priority);
     return (
       <button
         key={id}
@@ -211,7 +228,7 @@ export const TaskWorkspace: React.FC = () => {
           <strong style={{ fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {asString(task.title)}
           </strong>
-          <span className="small muted">P{asNumber(task.priority) ?? 3}</span>
+          <span className="small muted">{priorityInfo.isEmpty ? "P—" : priorityInfo.label}</span>
         </div>
         <div className="row wrap small muted">
           <StateBadge text={status === "completed" ? "Awaiting verification" : status} />
@@ -225,6 +242,20 @@ export const TaskWorkspace: React.FC = () => {
 
   const renderTaskDetail = () => {
     if (!selectedTask) {
+      if (selectedTaskId && selectedTaskResource?.failure) {
+        return (
+          <div className="scroll-page" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
+            <ErrorNotice message={selectedTaskResource.failure} />
+          </div>
+        );
+      }
+      if (selectedTaskId && selectedTaskResource?.loading) {
+        return (
+          <div className="scroll-page" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
+            <div className="muted">Loading task details...</div>
+          </div>
+        );
+      }
       return (
         <div className="scroll-page" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
           <div className="muted">Select a task to inspect specification, metadata, and activity timeline.</div>
@@ -235,11 +266,15 @@ export const TaskWorkspace: React.FC = () => {
     const tid = asString(selectedTask.id) ?? "";
     const status = asString(selectedTask.status) ?? "todo";
     const rev = asNumber(selectedTask.revision) ?? 1;
-    const resultObj = asObject(selectedTask.result);
+    const projectId = asString(selectedTask.project_id)?.trim() ?? "";
+    const assigneeId = asString(selectedTask.assignee_id)?.trim() ?? "";
+    const submittedResult = extractSubmittedResult(selectedTask);
+    const metadata = extractTaskDetailMetadata(selectedTask);
+    const technicalDetails = sanitizeTaskForTechnicalDetails(selectedTask);
     const pinnedPubs = (asArray(selectedTask.pinned_publications) as JSONObject[]) ?? [];
 
     return (
-      <div className="split-detail">
+      <div key={tid} className="split-detail">
         {/* Pinned Task Status Banner */}
         <div
           className="row-between wrap"
@@ -414,13 +449,64 @@ export const TaskWorkspace: React.FC = () => {
                 </div>
               )}
 
-              {resultObj && (
-                <div className="card" style={{ borderColor: "var(--accent)" }}>
+              {submittedResult.present && (
+                <div
+                  className="card"
+                  data-testid="task-submitted-result"
+                  style={{ borderColor: "var(--accent)" }}
+                >
                   <div className="card-title">Submitted result</div>
-                  <p style={{ margin: "0 0 8px" }}>{asString(resultObj.summary)}</p>
-                  {asString(resultObj.evidence) && (
-                    <div className="code-block">{asString(resultObj.evidence)}</div>
+                  {submittedResult.summary ? (
+                    <p
+                      data-testid="task-result-summary"
+                      style={{ margin: "0 0 10px", whiteSpace: "pre-wrap" }}
+                    >
+                      {submittedResult.summary}
+                    </p>
+                  ) : (
+                    <p
+                      className="small muted"
+                      data-testid="task-result-summary"
+                      style={{ margin: "0 0 10px" }}
+                    >
+                      No result summary provided.
+                    </p>
                   )}
+                  <div className="field-group">
+                    <span className="field-label">
+                      Evidence
+                      {submittedResult.evidence.length > 0
+                        ? ` (${submittedResult.evidence.length})`
+                        : ""}
+                    </span>
+                    {submittedResult.evidence.length > 0 ? (
+                      <ol
+                        data-testid="task-result-evidence"
+                        style={{
+                          margin: 0,
+                          paddingLeft: 20,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                        }}
+                      >
+                        {submittedResult.evidence.map((entry, idx) => (
+                          <li key={idx}>
+                            <div
+                              className="code-block"
+                              style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
+                            >
+                              {entry}
+                            </div>
+                          </li>
+                        ))}
+                      </ol>
+                    ) : (
+                      <span className="small muted" data-testid="task-result-evidence-empty">
+                        No evidence submitted.
+                      </span>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -585,23 +671,45 @@ export const TaskWorkspace: React.FC = () => {
               </div>
 
               <JSONInspector value={{ items: historyItems }} title={`Revision history (${historyItems.length})`} />
-              <JSONInspector value={selectedTask} title="Technical details" />
+              <JSONInspector value={technicalDetails} title="Technical details" />
             </div>
 
             {/* Metadata Inspector */}
-            <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="card" data-testid="task-detail-metadata" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div className="card-title">Details</div>
               <div className="field-group">
                 <span className="field-label">Project</span>
-                <EntityLinkButton reference={{ kind: "project", id: asString(selectedTask.project_id) ?? "" }} />
+                {projectId ? (
+                  <EntityLinkButton reference={{ kind: "project", id: projectId }} />
+                ) : (
+                  <span className="small muted">Not set</span>
+                )}
               </div>
               <div className="field-group">
                 <span className="field-label">Assignee</span>
-                <EntityLinkButton reference={{ kind: "agent", id: asString(selectedTask.assignee_id) ?? "" }} />
+                {assigneeId ? (
+                  <EntityLinkButton reference={{ kind: "agent", id: assigneeId }} />
+                ) : (
+                  <span className="small muted">Unassigned</span>
+                )}
               </div>
               <div className="field-group">
-                <span className="field-label">Priority / Importance</span>
-                <span>P{asNumber(selectedTask.priority) ?? 3} · {asString(selectedTask.importance) ?? "normal"}</span>
+                <span className="field-label">Priority</span>
+                <span
+                  data-testid="task-detail-priority"
+                  className={metadata.priority.isEmpty ? "small muted" : undefined}
+                >
+                  {metadata.priority.label}
+                </span>
+              </div>
+              <div className="field-group">
+                <span className="field-label">Importance</span>
+                <span
+                  data-testid="task-detail-importance"
+                  className={metadata.importance.isEmpty ? "small muted" : undefined}
+                >
+                  {metadata.importance.label}
+                </span>
               </div>
               <div className="field-group">
                 <span className="field-label">Provider &amp; Model</span>
@@ -609,12 +717,22 @@ export const TaskWorkspace: React.FC = () => {
                   {asString(selectedTask.provider) || "Worker default"} / {asString(selectedTask.model) || "session default"}
                 </span>
               </div>
-              {asString(selectedTask.workspace) && (
-                <div className="field-group">
-                  <span className="field-label">Workspace</span>
-                  <span className="mono small">{asString(selectedTask.workspace)}</span>
-                </div>
-              )}
+              <div className="field-group">
+                <span className="field-label">Workspace</span>
+                {metadata.workspaceRef ? (
+                  <span
+                    className="mono small"
+                    data-testid="task-detail-workspace"
+                    style={{ overflowWrap: "anywhere" }}
+                  >
+                    {metadata.workspaceRef}
+                  </span>
+                ) : (
+                  <span className="small muted" data-testid="task-detail-workspace">
+                    Not bound
+                  </span>
+                )}
+              </div>
               <div className="field-group">
                 <span className="field-label">Generations</span>
                 <span className="small muted">
@@ -831,6 +949,7 @@ export const TaskWorkspace: React.FC = () => {
                     ) : (
                       items.map((t) => {
                         const tid = asString(t.id) ?? "";
+                        const cardPriority = formatTaskPriority(t.priority);
                         return (
                           <button
                             key={tid}
@@ -841,7 +960,7 @@ export const TaskWorkspace: React.FC = () => {
                             <strong style={{ fontSize: 13 }}>{asString(t.title)}</strong>
                             <div className="row-between small muted">
                               <span>{resolveEntityLabel(asString(t.project_id) ?? "")}</span>
-                              <span>P{asNumber(t.priority) ?? 3}</span>
+                              <span>{cardPriority.isEmpty ? "P—" : cardPriority.label}</span>
                             </div>
                             <div className="row-between small muted">
                               <span>{resolveEntityLabel(asString(t.assignee_id) ?? "")}</span>

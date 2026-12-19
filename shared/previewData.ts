@@ -32,6 +32,8 @@ export const PREVIEW_IDS = {
   pub1: "pub_40404040404040404040404040404040",
   pub2: "pub_50505050505050505050505050505050",
   pubVer1: "pubver_41414141414141414141414141414141",
+  workspaceFieldwork: "workspace_61616161616161616161616161616161",
+  workspaceChecklist: "workspace_62626262626262626262626262626262",
 };
 
 function makeHexId(prefix: string, seed: number): string {
@@ -176,17 +178,22 @@ export class PreviewCLIEngine {
         assignee_id: PREVIEW_IDS.atlas,
         status: "completed",
         priority: 2,
-        importance: "high",
+        importance: 3,
         provider: "copilot",
         model: "claude-sonnet-4.5",
-        workspace: "/home/atlas/workspaces/fieldwork",
+        workspace_ref: PREVIEW_IDS.workspaceFieldwork,
         description:
           "Refine the first-run onboarding copy and ensure connection settings clearly indicate **localhost-only** binding.\n\nReference @{Atlas} and @project_44444444444444444444444444444444 for context.",
         acceptance_criteria:
           "- Connection screen validates absolute `agent-cli` path\n- Preview mode launches cleanly with zero external network calls\n- Independent verifier signs off before Done",
         result: {
+          run_id: PREVIEW_IDS.run1,
+          spec_generation: 2,
           summary: "Onboarding copy updated, preview banner verified, and unit tests green.",
-          evidence: "Executed 24 assertions across connection and preview state transitions.",
+          evidence: [
+            "Executed 24 assertions across connection and preview state transitions.",
+            "Verified localhost-only Host/Origin checks with zero external network requests.",
+          ],
         },
         pinned_publications: [
           {
@@ -210,10 +217,10 @@ export class PreviewCLIEngine {
         assignee_id: PREVIEW_IDS.ember,
         status: "in-progress",
         priority: 1,
-        importance: "high",
+        importance: 3,
         provider: "codex",
         model: "gpt-5.3-codex",
-        workspace: "/home/ember/workspaces/fieldwork",
+        workspace_ref: PREVIEW_IDS.workspaceChecklist,
         description:
           "Document explicit verification criteria for PR reviews and destructive-action confirmations.",
         acceptance_criteria:
@@ -233,7 +240,7 @@ export class PreviewCLIEngine {
         assignee_id: PREVIEW_IDS.mira,
         status: "todo",
         priority: 3,
-        importance: "normal",
+        importance: 2,
         provider: "copilot",
         model: "claude-sonnet-4.5",
         description:
@@ -254,7 +261,7 @@ export class PreviewCLIEngine {
         assignee_id: PREVIEW_IDS.atlas,
         status: "backlog",
         priority: 4,
-        importance: "normal",
+        importance: 1,
         description: "Verify server receipt time controls stale badges and missing values never display as zero.",
         acceptance_criteria: "- Stale threshold tested\n- Missing fields show 'Not reported'",
         revision: 1,
@@ -272,12 +279,15 @@ export class PreviewCLIEngine {
         assignee_id: PREVIEW_IDS.mira,
         status: "done",
         priority: 1,
-        importance: "high",
+        importance: 3,
         description: "Finalize visual and behavioral parity with Foundation for macOS.",
         acceptance_criteria: "- All primary workspaces verified\n- Keyboard shortcuts mapped",
         result: {
           summary: "Parity milestone accepted and verified.",
-          evidence: "All core checks passing.",
+          evidence: [
+            "All core checks passing.",
+            "Keyboard shortcuts verified across primary workspaces.",
+          ],
         },
         revision: 6,
         spec_generation: 2,
@@ -1217,7 +1227,9 @@ function encodeUtf8Base64(text: string): string {
               provider: "copilot",
               model: "claude-sonnet-4.5",
               summary: "Completed UI refinements and ran unit tests (24 passed, 0 failed).",
-              evidence: "All TypeScript and integration checks passed on local runner.",
+              evidence: [
+                "All TypeScript and integration checks passed on local runner.",
+              ],
               started_at: now - 680,
               completed_at: now - 430,
             },
@@ -1232,7 +1244,9 @@ function encodeUtf8Base64(text: string): string {
           state: "completed",
           decision: "ready_for_verification",
           summary: "Completed UI refinements and ran unit tests (24 passed, 0 failed).",
-          evidence: "All TypeScript and integration checks passed on local runner.",
+          evidence: [
+            "All TypeScript and integration checks passed on local runner.",
+          ],
           started_at: now - 680,
           completed_at: now - 430,
         });
@@ -1546,8 +1560,8 @@ function encodeUtf8Base64(text: string): string {
           project_id: asString(body.project_id) || PREVIEW_IDS.project,
           assignee_id: asString(body.assignee_id) || PREVIEW_IDS.mira,
           status: asString(body.status) || "todo",
-          priority: asNumber(body.priority) ?? 3,
-          importance: asString(body.importance) || "normal",
+          priority: asNumber(body.priority) ?? 2,
+          importance: asNumber(body.importance) ?? 2,
           provider: asString(body.provider) || "",
           model: asString(body.model) || "",
           description: asString(body.description) || "",

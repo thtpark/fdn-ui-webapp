@@ -571,18 +571,34 @@ export class FoundationLocalServer {
 
       const opId = body.operationId || `ui_${crypto.randomUUID()}`;
       const now = Math.floor(Date.now() / 1000);
+      const persistProposal = body.mutation.kind !== "filePutChunk";
+      const storedMutation: Mutation =
+        body.mutation.kind === "filePutChunk" && body.mutation.body
+          ? {
+              ...body.mutation,
+              body: {
+                offset: body.mutation.body.offset ?? 0,
+                sha256: body.mutation.body.sha256 ?? "",
+                encoded_length:
+                  typeof body.mutation.body.data === "string" ? body.mutation.body.data.length : 0,
+                data_omitted: true,
+              },
+            }
+          : body.mutation;
       const proposal: ProposalRecord = {
         id: opId,
         binding: this.binding,
         settings: this.settings,
-        mutation: body.mutation,
+        mutation: storedMutation,
         draftKey: body.draftKey,
         createdAt: now,
         updatedAt: now,
         state: "sending",
         warnings: [],
       };
-      this.store.saveProposal(proposal);
+      if (persistProposal) {
+        this.store.saveProposal(proposal);
+      }
 
       try {
         const result = await this.cli.mutate(body.mutation, opId);
@@ -590,7 +606,9 @@ export class FoundationLocalServer {
         proposal.result = result.data;
         proposal.warnings = result.warnings;
         proposal.updatedAt = Math.floor(Date.now() / 1000);
-        this.store.saveProposal(proposal);
+        if (persistProposal) {
+          this.store.saveProposal(proposal);
+        }
         if (body.draftKey) {
           this.store.deleteDraft(this.binding, body.draftKey);
         }
@@ -611,7 +629,9 @@ export class FoundationLocalServer {
         proposal.state = isOutcomeUnknown(failure) ? "uncertain" : "rejected";
         proposal.failure = failure;
         proposal.updatedAt = Math.floor(Date.now() / 1000);
-        this.store.saveProposal(proposal);
+        if (persistProposal) {
+          this.store.saveProposal(proposal);
+        }
         const snapshot = this.getConnectionSnapshot();
         this.broadcastWs({ type: "connection_snapshot", snapshot });
         return sendJson(res, 400, { ok: false, error: failure, proposal, snapshot });

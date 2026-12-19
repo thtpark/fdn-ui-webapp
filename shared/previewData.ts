@@ -1155,42 +1155,94 @@ function encodeUtf8Base64(text: string): string {
         if (!found) throw { code: "not-found", message: `Task ${q.id} not found.`, retryable: false };
         return ok(found);
       }
-      case "taskRecurrence":
+      case "taskRecurrence": {
+        const isRecurringDemo = q.id === PREVIEW_IDS.taskChecklist;
+        if (!isRecurringDemo) {
+          const found = this.tasks.find((t) => t.id === q.id);
+          const isRepetitive = asBool(found?.repetitive) === true;
+          return ok({
+            task_id: q.id ?? "",
+            configured: false,
+            eligible: false,
+            blocked_code: isRepetitive ? "schedule-unconfigured" : "not-repetitive",
+            blocked_reason: isRepetitive
+              ? "repetitive parent has no recurrence schedule configured; marker-only parents remain inert"
+              : "task is not a repetitive parent",
+            spec_generation: asNumber(found?.spec_generation) ?? 1,
+            schedule_revision: 0,
+            project_epoch: 1,
+            server_observed_at: now,
+            pending_due_count: 0,
+            total_generated: 0,
+          });
+        }
         return ok({
           task_id: q.id ?? "",
-          configured: q.id === PREVIEW_IDS.taskChecklist,
+          configured: true,
           eligible: true,
-          cadence: "weekly",
-          interval: 1,
-          local_time: "09:00",
-          timezone: "America/Los_Angeles",
-          missed_policy: "skip_to_next",
-          inherit_readiness: true,
+          spec_generation: 1,
           schedule_revision: 2,
-          next_boundary_at: now + 86400 * 3,
-          generated_count: 4,
-          last_occurrence_status: "completed",
+          project_epoch: 1,
+          rule: {
+            cadence: "weekly",
+            interval: 1,
+            timezone: "America/Los_Angeles",
+            hour: 9,
+            minute: 0,
+            weekdays: [1],
+            first_eligible_at: now - 86400 * 30,
+            missed_policy: "skip",
+            edit_effect: "next-period",
+            inherit_readiness: true,
+            revision: 2,
+          },
+          server_observed_at: now,
+          pending_due_count: 0,
+          next_due_at: now + 86400 * 3,
+          total_generated: 4,
+          last_child_status: "completed",
         });
+      }
       case "taskOccurrences":
         return ok({
           items:
             q.id === PREVIEW_IDS.taskChecklist
               ? [
                   {
-                    id: "occ_04",
-                    period: "2026-W50",
+                    id: "occurrence_00000000000000000000000000000004",
+                    parent_id: PREVIEW_IDS.taskChecklist,
+                    period_key: "weekly:2026-12-14",
+                    label: "2026-12-14",
                     child_task_id: PREVIEW_IDS.taskChecklist,
-                    status: "in-progress",
-                    scheduled_at: now - 86400,
-                    lag_seconds: 12,
+                    status: "generated",
+                    spec_generation: 1,
+                    schedule_revision: 2,
+                    project_epoch: 1,
+                    assignee_id: PREVIEW_IDS.ember,
+                    due_at: now - 86400,
+                    generated_at: now - 86400 + 12,
+                    scheduling_lag_seconds: 12,
+                    busy_deferred_seconds: 0,
+                    eligible_latency_seconds: 12,
+                    inherited_readiness: true,
                   },
                   {
-                    id: "occ_03",
-                    period: "2026-W49",
+                    id: "occurrence_00000000000000000000000000000003",
+                    parent_id: PREVIEW_IDS.taskChecklist,
+                    period_key: "weekly:2026-12-07",
+                    label: "2026-12-07",
                     child_task_id: PREVIEW_IDS.taskRelease,
-                    status: "done",
-                    scheduled_at: now - 86400 * 8,
-                    lag_seconds: 4,
+                    status: "generated",
+                    spec_generation: 1,
+                    schedule_revision: 2,
+                    project_epoch: 1,
+                    assignee_id: PREVIEW_IDS.ember,
+                    due_at: now - 86400 * 8,
+                    generated_at: now - 86400 * 8,
+                    scheduling_lag_seconds: 0,
+                    busy_deferred_seconds: 0,
+                    eligible_latency_seconds: 0,
+                    inherited_readiness: true,
                   },
                 ]
               : [],

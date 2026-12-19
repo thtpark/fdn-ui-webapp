@@ -7,6 +7,7 @@ import type { AgentSnapshot } from "../shared/types";
 import {
   formatAnnouncementPreviewError,
   parseReviewedAnnouncementAudience,
+  resolveKnownProjectEpoch,
 } from "../src/components/AnnouncementModal";
 
 describe("CLI commands, policies, and entity references", () => {
@@ -245,24 +246,31 @@ describe("CLI commands, policies, and entity references", () => {
   });
 
   it("validates reviewed announcement audience payloads strictly", () => {
+    const actorId = "agent_11111111111111111111111111111111";
+    const otherActorId = "agent_33333333333333333333333333333333";
+    const projectId = "project_44444444444444444444444444444444";
+
     expect(
       parseReviewedAnnouncementAudience(
         {
-          actor_id: "agent_11111111111111111111111111111111",
+          actor_id: actorId,
           scope: "project",
-          project_id: "project_44444444444444444444444444444444",
+          project_id: projectId,
           project_epoch: 3,
           recipients: [{ agent_id: "agent_22222222222222222222222222222222", name: "Atlas" }],
         },
         [],
+        actorId,
         "project",
-        "project_44444444444444444444444444444444",
+        projectId,
+        2,
       ),
     ).toEqual({
       ok: true,
       audience: {
+        actorId,
         scope: "project",
-        projectId: "project_44444444444444444444444444444444",
+        projectId,
         projectEpoch: 3,
         recipients: [{ id: "agent_22222222222222222222222222222222", name: "Atlas" }],
         warnings: [],
@@ -271,14 +279,16 @@ describe("CLI commands, policies, and entity references", () => {
 
     expect(
       parseReviewedAnnouncementAudience(
-        { scope: "global", recipients: [] },
+        { actor_id: actorId, scope: "global", recipients: [] },
         [],
+        actorId,
         "global",
         "",
       ),
     ).toEqual({
       ok: true,
       audience: {
+        actorId,
         scope: "global",
         projectId: "",
         projectEpoch: 0,
@@ -287,42 +297,129 @@ describe("CLI commands, policies, and entity references", () => {
       },
     });
 
+    // Reject missing active binding, missing response actor, or another actor
+    expect(
+      parseReviewedAnnouncementAudience(
+        { actor_id: actorId, scope: "global", recipients: [] },
+        [],
+        "",
+        "global",
+        "",
+      ).ok,
+    ).toBe(false);
+
+    expect(
+      parseReviewedAnnouncementAudience(
+        { scope: "global", recipients: [] },
+        [],
+        actorId,
+        "global",
+        "",
+      ).ok,
+    ).toBe(false);
+
     expect(
       parseReviewedAnnouncementAudience(
         {
+          actor_id: otherActorId,
+          scope: "project",
+          project_id: projectId,
+          project_epoch: 2,
+          recipients: [{ agent_id: "agent_22222222222222222222222222222222", name: "Atlas" }],
+        },
+        [],
+        actorId,
+        "project",
+        projectId,
+        2,
+      ),
+    ).toEqual({
+      ok: false,
+      message: "Audience preview response was generated for a different actor.",
+      errorCode: "conflict",
+    });
+
+    // Reject self listed in recipients
+    expect(
+      parseReviewedAnnouncementAudience(
+        {
+          actor_id: actorId,
+          scope: "global",
+          recipients: [{ agent_id: actorId, name: "Self" }],
+        },
+        [],
+        actorId,
+        "global",
+        "",
+      ).ok,
+    ).toBe(false);
+
+    // Reject stale project epoch older than known epoch
+    expect(
+      parseReviewedAnnouncementAudience(
+        {
+          actor_id: actorId,
+          scope: "project",
+          project_id: projectId,
+          project_epoch: 1,
+          recipients: [{ agent_id: "agent_22222222222222222222222222222222", name: "Atlas" }],
+        },
+        [],
+        actorId,
+        "project",
+        projectId,
+        2,
+      ),
+    ).toEqual({
+      ok: false,
+      message: "Audience preview returned stale project epoch 1 (current known epoch is 2).",
+      errorCode: "conflict",
+    });
+
+    expect(
+      parseReviewedAnnouncementAudience(
+        {
+          actor_id: actorId,
           scope: "project",
           project_id: "project_other",
           project_epoch: 2,
           recipients: [],
         },
         [],
+        actorId,
         "project",
         "project_expected",
+        2,
       ).ok,
     ).toBe(false);
 
     expect(
       parseReviewedAnnouncementAudience(
         {
+          actor_id: actorId,
           scope: "project",
           project_id: "project_expected",
           project_epoch: 0,
           recipients: [],
         },
         [],
+        actorId,
         "project",
         "project_expected",
+        2,
       ).ok,
     ).toBe(false);
 
     expect(
       parseReviewedAnnouncementAudience(
         {
+          actor_id: actorId,
           scope: "global",
           project_epoch: 1,
           recipients: [],
         },
         [],
+        actorId,
         "global",
         "",
       ).ok,
@@ -331,9 +428,11 @@ describe("CLI commands, policies, and entity references", () => {
     expect(
       parseReviewedAnnouncementAudience(
         {
+          actor_id: actorId,
           scope: "global",
         },
         [],
+        actorId,
         "global",
         "",
       ).ok,
@@ -342,6 +441,7 @@ describe("CLI commands, policies, and entity references", () => {
     expect(
       parseReviewedAnnouncementAudience(
         {
+          actor_id: actorId,
           scope: "global",
           recipients: [
             { agent_id: "agent_22222222222222222222222222222222", name: "Atlas" },
@@ -349,10 +449,28 @@ describe("CLI commands, policies, and entity references", () => {
           ],
         },
         [],
+        actorId,
         "global",
         "",
       ).ok,
     ).toBe(false);
+
+    expect(
+      resolveKnownProjectEpoch(
+        projectId,
+        [
+          { id: projectId, epoch: 2 },
+          { id: "project_other", epoch: 9 },
+        ],
+        { id: projectId, epoch: 4 },
+      ),
+    ).toBe(4);
+    expect(
+      resolveKnownProjectEpoch(projectId, [{ id: projectId, epoch: 3 }], {
+        project: { id: projectId, epoch: 2 },
+      }),
+    ).toBe(3);
+    expect(resolveKnownProjectEpoch(projectId, [{ id: "project_other", epoch: 5 }])).toBeUndefined();
 
     expect(
       formatAnnouncementPreviewError({

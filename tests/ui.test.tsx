@@ -1,5 +1,6 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { queryKey } from "../shared/commands";
 import { App } from "../src/App";
 
 interface Deferred<T> {
@@ -163,14 +164,32 @@ function setupConnectedHarness(opts: {
     return makeResponse(200, { ok: true });
   });
 
+  const wsInstances: Array<{
+    onmessage: ((ev: { data: string }) => void) | null;
+    close: () => void;
+  }> = [];
   vi.stubGlobal("fetch", fetchMock);
   vi.stubGlobal(
     "WebSocket",
     class {
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onopen: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor() {
+        wsInstances.push(this);
+      }
       close() {}
     },
   );
-  return { fetchMock, snapshot };
+  const emitWs = (payload: unknown) => {
+    const encoded = JSON.stringify(payload);
+    act(() => {
+      for (const ws of wsInstances) {
+        ws.onmessage?.({ data: encoded });
+      }
+    });
+  };
+  return { fetchMock, snapshot, projects, emitWs };
 }
 
 afterEach(() => {
@@ -792,5 +811,495 @@ describe("Foundation React UI", () => {
     expect(within(card).queryByText("SimFounder")).not.toBeInTheDocument();
     expect(within(card).queryByText("SimWorker")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Send announcement/i })).toBeDisabled();
+  }, 15_000);
+
+  it("rejects announcement previews for another actor or missing actor and keeps Send disabled until a matching preview succeeds", async () => {
+    let callCount = 0;
+    setupConnectedHarness({
+      onAudienceQuery: async (query) => {
+        callCount += 1;
+        if (query.scope === "project") {
+          if (callCount === 1) {
+            // Different actor at current epoch 2 -> must be rejected
+            return makeResponse(200, {
+              ok: true,
+              response: {
+                data: {
+                  actor_id: DELEGATE_ID,
+                  scope: "project",
+                  project_id: PROJECT_ALPHA_ID,
+                  project_epoch: 2,
+                  recipients: [{ agent_id: WORKER_ID, name: "SimWorker" }],
+                },
+                warnings: [],
+              },
+            });
+          }
+          if (callCount === 2) {
+            // Missing actor_id -> must be rejected
+            return makeResponse(200, {
+              ok: true,
+              response: {
+                data: {
+                  scope: "project",
+                  project_id: PROJECT_ALPHA_ID,
+                  project_epoch: 2,
+                  recipients: [{ agent_id: WORKER_ID, name: "SimWorker" }],
+                },
+                warnings: [],
+              },
+            });
+          }
+          return makeResponse(200, {
+            ok: true,
+            response: {
+              data: {
+                actor_id: FOUNDER_ID,
+                scope: "project",
+                project_id: PROJECT_ALPHA_ID,
+                project_epoch: 2,
+                recipients: [{ agent_id: DELEGATE_ID, name: "SimDelegate" }],
+              },
+              warnings: [],
+            },
+          });
+        }
+        // Global scope: first response for another actor, second for active binding
+        if (callCount === 4) {
+          return makeResponse(200, {
+            ok: true,
+            response: {
+              data: {
+                actor_id: DELEGATE_ID,
+                scope: "global",
+                project_id: "",
+                project_epoch: 0,
+                recipients: [{ agent_id: WORKER_ID, name: "SimWorker" }],
+              },
+              warnings: [],
+            },
+          });
+        }
+        return makeResponse(200, {
+          ok: true,
+          response: {
+            data: {
+              actor_id: FOUNDER_ID,
+              scope: "global",
+              project_id: "",
+              project_epoch: 0,
+              recipients: [{ agent_id: DELEGATE_ID, name: "SimDelegate" }],
+            },
+            warnings: [],
+          },
+        });
+      },
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Manage projects/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Announce to project/i }));
+
+    let card = await screen.findByTestId("announcement-audience-card");
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "error"));
+    expect(within(card).getByRole("alert")).toHaveTextContent(/different actor/i);
+    expect(within(card).queryByText(/Reviewed Audience/i)).not.toBeInTheDocument();
+    expect(within(card).queryByText("SimWorker")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Send announcement/i })).toBeDisabled();
+
+    // Retry returns missing actor_id -> still error, Send disabled
+    fireEvent.click(within(card).getByRole("button", { name: /Retry preview/i }));
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "error"));
+    expect(within(card).getByRole("alert")).toHaveTextContent(/did not include an actor ID/i);
+    expect(within(card).queryByText("SimWorker")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Send announcement/i })).toBeDisabled();
+
+    // Retry returns active actor -> populated and Send enabled
+    fireEvent.click(within(card).getByRole("button", { name: /Retry preview/i }));
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "populated"));
+    expect(within(card).getByText("Reviewed Audience (Epoch 2)")).toBeInTheDocument();
+    expect(within(card).getByText("SimDelegate")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Send to 1 recipient$/i })).toBeEnabled();
+
+    // Global scope also rejects mismatched actor until a valid retry succeeds
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByTestId("sidebar-agents"));
+    fireEvent.click(await screen.findByRole("button", { name: /^Announce$/i }));
+    card = await screen.findByTestId("announcement-audience-card");
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "error"));
+    expect(within(card).getByRole("alert")).toHaveTextContent(/different actor/i);
+    expect(within(card).queryByText("SimWorker")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Send announcement/i })).toBeDisabled();
+
+    fireEvent.click(within(card).getByRole("button", { name: /Retry preview/i }));
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "populated"));
+    expect(within(card).getByText("Reviewed Audience (Global)")).toBeInTheDocument();
+    expect(within(card).getByText("SimDelegate")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Send to 1 recipient$/i })).toBeEnabled();
+  }, 15_000);
+
+  it("rejects previews older than the known project epoch and invalidates reviewed recipients when the epoch advances", async () => {
+    const queryLog: Array<Deferred<ReturnType<typeof makeResponse>>> = [];
+    const sendPayloads: Array<Record<string, unknown>> = [];
+    const harness = setupConnectedHarness({
+      onAudienceQuery: () => {
+        const d = deferred<ReturnType<typeof makeResponse>>();
+        queryLog.push(d);
+        return d.promise;
+      },
+      onMutate: async (payload) => {
+        if (payload.mutation.kind === "announcementSend") {
+          sendPayloads.push(payload.mutation.body ?? {});
+        }
+        return makeResponse(200, {
+          ok: true,
+          response: {
+            data: {
+              id: "announcement_epoch_4",
+              scope: "project",
+              project_id: PROJECT_ALPHA_ID,
+              kind: "notice",
+              created_at: 1797646100,
+              deliveries: [{ agent_id: WORKER_ID, message_id: "message_e4" }],
+            },
+            warnings: [],
+          },
+          proposal: {
+            id: "ui_ann_epoch_4",
+            state: "accepted",
+            result: { id: "announcement_epoch_4" },
+            warnings: [],
+          },
+          snapshot: harness.snapshot,
+        });
+      },
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Manage projects/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Announce to project/i }));
+
+    const card = await screen.findByTestId("announcement-audience-card");
+    expect(queryLog).toHaveLength(1);
+
+    // 1. Alpha is already at epoch 2, so an epoch 1 preview must be rejected and Send disabled
+    queryLog[0].resolve(
+      makeResponse(200, {
+        ok: true,
+        response: {
+          data: {
+            actor_id: FOUNDER_ID,
+            scope: "project",
+            project_id: PROJECT_ALPHA_ID,
+            project_epoch: 1,
+            recipients: [{ agent_id: DELEGATE_ID, name: "SimDelegate" }],
+          },
+          warnings: [],
+        },
+      }),
+    );
+
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "error"));
+    expect(within(card).getByRole("alert")).toHaveTextContent(/stale project epoch 1.*2/i);
+    expect(within(card).queryByText(/Reviewed Audience/i)).not.toBeInTheDocument();
+    expect(within(card).queryByText("SimDelegate")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Send announcement/i })).toBeDisabled();
+
+    // 2. Retry succeeds with current epoch 2 -> reviewed and Send enabled
+    fireEvent.click(within(card).getByRole("button", { name: /Retry preview/i }));
+    expect(queryLog).toHaveLength(2);
+    queryLog[1].resolve(
+      makeResponse(200, {
+        ok: true,
+        response: {
+          data: {
+            actor_id: FOUNDER_ID,
+            scope: "project",
+            project_id: PROJECT_ALPHA_ID,
+            project_epoch: 2,
+            recipients: [{ agent_id: DELEGATE_ID, name: "SimDelegate" }],
+          },
+          warnings: [],
+        },
+      }),
+    );
+
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "populated"));
+    expect(within(card).getByText("Reviewed Audience (Epoch 2)")).toBeInTheDocument();
+    expect(within(card).getByText("SimDelegate")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Send to 1 recipient$/i })).toBeEnabled();
+
+    // 3. Known project epoch advances to 3 via live projects observation -> immediately invalidates reviewed recipients
+    harness.emitWs({
+      type: "observation",
+      event: {
+        type: "snapshot",
+        queryKey: queryKey({ kind: "projects" }),
+        query: { kind: "projects" },
+        response: {
+          data: {
+            items: harness.projects.map((p) =>
+              p.id === PROJECT_ALPHA_ID ? { ...p, epoch: 3, revision: 3 } : p,
+            ),
+          },
+          warnings: [],
+        },
+      },
+    });
+
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "error"));
+    expect(within(card).getByRole("alert")).toHaveTextContent(/Project epoch advanced from 2 to 3/i);
+    expect(within(card).queryByText(/Reviewed Audience/i)).not.toBeInTheDocument();
+    expect(within(card).queryByText("SimDelegate")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Send announcement/i })).toBeDisabled();
+
+    // 4. Retry returning stale epoch 2 is still rejected while known epoch is 3
+    fireEvent.click(within(card).getByRole("button", { name: /Retry preview/i }));
+    expect(queryLog).toHaveLength(3);
+    queryLog[2].resolve(
+      makeResponse(200, {
+        ok: true,
+        response: {
+          data: {
+            actor_id: FOUNDER_ID,
+            scope: "project",
+            project_id: PROJECT_ALPHA_ID,
+            project_epoch: 2,
+            recipients: [{ agent_id: DELEGATE_ID, name: "SimDelegate" }],
+          },
+          warnings: [],
+        },
+      }),
+    );
+
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "error"));
+    expect(within(card).getByRole("alert")).toHaveTextContent(/stale project epoch 2.*3/i);
+    expect(within(card).queryByText("SimDelegate")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Send announcement/i })).toBeDisabled();
+
+    // 5. While retry #4 is in flight, single-project observation advances Alpha to epoch 4;
+    // resolving #4 with epoch 3 must be rejected
+    fireEvent.click(within(card).getByRole("button", { name: /Retry preview/i }));
+    expect(queryLog).toHaveLength(4);
+    expect(card).toHaveAttribute("data-preview-status", "loading");
+
+    harness.emitWs({
+      type: "observation",
+      event: {
+        type: "snapshot",
+        queryKey: queryKey({ kind: "project", id: PROJECT_ALPHA_ID }),
+        query: { kind: "project", id: PROJECT_ALPHA_ID },
+        response: {
+          data: { ...harness.projects[0], epoch: 4, revision: 4 },
+          warnings: [],
+        },
+      },
+    });
+
+    queryLog[3].resolve(
+      makeResponse(200, {
+        ok: true,
+        response: {
+          data: {
+            actor_id: FOUNDER_ID,
+            scope: "project",
+            project_id: PROJECT_ALPHA_ID,
+            project_epoch: 3,
+            recipients: [{ agent_id: DELEGATE_ID, name: "SimDelegate" }],
+          },
+          warnings: [],
+        },
+      }),
+    );
+
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "error"));
+    expect(within(card).getByRole("alert")).toHaveTextContent(/stale project epoch 3.*4/i);
+    expect(within(card).queryByText("SimDelegate")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Send announcement/i })).toBeDisabled();
+
+    // 6. Fresh retry returns epoch 4 with updated recipient -> re-enables Send and sends epoch 4 once
+    fireEvent.click(within(card).getByRole("button", { name: /Retry preview/i }));
+    expect(queryLog).toHaveLength(5);
+    queryLog[4].resolve(
+      makeResponse(200, {
+        ok: true,
+        response: {
+          data: {
+            actor_id: FOUNDER_ID,
+            scope: "project",
+            project_id: PROJECT_ALPHA_ID,
+            project_epoch: 4,
+            recipients: [{ agent_id: WORKER_ID, name: "SimWorker" }],
+          },
+          warnings: [],
+        },
+      }),
+    );
+
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "populated"));
+    expect(within(card).getByText("Reviewed Audience (Epoch 4)")).toBeInTheDocument();
+    expect(within(card).getByText("SimWorker")).toBeInTheDocument();
+    expect(within(card).queryByText("SimDelegate")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Informational notice" }));
+    fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Epoch 4 Update" } });
+    fireEvent.change(screen.getByLabelText("Body (Markdown)"), {
+      target: { value: "Updated audience reviewed at epoch 4." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Send to 1 recipient$/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("announcement-audience-card")).not.toBeInTheDocument();
+    });
+    expect(sendPayloads).toEqual([
+      {
+        scope: "project",
+        project_id: PROJECT_ALPHA_ID,
+        project_epoch: 4,
+        kind: "notice",
+        title: "Epoch 4 Update",
+        body: "Updated audience reviewed at epoch 4.",
+        recipient_ids: [WORKER_ID],
+        attachment_ids: [],
+      },
+    ]);
+  }, 15_000);
+
+  it("invalidates empty reviewed audiences on epoch advance and re-validates when active binding changes", async () => {
+    const queryLog: Array<Deferred<ReturnType<typeof makeResponse>>> = [];
+    const harness = setupConnectedHarness({
+      onAudienceQuery: () => {
+        const d = deferred<ReturnType<typeof makeResponse>>();
+        queryLog.push(d);
+        return d.promise;
+      },
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /Manage projects/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Announce to project/i }));
+
+    const card = await screen.findByTestId("announcement-audience-card");
+    expect(queryLog).toHaveLength(1);
+
+    // 1. Empty reviewed audience at epoch 2
+    queryLog[0].resolve(
+      makeResponse(200, {
+        ok: true,
+        response: {
+          data: {
+            actor_id: FOUNDER_ID,
+            scope: "project",
+            project_id: PROJECT_ALPHA_ID,
+            project_epoch: 2,
+            recipients: [],
+          },
+          warnings: [],
+        },
+      }),
+    );
+
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "empty"));
+    expect(within(card).getByText("Reviewed Audience (Epoch 2)")).toBeInTheDocument();
+    expect(within(card).getByText("No active recipients resolved.")).toBeInTheDocument();
+
+    // 2. Project epoch advances to 3 -> stale empty preview is invalidated too
+    harness.emitWs({
+      type: "observation",
+      event: {
+        type: "snapshot",
+        queryKey: queryKey({ kind: "projects" }),
+        query: { kind: "projects" },
+        response: {
+          data: {
+            items: harness.projects.map((p) =>
+              p.id === PROJECT_ALPHA_ID ? { ...p, epoch: 3, revision: 3 } : p,
+            ),
+          },
+          warnings: [],
+        },
+      },
+    });
+
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "error"));
+    expect(within(card).queryByText(/Reviewed Audience/i)).not.toBeInTheDocument();
+    expect(within(card).queryByText(/No active recipients resolved/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Send announcement/i })).toBeDisabled();
+
+    // 3. Retry at epoch 3 succeeds populated for FOUNDER_ID
+    fireEvent.click(within(card).getByRole("button", { name: /Retry preview/i }));
+    expect(queryLog).toHaveLength(2);
+    queryLog[1].resolve(
+      makeResponse(200, {
+        ok: true,
+        response: {
+          data: {
+            actor_id: FOUNDER_ID,
+            scope: "project",
+            project_id: PROJECT_ALPHA_ID,
+            project_epoch: 3,
+            recipients: [{ agent_id: DELEGATE_ID, name: "SimDelegate" }],
+          },
+          warnings: [],
+        },
+      }),
+    );
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "populated"));
+    expect(screen.getByRole("button", { name: /Send to 1 recipient$/i })).toBeEnabled();
+
+    // 4. Active binding switches to DELEGATE_ID -> immediately clears FOUNDER_ID preview and refetches
+    harness.emitWs({
+      type: "connection_snapshot",
+      snapshot: buildConnectedSnapshot({ id: DELEGATE_ID, name: "SimDelegate", founder: false }),
+    });
+
+    await waitFor(() => expect(queryLog).toHaveLength(3));
+    expect(card).toHaveAttribute("data-preview-status", "loading");
+    expect(within(card).queryByText("SimDelegate")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Send announcement/i })).toBeDisabled();
+
+    // Stale response still tagged for FOUNDER_ID must be rejected under DELEGATE_ID binding
+    queryLog[2].resolve(
+      makeResponse(200, {
+        ok: true,
+        response: {
+          data: {
+            actor_id: FOUNDER_ID,
+            scope: "project",
+            project_id: PROJECT_ALPHA_ID,
+            project_epoch: 3,
+            recipients: [{ agent_id: WORKER_ID, name: "SimWorker" }],
+          },
+          warnings: [],
+        },
+      }),
+    );
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "error"));
+    expect(within(card).getByRole("alert")).toHaveTextContent(/different actor/i);
+    expect(within(card).queryByText("SimWorker")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Send announcement/i })).toBeDisabled();
+
+    // Retry returning DELEGATE_ID at epoch 3 succeeds
+    fireEvent.click(within(card).getByRole("button", { name: /Retry preview/i }));
+    expect(queryLog).toHaveLength(4);
+    queryLog[3].resolve(
+      makeResponse(200, {
+        ok: true,
+        response: {
+          data: {
+            actor_id: DELEGATE_ID,
+            scope: "project",
+            project_id: PROJECT_ALPHA_ID,
+            project_epoch: 3,
+            recipients: [{ agent_id: WORKER_ID, name: "SimWorker" }],
+          },
+          warnings: [],
+        },
+      }),
+    );
+    await waitFor(() => expect(card).toHaveAttribute("data-preview-status", "populated"));
+    expect(within(card).getByText("Reviewed Audience (Epoch 3)")).toBeInTheDocument();
+    expect(within(card).getByText("SimWorker")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Send to 1 recipient$/i })).toBeEnabled();
   }, 15_000);
 });

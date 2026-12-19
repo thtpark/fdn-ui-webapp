@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Megaphone, RefreshCw, X } from "lucide-react";
-import type { AnnouncementRequest, JSONValue, ReadQuery } from "@shared/types";
+import type { AnnouncementRequest, JSONObject, JSONValue, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
 import { ApiError, api } from "../api/client";
 import { useApp } from "../state/AppContext";
@@ -17,6 +17,7 @@ export interface ReviewedAnnouncementRecipient {
 }
 
 export interface ReviewedAnnouncementAudience {
+  actorId: string;
   scope: "global" | "project";
   projectId: string;
   projectEpoch: number;
@@ -51,15 +52,75 @@ export type AnnouncementPreviewState =
       audience: ReviewedAnnouncementAudience;
     };
 
+function maxPositiveInt(...values: Array<number | undefined>): number | undefined {
+  let best: number | undefined;
+  for (const value of values) {
+    if (value !== undefined && Number.isInteger(value) && value > 0) {
+      best = best === undefined ? value : Math.max(best, value);
+    }
+  }
+  return best;
+}
+
+export function resolveKnownProjectEpoch(
+  projectId: string,
+  projects: JSONObject[],
+  projectResourceValue?: JSONValue,
+): number | undefined {
+  if (!projectId) return undefined;
+  let best: number | undefined;
+  const consider = (candidate: JSONObject | undefined) => {
+    if (!candidate) return;
+    const id = asString(candidate.id);
+    if (id && id !== projectId) return;
+    const epoch = asNumber(candidate.epoch);
+    best = maxPositiveInt(best, epoch);
+  };
+  for (const project of projects) {
+    if (asString(project.id) === projectId) {
+      consider(project);
+    }
+  }
+  const detailObj = asObject(projectResourceValue);
+  if (detailObj) {
+    consider(asObject(detailObj.project) ?? detailObj);
+  }
+  return best;
+}
+
 export function parseReviewedAnnouncementAudience(
   data: JSONValue | undefined,
   warnings: string[],
+  expectedActorId: string,
   expectedScope: "global" | "project",
   expectedProjectId: string,
-): { ok: true; audience: ReviewedAnnouncementAudience } | { ok: false; message: string } {
+  minProjectEpoch?: number,
+):
+  | { ok: true; audience: ReviewedAnnouncementAudience }
+  | { ok: false; message: string; errorCode?: string } {
+  const normalizedExpectedActorId = expectedActorId.trim();
+  if (!normalizedExpectedActorId) {
+    return {
+      ok: false,
+      message: "Active identity binding is unavailable to verify the audience preview.",
+    };
+  }
+
   const obj = asObject(data);
   if (!obj) {
     return { ok: false, message: "Audience preview returned an invalid response." };
+  }
+
+  const responseActorId = asString(obj.actor_id)?.trim() ?? "";
+  if (!responseActorId) {
+    return { ok: false, message: "Audience preview response did not include an actor ID." };
+  }
+  if (responseActorId !== normalizedExpectedActorId) {
+    return {
+      ok: false,
+      message: "Audience preview response was generated for a different actor.",
+      errorCode: "conflict",
+    };
   }
 
   const responseScope = asString(obj.scope);
@@ -81,6 +142,18 @@ export function parseReviewedAnnouncementAudience(
   if (expectedScope === "project") {
     if (rawEpoch === undefined || !Number.isInteger(rawEpoch) || rawEpoch <= 0) {
       return { ok: false, message: "Audience preview returned an invalid project epoch." };
+    }
+    if (
+      minProjectEpoch !== undefined &&
+      Number.isInteger(minProjectEpoch) &&
+      minProjectEpoch > 0 &&
+      rawEpoch < minProjectEpoch
+    ) {
+      return {
+        ok: false,
+        message: `Audience preview returned stale project epoch ${rawEpoch} (current known epoch is ${minProjectEpoch}).`,
+        errorCode: "conflict",
+      };
     }
     projectEpoch = rawEpoch;
   } else {
@@ -104,6 +177,12 @@ export function parseReviewedAnnouncementAudience(
     if (!id || seen.has(id)) {
       return { ok: false, message: "Audience preview returned malformed or duplicate recipients." };
     }
+    if (id === normalizedExpectedActorId) {
+      return {
+        ok: false,
+        message: "Audience preview unexpectedly included the active actor as a recipient.",
+      };
+    }
     seen.add(id);
     recipients.push({
       id,
@@ -114,6 +193,7 @@ export function parseReviewedAnnouncementAudience(
   return {
     ok: true,
     audience: {
+      actorId: responseActorId,
       scope: expectedScope,
       projectId: expectedScope === "project" ? expectedProjectId : "",
       projectEpoch,
@@ -147,16 +227,32 @@ function buildTargetKey(
 }
 
 export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ request }) => {
-  const { closeAnnouncement, executeMutation, manualAvailable, writing, snapshot, projects } =
-    useApp();
+  const {
+    closeAnnouncement,
+    executeMutation,
+    manualAvailable,
+    writing,
+    snapshot,
+    projects,
+    getResource,
+  } = useApp();
   const [kind, setKind] = useState<"request" | "notice" | "upgrade-request">("request");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [reloadToken, setReloadToken] = useState(0);
+  const [observedProjectEpochs, setObservedProjectEpochs] = useState<Record<string, number>>({});
 
-  const actorKey = snapshot.binding?.agent_id ?? snapshot.actor?.id ?? "";
+  const boundActorId = snapshot.binding?.agent_id?.trim() ?? "";
+  const snapshotActorId = snapshot.actor?.id?.trim() ?? "";
+  const activeActorId =
+    boundActorId && (!snapshotActorId || snapshotActorId === boundActorId) ? boundActorId : "";
+  const bindingKey = snapshot.binding
+    ? `${snapshot.binding.instance_id}:${snapshot.binding.agent_id}:${snapshot.binding.device_id}:${snapshot.binding.generation}`
+    : "";
+  const actorTargetKey = bindingKey || activeActorId;
+
   const requestKey = `${request.id}:${request.scope}:${request.projectId ?? ""}`;
   const [projectSelection, setProjectSelection] = useState<{
     requestKey: string;
@@ -173,7 +269,29 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
         ? projectSelection.projectId
         : (request.projectId ?? "")
       : "";
-  const activeTargetKey = buildTargetKey(actorKey, activeScope, activeProjectId);
+  const activeTargetKey = buildTargetKey(actorTargetKey, activeScope, activeProjectId);
+  const projectEpochKey =
+    activeScope === "project" && activeProjectId
+      ? `${snapshot.binding?.instance_id ?? ""}|${activeProjectId}`
+      : "";
+  const activeProjectResource =
+    activeScope === "project" && activeProjectId
+      ? getResource({ kind: "project", id: activeProjectId }).value
+      : undefined;
+  const knownProjectEpoch = useMemo(
+    () =>
+      activeScope === "project"
+        ? resolveKnownProjectEpoch(activeProjectId, projects, activeProjectResource)
+        : undefined,
+    [activeScope, activeProjectId, projects, activeProjectResource],
+  );
+  const effectiveKnownProjectEpoch =
+    activeScope === "project"
+      ? maxPositiveInt(
+          knownProjectEpoch,
+          projectEpochKey ? observedProjectEpochs[projectEpochKey] : undefined,
+        )
+      : undefined;
 
   const [preview, setPreview] = useState<AnnouncementPreviewState>(() => ({
     status: "loading",
@@ -186,6 +304,8 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
   const sendingRef = useRef(false);
   const sentRef = useRef(false);
   const mountedRef = useRef(true);
+  const knownProjectEpochRef = useRef<number | undefined>(effectiveKnownProjectEpoch);
+  knownProjectEpochRef.current = effectiveKnownProjectEpoch;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -197,6 +317,16 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
   useEffect(() => {
     sentRef.current = false;
   }, [request.id]);
+
+  useEffect(() => {
+    if (!projectEpochKey || knownProjectEpoch === undefined) return;
+    setObservedProjectEpochs((prev) => {
+      const existing = prev[projectEpochKey] ?? 0;
+      return knownProjectEpoch > existing
+        ? { ...prev, [projectEpochKey]: knownProjectEpoch }
+        : prev;
+    });
+  }, [projectEpochKey, knownProjectEpoch]);
 
   const projectOptions = useMemo(() => {
     const list: Array<{ id: string; name: string }> = [];
@@ -233,6 +363,23 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
     const controller = new AbortController();
 
     setSendError(null);
+    if (!activeActorId) {
+      setPreview({
+        status: "error",
+        targetKey: activeTargetKey,
+        scope: activeScope,
+        projectId: activeProjectId,
+        message: !boundActorId
+          ? "Active identity binding is unavailable to verify the audience preview."
+          : "Active actor does not match the current identity binding.",
+      });
+      return () => {
+        cancelled = true;
+        requestSeqRef.current += 1;
+        controller.abort();
+      };
+    }
+
     if (activeScope === "project" && !activeProjectId) {
       setPreview({
         status: "error",
@@ -267,8 +414,10 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
         const parsed = parseReviewedAnnouncementAudience(
           res.response?.data,
           res.response?.warnings ?? [],
+          activeActorId,
           activeScope,
           activeProjectId,
+          activeScope === "project" ? knownProjectEpochRef.current : undefined,
         );
         if (!parsed.ok) {
           setPreview({
@@ -277,8 +426,16 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
             scope: activeScope,
             projectId: activeProjectId,
             message: parsed.message,
+            errorCode: parsed.errorCode,
           });
           return;
+        }
+        if (activeScope === "project" && projectEpochKey) {
+          const observedEpoch = parsed.audience.projectEpoch;
+          setObservedProjectEpochs((prev) => {
+            const existing = prev[projectEpochKey] ?? 0;
+            return observedEpoch > existing ? { ...prev, [projectEpochKey]: observedEpoch } : prev;
+          });
         }
         setPreview({
           status: parsed.audience.recipients.length === 0 ? "empty" : "populated",
@@ -314,17 +471,104 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
       requestSeqRef.current += 1;
       controller.abort();
     };
-  }, [activeTargetKey, activeScope, activeProjectId, request.id, reloadToken]);
+  }, [
+    activeTargetKey,
+    activeActorId,
+    boundActorId,
+    activeScope,
+    activeProjectId,
+    projectEpochKey,
+    request.id,
+    reloadToken,
+  ]);
 
-  const effectivePreview: AnnouncementPreviewState =
-    preview.targetKey === activeTargetKey
-      ? preview
-      : {
-          status: "loading",
+  useEffect(() => {
+    if (preview.targetKey !== activeTargetKey) return;
+    if (preview.status !== "empty" && preview.status !== "populated") return;
+    if (preview.audience.actorId !== activeActorId) {
+      setPreview({
+        status: "error",
+        targetKey: activeTargetKey,
+        scope: activeScope,
+        projectId: activeProjectId,
+        message: "Audience preview response was generated for a different actor.",
+        errorCode: "conflict",
+      });
+      return;
+    }
+    if (
+      activeScope === "project" &&
+      effectiveKnownProjectEpoch !== undefined &&
+      preview.audience.projectEpoch < effectiveKnownProjectEpoch
+    ) {
+      setPreview({
+        status: "error",
+        targetKey: activeTargetKey,
+        scope: activeScope,
+        projectId: activeProjectId,
+        message: `Project epoch advanced from ${preview.audience.projectEpoch} to ${effectiveKnownProjectEpoch}; retry preview to review the current audience.`,
+        errorCode: "conflict",
+      });
+    }
+  }, [preview, activeTargetKey, activeActorId, activeScope, activeProjectId, effectiveKnownProjectEpoch]);
+
+  const effectivePreview: AnnouncementPreviewState = (() => {
+    if (!activeActorId) {
+      return {
+        status: "error",
+        targetKey: activeTargetKey,
+        scope: activeScope,
+        projectId: activeProjectId,
+        message: !boundActorId
+          ? "Active identity binding is unavailable to verify the audience preview."
+          : "Active actor does not match the current identity binding.",
+      };
+    }
+    if (activeScope === "project" && !activeProjectId) {
+      return {
+        status: "error",
+        targetKey: activeTargetKey,
+        scope: activeScope,
+        projectId: activeProjectId,
+        message: "Choose a valid project to preview its announcement audience.",
+      };
+    }
+    if (preview.targetKey !== activeTargetKey) {
+      return {
+        status: "loading",
+        targetKey: activeTargetKey,
+        scope: activeScope,
+        projectId: activeProjectId,
+      };
+    }
+    if (preview.status === "empty" || preview.status === "populated") {
+      if (preview.audience.actorId !== activeActorId) {
+        return {
+          status: "error",
           targetKey: activeTargetKey,
           scope: activeScope,
           projectId: activeProjectId,
+          message: "Audience preview response was generated for a different actor.",
+          errorCode: "conflict",
         };
+      }
+      if (
+        activeScope === "project" &&
+        effectiveKnownProjectEpoch !== undefined &&
+        preview.audience.projectEpoch < effectiveKnownProjectEpoch
+      ) {
+        return {
+          status: "error",
+          targetKey: activeTargetKey,
+          scope: activeScope,
+          projectId: activeProjectId,
+          message: `Project epoch advanced from ${preview.audience.projectEpoch} to ${effectiveKnownProjectEpoch}; retry preview to review the current audience.`,
+          errorCode: "conflict",
+        };
+      }
+    }
+    return preview;
+  })();
 
   const manualModeReady =
     snapshot.connected &&
@@ -334,9 +578,14 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
   const canSend =
     manualAvailable &&
     manualModeReady &&
+    Boolean(activeActorId) &&
     !busy &&
     effectivePreview.status === "populated" &&
-    effectivePreview.audience.recipients.length > 0;
+    effectivePreview.audience.actorId === activeActorId &&
+    effectivePreview.audience.recipients.length > 0 &&
+    (effectivePreview.audience.scope !== "project" ||
+      effectiveKnownProjectEpoch === undefined ||
+      effectivePreview.audience.projectEpoch >= effectiveKnownProjectEpoch);
 
   const handleClose = () => {
     if (sendingRef.current || writing) return;
@@ -361,7 +610,7 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
     setProjectSelection({ requestKey, projectId: nextProjectId });
     setPreview({
       status: "loading",
-      targetKey: buildTargetKey(actorKey, "project", nextProjectId),
+      targetKey: buildTargetKey(actorTargetKey, "project", nextProjectId),
       scope: "project",
       projectId: nextProjectId,
     });
@@ -376,13 +625,37 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
   };
 
   const handleSend = async () => {
-    if (sendingRef.current || sentRef.current || writing || !manualAvailable || !manualModeReady) {
+    if (
+      sendingRef.current ||
+      sentRef.current ||
+      writing ||
+      !manualAvailable ||
+      !manualModeReady ||
+      !activeActorId
+    ) {
       return;
     }
     if (
       effectivePreview.status !== "populated" ||
+      effectivePreview.audience.actorId !== activeActorId ||
       effectivePreview.audience.recipients.length === 0
     ) {
+      return;
+    }
+    const latestKnownEpoch = knownProjectEpochRef.current;
+    if (
+      effectivePreview.audience.scope === "project" &&
+      latestKnownEpoch !== undefined &&
+      effectivePreview.audience.projectEpoch < latestKnownEpoch
+    ) {
+      setPreview({
+        status: "error",
+        targetKey: effectivePreview.targetKey,
+        scope: effectivePreview.audience.scope,
+        projectId: effectivePreview.audience.projectId,
+        message: `Project epoch advanced from ${effectivePreview.audience.projectEpoch} to ${latestKnownEpoch}; retry preview to review the current audience.`,
+        errorCode: "conflict",
+      });
       return;
     }
     setSendError(null);

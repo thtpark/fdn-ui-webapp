@@ -242,4 +242,35 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(renameBuiltin.data.error.code).toBe("invalid");
     expect(renameBuiltin.data.error.message).toMatch(/reserved built-in/i);
   });
+
+  it("rejects draft saves when key is blank or server is disconnected instead of falsely returning ok", async () => {
+    const blankKeyRes = await fetch(`${baseUrl}/api/drafts`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: "   ", value: { title: "Draft" } }),
+    });
+    const blankKeyData = (await blankKeyRes.json()) as { ok: boolean; error?: { code: string } };
+    expect(blankKeyRes.status).toBe(400);
+    expect(blankKeyData.ok).toBe(false);
+    expect(blankKeyData.error?.code).toBe("invalid");
+
+    const disconnectedServer = new FoundationLocalServer({ port: 0, initialPreview: false });
+    const bound = await disconnectedServer.start();
+    try {
+      const disconnectedRes = await fetch(`${bound.url}/api/drafts`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: "projectEdit:proj_1", value: { title: "Draft" } }),
+      });
+      const disconnectedData = (await disconnectedRes.json()) as {
+        ok: boolean;
+        error?: { code: string };
+      };
+      expect(disconnectedRes.status).toBe(400);
+      expect(disconnectedData.ok).toBe(false);
+      expect(disconnectedData.error?.code).toBe("prerequisite");
+    } finally {
+      await disconnectedServer.stop();
+    }
+  });
 });

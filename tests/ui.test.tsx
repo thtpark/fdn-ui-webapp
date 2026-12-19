@@ -4,12 +4,21 @@ import { App } from "../src/App";
 import { PREVIEW_IDS, PreviewCLIEngine } from "../shared/previewData";
 import type { CLIFailure, JSONValue, Mutation, ProposalRecord, ReadQuery } from "../shared/types";
 
+interface DraftSaveFailure {
+  status: number;
+  body?: unknown;
+  nonJson?: boolean;
+  networkError?: string;
+}
+
 interface MockBackend {
   engine: PreviewCLIEngine;
   drafts: Map<string, JSONValue>;
   mutateCalls: Array<{ mutation: Mutation; operationId?: string; draftKey?: string }>;
   proposals: ProposalRecord[];
   mutateDelayMs: number;
+  draftSaveFailure: DraftSaveFailure | null;
+  draftSaveAttempts: number;
 }
 
 function createConnectedMockBackend(): MockBackend {
@@ -23,6 +32,8 @@ function createConnectedMockBackend(): MockBackend {
     mutateCalls,
     proposals,
     mutateDelayMs: 0,
+    draftSaveFailure: null,
+    draftSaveAttempts: 0,
   };
 
   const binding = {
@@ -85,6 +96,32 @@ function createConnectedMockBackend(): MockBackend {
         return jsonRes(200, { ok: true, draft: drafts.get(key) ?? null });
       }
       if (url.pathname === "/api/drafts" && method === "PUT") {
+        backend.draftSaveAttempts += 1;
+        if (backend.draftSaveFailure) {
+          if (backend.draftSaveFailure.networkError) {
+            throw new Error(backend.draftSaveFailure.networkError);
+          }
+          if (backend.draftSaveFailure.nonJson) {
+            return {
+              ok: false,
+              status: backend.draftSaveFailure.status,
+              json: async () => {
+                throw new SyntaxError("Unexpected end of JSON input");
+              },
+            };
+          }
+          return jsonRes(
+            backend.draftSaveFailure.status,
+            backend.draftSaveFailure.body ?? {
+              ok: false,
+              error: {
+                code: "unavailable",
+                message: "Draft storage unavailable",
+                retryable: true,
+              },
+            },
+          );
+        }
         drafts.set(rawBody.key, rawBody.value);
         return jsonRes(200, { ok: true });
       }
@@ -404,5 +441,227 @@ describe("Foundation React UI", () => {
     });
     expect(screen.getByRole("heading", { level: 1, name: "Fresh Initiative" })).toBeInTheDocument();
     expect(screen.getAllByText("Brand new project scope.").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("surfaces draft save failure after stale conflict, keeps editor open on Keep draft & close, and succeeds on retry", async () => {
+    const backend = createConnectedMockBackend();
+    render(<App />);
+    await openProjectsView();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit project" }));
+    const titleInput = await screen.findByLabelText(/Title \/ Name/i);
+    const descInput = screen.getByLabelText(/Description/i);
+    const archiveBox = screen.getByLabelText(/Archive this record/i);
+    const reasonInput = screen.getByLabelText(/Non-secret reason/i);
+
+    fireEvent.change(titleInput, { target: { value: "Preserved After 503 Name" } });
+    fireEvent.change(descInput, { target: { value: "Preserved description across failed draft writes" } });
+    fireEvent.click(archiveBox);
+    fireEvent.change(reasonInput, { target: { value: "Archive after review" } });
+
+    // Concurrent server edit advances revision 3 -> 4
+    backend.engine.mutate(
+      {
+        kind: "projectChange",
+        target: PREVIEW_IDS.project,
+        revision: 3,
+        body: {
+          name: "Newer Server Project",
+          description: "Server description stays intact",
+          archived: false,
+          reason: "Delegate concurrent edit",
+        },
+      },
+      "ui_concurrent_delegate_503_01",
+    );
+
+    // Draft storage fails with 503
+    backend.draftSaveFailure = {
+      status: 503,
+      body: {
+        ok: false,
+        error: {
+          code: "unavailable",
+          message: "Draft storage temporarily unavailable",
+          retryable: true,
+        },
+      },
+    };
+
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+
+    // Conflict and draft save failure both surface; editor must NOT falsely report saved
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/revision changed/i);
+    expect(alert).toHaveTextContent(/saving your local draft failed/i);
+    expect(alert).toHaveTextContent(/Draft storage temporarily unavailable/i);
+    expect(alert).not.toHaveTextContent(/draft is saved/i);
+    expect(screen.getByRole("button", { name: "Retry saving draft" })).toBeInTheDocument();
+    expect(backend.drafts.size).toBe(0);
+
+    // All edited fields remain intact
+    expect((screen.getByLabelText(/Title \/ Name/i) as HTMLInputElement).value).toBe("Preserved After 503 Name");
+    expect((screen.getByLabelText(/Description/i) as HTMLTextAreaElement).value).toBe(
+      "Preserved description across failed draft writes",
+    );
+    expect((screen.getByLabelText(/Archive this record/i) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText(/Non-secret reason/i) as HTMLInputElement).value).toBe("Archive after review");
+
+    // Clicking Keep draft & close while storage still returns 503 must keep editor open and retain all fields
+    const attemptsBeforeKeep = backend.draftSaveAttempts;
+    fireEvent.click(screen.getByRole("button", { name: /Keep draft & close/i }));
+    await waitFor(() => {
+      expect(backend.draftSaveAttempts).toBeGreaterThan(attemptsBeforeKeep);
+    });
+    expect(screen.getByRole("button", { name: "Publish" })).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(/saving your local draft failed/i);
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/draft is saved/i);
+    expect((screen.getByLabelText(/Title \/ Name/i) as HTMLInputElement).value).toBe("Preserved After 503 Name");
+    expect((screen.getByLabelText(/Description/i) as HTMLTextAreaElement).value).toBe(
+      "Preserved description across failed draft writes",
+    );
+    expect((screen.getByLabelText(/Archive this record/i) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText(/Non-secret reason/i) as HTMLInputElement).value).toBe("Archive after review");
+    expect(backend.drafts.size).toBe(0);
+
+    // Cancel opens discard confirmation; Keep draft & close inside confirmation also refuses to close on 503
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    const confirmCard = (await screen.findByText(/Discard unpublished changes\?/i)).closest(".card") as HTMLElement;
+    const attemptsBeforeConfirmKeep = backend.draftSaveAttempts;
+    fireEvent.click(within(confirmCard).getByRole("button", { name: /Keep draft & close/i }));
+    await waitFor(() => {
+      expect(backend.draftSaveAttempts).toBeGreaterThan(attemptsBeforeConfirmKeep);
+    });
+    expect(screen.getByRole("button", { name: "Publish" })).toBeInTheDocument();
+    expect((screen.getByLabelText(/Title \/ Name/i) as HTMLInputElement).value).toBe("Preserved After 503 Name");
+    expect((screen.getByLabelText(/Non-secret reason/i) as HTMLInputElement).value).toBe("Archive after review");
+
+    // Newer server record remains completely intact
+    expect(backend.engine.query({ kind: "project", id: PREVIEW_IDS.project }).data).toMatchObject({
+      name: "Newer Server Project",
+      description: "Server description stays intact",
+      archived: false,
+      revision: 4,
+    });
+
+    // Draft storage recovers -> Keep draft & close now saves and closes
+    backend.draftSaveFailure = null;
+    fireEvent.click(screen.getByRole("button", { name: /Keep draft & close/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    });
+    expect(backend.drafts.size).toBe(1);
+
+    // Underlying page reflects newer server Rev 4
+    expect(screen.getByRole("heading", { level: 1, name: "Newer Server Project" })).toBeInTheDocument();
+    expect(screen.getByText(/Rev 4/)).toBeInTheDocument();
+
+    // Reopen Edit project -> expected revision 4 and all edited fields restored
+    fireEvent.click(screen.getByRole("button", { name: "Edit project" }));
+    await screen.findByText(/Restored unpublished private draft/i);
+    expect(screen.getByText(/Expected revision: 4/)).toBeInTheDocument();
+    expect((screen.getByLabelText(/Title \/ Name/i) as HTMLInputElement).value).toBe("Preserved After 503 Name");
+    expect((screen.getByLabelText(/Description/i) as HTMLTextAreaElement).value).toBe(
+      "Preserved description across failed draft writes",
+    );
+    expect((screen.getByLabelText(/Archive this record/i) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText(/Non-secret reason/i) as HTMLInputElement).value).toBe("Archive after review");
+
+    // Publish succeeds on Rev 4 -> advances to Rev 5 and clears draft
+    const publishBtn = screen.getByRole("button", { name: "Publish" });
+    fireEvent.click(publishBtn);
+    await waitFor(() => {
+      expect(publishBtn).not.toBeInTheDocument();
+    });
+    expect(backend.drafts.size).toBe(0);
+    expect(backend.engine.query({ kind: "project", id: PREVIEW_IDS.project }).data).toMatchObject({
+      name: "Preserved After 503 Name",
+      description: "Preserved description across failed draft writes",
+      archived: true,
+      revision: 5,
+    });
+  });
+
+  it("supports in-place Retry saving draft after non-JSON 503 and allows explicit Discard to close", async () => {
+    const backend = createConnectedMockBackend();
+    render(<App />);
+    await openProjectsView();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit project" }));
+    fireEvent.change(await screen.findByLabelText(/Title \/ Name/i), {
+      target: { value: "Inline Retry Project" },
+    });
+    fireEvent.change(screen.getByLabelText(/Description/i), {
+      target: { value: "Retry draft write in place" },
+    });
+    fireEvent.click(screen.getByLabelText(/Archive this record/i));
+    fireEvent.change(screen.getByLabelText(/Non-secret reason/i), {
+      target: { value: "Inline retry reason" },
+    });
+
+    backend.engine.mutate(
+      {
+        kind: "projectChange",
+        target: PREVIEW_IDS.project,
+        revision: 3,
+        body: {
+          name: "Server Rev 4 Inline",
+          description: "Server body",
+          archived: false,
+          reason: "Concurrent edit",
+        },
+      },
+      "ui_concurrent_inline_retry_01",
+    );
+
+    // Simulate non-JSON 503 from draft storage
+    backend.draftSaveFailure = { status: 503, nonJson: true };
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+
+    const retryBtn = await screen.findByRole("button", { name: "Retry saving draft" });
+    expect(screen.getByRole("alert")).toHaveTextContent(/HTTP 503/i);
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/draft is saved/i);
+
+    // Recover draft storage and retry in place
+    backend.draftSaveFailure = null;
+    fireEvent.click(retryBtn);
+
+    expect(await screen.findByText("Private draft saved locally.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry saving draft" })).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(/draft is saved/i);
+    expect(backend.drafts.size).toBe(1);
+
+    // Close and reopen to confirm persisted draft
+    fireEvent.click(screen.getByRole("button", { name: /Keep draft & close/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit project" }));
+    await screen.findByText(/Restored unpublished private draft/i);
+    expect((screen.getByLabelText(/Title \/ Name/i) as HTMLInputElement).value).toBe("Inline Retry Project");
+    expect((screen.getByLabelText(/Description/i) as HTMLTextAreaElement).value).toBe("Retry draft write in place");
+    expect((screen.getByLabelText(/Archive this record/i) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText(/Non-secret reason/i) as HTMLInputElement).value).toBe("Inline retry reason");
+
+    // If storage fails again on Keep draft & close, user can still explicitly Discard to close
+    backend.draftSaveFailure = { status: 503, nonJson: true };
+    fireEvent.click(screen.getByRole("button", { name: /Keep draft & close/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Could not save your local draft \(HTTP 503\)/i);
+    expect(screen.getByRole("button", { name: "Publish" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    const confirmCard = (await screen.findByText(/Discard unpublished changes\?/i)).closest(".card") as HTMLElement;
+    fireEvent.click(within(confirmCard).getByRole("button", { name: "Discard" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    });
+    expect(backend.drafts.size).toBe(0);
+
+    // Reopening shows current server Rev 4 record with no restored draft
+    fireEvent.click(screen.getByRole("button", { name: "Edit project" }));
+    expect((await screen.findByLabelText(/Title \/ Name/i) as HTMLInputElement).value).toBe("Server Rev 4 Inline");
+    expect((screen.getByLabelText(/Non-secret reason/i) as HTMLInputElement).value).toBe("");
+    expect(screen.queryByText(/Restored unpublished private draft/i)).not.toBeInTheDocument();
   });
 });

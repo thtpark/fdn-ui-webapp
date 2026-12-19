@@ -22,6 +22,7 @@ import {
   formatTaskPriority,
   resolveSelectedTask,
   sanitizeTaskForTechnicalDetails,
+  sanitizeTaskHistoryForDetails,
 } from "@shared/taskDetail";
 import { useApp } from "../state/AppContext";
 import {
@@ -271,6 +272,7 @@ export const TaskWorkspace: React.FC = () => {
     const submittedResult = extractSubmittedResult(selectedTask);
     const metadata = extractTaskDetailMetadata(selectedTask);
     const technicalDetails = sanitizeTaskForTechnicalDetails(selectedTask);
+    const safeHistoryItems = sanitizeTaskHistoryForDetails(historyItems);
     const pinnedPubs = (asArray(selectedTask.pinned_publications) as JSONObject[]) ?? [];
 
     return (
@@ -670,7 +672,7 @@ export const TaskWorkspace: React.FC = () => {
                 </div>
               </div>
 
-              <JSONInspector value={{ items: historyItems }} title={`Revision history (${historyItems.length})`} />
+              <JSONInspector value={{ items: safeHistoryItems }} title={`Revision history (${safeHistoryItems.length})`} />
               <JSONInspector value={technicalDetails} title="Technical details" />
             </div>
 

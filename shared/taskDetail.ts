@@ -159,16 +159,21 @@ export function resolveSelectedTask(
   const detailObj = asObject(detailValue);
   const validDetail =
     detailObj && asString(detailObj.id) === selectedTaskId ? detailObj : undefined;
-  const fromList =
-    allTasks.find((t) => asString(t.id) === selectedTaskId) ??
-    rawTasks.find((t) => asString(t.id) === selectedTaskId);
+  const fromRaw = rawTasks.find((t) => asString(t.id) === selectedTaskId);
+  const fromAll = allTasks.find((t) => asString(t.id) === selectedTaskId);
 
-  if (validDetail && fromList) {
-    const detailRev = asNumber(validDetail.revision) ?? 0;
-    const listRev = asNumber(fromList.revision) ?? 0;
-    return listRev > detailRev ? fromList : validDetail;
+  let best: JSONObject | undefined = validDetail;
+  let bestRev = best ? (asNumber(best.revision) ?? 0) : -1;
+
+  for (const candidate of [fromRaw, fromAll]) {
+    if (!candidate) continue;
+    const rev = asNumber(candidate.revision) ?? 0;
+    if (!best || rev > bestRev) {
+      best = candidate;
+      bestRev = rev;
+    }
   }
-  return validDetail ?? fromList;
+  return best;
 }
 
 export function sanitizeTaskForTechnicalDetails(task: JSONObject): JSONObject {
@@ -185,4 +190,15 @@ export function sanitizeTaskForTechnicalDetails(task: JSONObject): JSONObject {
     sanitized[key] = value;
   }
   return sanitized;
+}
+
+export function sanitizeTaskHistoryForDetails(items: JSONObject[]): JSONObject[] {
+  return items.map((item) => {
+    const snapshot = asObject(item.snapshot);
+    if (!snapshot) return item;
+    return {
+      ...item,
+      snapshot: sanitizeTaskForTechnicalDetails(snapshot),
+    };
+  });
 }

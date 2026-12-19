@@ -198,6 +198,23 @@ function installMockApi(
           case "taskRecurrence":
             data = { configured: false };
             break;
+          case "taskHistory": {
+            const id = query.id ?? "";
+            const target = byId.get(id);
+            data = target
+              ? {
+                  items: [
+                    {
+                      sequence: 1,
+                      source_id: id,
+                      action: "workspace",
+                      snapshot: target,
+                    },
+                  ],
+                }
+              : { items: [] };
+            break;
+          }
           default:
             data = { items: [] };
             break;
@@ -250,7 +267,10 @@ describe("TaskWorkspace submitted result evidence and task metadata", () => {
     expect(screen.getByTestId("task-detail-importance")).not.toHaveTextContent(/normal/i);
     expect(screen.getByTestId("task-detail-workspace")).toHaveTextContent(WORKSPACE_REF_A);
 
-    // Local filesystem paths must never leak into the task detail view or technical details
+    // Local filesystem paths must never leak into the task detail view, history, or technical details
+    expect(document.body.textContent).not.toContain("/home/private/should-never-appear");
+    fireEvent.click(await screen.findByRole("button", { name: "Revision history (1)" }));
+    expect(document.body.textContent).toContain(WORKSPACE_REF_A);
     expect(document.body.textContent).not.toContain("/home/private/should-never-appear");
     fireEvent.click(screen.getByRole("button", { name: "Technical details" }));
     expect(document.body.textContent).toContain(WORKSPACE_REF_A);

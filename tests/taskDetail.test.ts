@@ -8,6 +8,7 @@ import {
   isOpaqueWorkspaceRef,
   resolveSelectedTask,
   sanitizeTaskForTechnicalDetails,
+  sanitizeTaskHistoryForDetails,
 } from "../shared/taskDetail";
 import type { JSONObject } from "../shared/types";
 
@@ -210,18 +211,47 @@ describe("shared/taskDetail", () => {
       });
       expect(badRefSanitized.workspace_ref).toBeUndefined();
       expect(JSON.stringify(badRefSanitized)).not.toContain("/home/private/leaked");
+
+      const sanitizedHistory = sanitizeTaskHistoryForDetails([
+        {
+          sequence: 1,
+          action: "workspace",
+          snapshot: {
+            id: "task_123",
+            workspace_ref: "workspace_a1ed831cf6d29e7e8c347adbec58ede3",
+            workspace: "/home/private/history-secret",
+          },
+        },
+        {
+          sequence: 2,
+          action: "edit",
+          snapshot: {
+            id: "task_123",
+            workspace_ref: "/tmp/malformed-path",
+          },
+        },
+        { sequence: 3, summary: "Entry without snapshot" },
+      ]);
+      expect(JSON.stringify(sanitizedHistory)).toContain("workspace_a1ed831cf6d29e7e8c347adbec58ede3");
+      expect(JSON.stringify(sanitizedHistory)).not.toContain("/home/private/history-secret");
+      expect(JSON.stringify(sanitizedHistory)).not.toContain("/tmp/malformed-path");
+      expect(sanitizedHistory[2]).toEqual({ sequence: 3, summary: "Entry without snapshot" });
     });
   });
 
   describe("resolveSelectedTask", () => {
-    it("ignores mismatched detail IDs, prefers newer revisions, and checks rawTasks", () => {
+    it("ignores mismatched detail IDs, prefers newer revisions across raw/all lists, and checks rawTasks", () => {
       const oldDetail: JSONObject = { id: "task_a", revision: 2, title: "Old A", importance: 2 };
+      const olderAll: JSONObject = { id: "task_a", revision: 3, title: "All A", importance: 2 };
+      const freshRaw: JSONObject = { id: "task_a", revision: 5, title: "Fresh Raw A", importance: 3 };
       const freshList: JSONObject = { id: "task_a", revision: 4, title: "Fresh A", importance: 3 };
       const wrongDetail: JSONObject = { id: "task_other", revision: 99, title: "Wrong" };
       const archivedRaw: JSONObject = { id: "task_arch", revision: 1, title: "Archived" };
 
       expect(resolveSelectedTask("task_a", wrongDetail, [freshList])).toEqual(freshList);
       expect(resolveSelectedTask("task_a", oldDetail, [freshList])).toEqual(freshList);
+      expect(resolveSelectedTask("task_a", oldDetail, [olderAll], [freshRaw])).toEqual(freshRaw);
+      expect(resolveSelectedTask("task_a", undefined, [olderAll], [freshRaw])).toEqual(freshRaw);
       expect(
         resolveSelectedTask("task_a", { id: "task_a", revision: 4, title: "Detail A" }, [freshList]),
       ).toEqual({ id: "task_a", revision: 4, title: "Detail A" });

@@ -18,6 +18,7 @@ import type {
   ReadQuery,
 } from "../shared/types.js";
 import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "../shared/types.js";
+import { validateProjectChangeBody, validateProjectCreateBody } from "../shared/commands.js";
 import { checkWritePolicy } from "../shared/writePolicy.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
@@ -569,6 +570,28 @@ export class FoundationLocalServer {
         });
       }
 
+      if (body.mutation.kind === "projectChange" || body.mutation.kind === "projectCreate") {
+        const existingProposal = body.operationId
+          ? this.store.listProposals(this.binding).find((p) => p.id === body.operationId)
+          : undefined;
+        if (!existingProposal) {
+          const validationError =
+            body.mutation.kind === "projectChange"
+              ? validateProjectChangeBody(body.mutation.body, body.mutation.target)
+              : validateProjectCreateBody(body.mutation.body);
+          if (validationError) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: {
+                code: "invalid",
+                message: validationError,
+                retryable: false,
+              },
+            });
+          }
+        }
+      }
+
       const opId = body.operationId || `ui_${crypto.randomUUID()}`;
       const now = Math.floor(Date.now() / 1000);
       const proposal: ProposalRecord = {
@@ -635,9 +658,27 @@ export class FoundationLocalServer {
 
     if (p === "/api/drafts" && method === "PUT") {
       const body = await readJsonBody<{ key: string; value: JSONValue }>(req);
-      if (this.binding && body.key) {
-        this.store.saveDraft(this.binding, body.key, body.value);
+      if (!this.binding) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "prerequisite",
+            message: "Connect to Foundation before saving a local draft.",
+            retryable: false,
+          },
+        });
       }
+      if (!body.key || !body.key.trim()) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "invalid",
+            message: "Draft key is required.",
+            retryable: false,
+          },
+        });
+      }
+      this.store.saveDraft(this.binding, body.key, body.value);
       return sendJson(res, 200, { ok: true });
     }
 

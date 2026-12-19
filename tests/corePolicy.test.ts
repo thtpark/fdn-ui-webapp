@@ -1,5 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
+import {
+  buildGlobalArgs,
+  buildMutationArguments,
+  buildProjectChangePayload,
+  buildProjectCreatePayload,
+  buildReadArguments,
+  MAX_PROJECT_DESCRIPTION_BYTES,
+  MAX_PROJECT_NAME_BYTES,
+  MAX_PROJECT_REASON_BYTES,
+  queryKey,
+  validateProjectChangeBody,
+  validateProjectChangeReason,
+  validateProjectCreateBody,
+  validateProjectDescription,
+  validateProjectName,
+} from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
 import { checkWritePolicy } from "../shared/writePolicy";
@@ -198,5 +213,76 @@ describe("CLI commands, policies, and entity references", () => {
     expect(entities).toHaveLength(2);
     expect(entities[0].ref.kind).toBe("agent");
     expect(entities[1].ref.kind).toBe("task");
+  });
+
+  it("validates project create/change payloads and required reasons against fdn contract", () => {
+    expect(
+      buildMutationArguments({
+        kind: "projectCreate",
+        body: buildProjectCreatePayload({ name: "  New Project  ", description: "Project scope" }),
+      }),
+    ).toEqual({
+      args: ["project", "create", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(
+      buildMutationArguments({
+        kind: "projectChange",
+        target: "project_44444444444444444444444444444444",
+        revision: 2,
+        body: buildProjectChangePayload({
+          name: "  Renamed Project  ",
+          description: "Updated scope",
+          archived: true,
+          reason: "  Archive completed milestone  ",
+        }),
+      }),
+    ).toEqual({
+      args: ["project", "change", "project_44444444444444444444444444444444", "--input", "-"],
+      usesStdin: true,
+    });
+
+    const changePayload = buildProjectChangePayload({
+      name: "  Renamed Project  ",
+      description: "Updated scope",
+      archived: true,
+      reason: "  Archive completed milestone  ",
+    });
+    expect(changePayload).toEqual({
+      name: "Renamed Project",
+      description: "Updated scope",
+      archived: true,
+      reason: "Archive completed milestone",
+    });
+    expect(validateProjectChangeBody(changePayload, "project_44444444444444444444444444444444")).toBeNull();
+
+    // Blank / invalid reasons
+    expect(validateProjectChangeReason("")).toMatch(/required/i);
+    expect(validateProjectChangeReason("   \t\n ")).toMatch(/required/i);
+    expect(validateProjectChangeReason("bad\0reason")).toMatch(/NUL/i);
+    expect(validateProjectChangeReason("x".repeat(MAX_PROJECT_REASON_BYTES + 1))).toMatch(/8192/i);
+    expect(validateProjectChangeBody({ name: "Ok", reason: "   " })).toMatch(/reason/i);
+
+    // Editable fields, unknown fields, and reserved built-in project names
+    expect(validateProjectChangeBody({ reason: "No fields changed" })).toMatch(/editable field/i);
+    expect(validateProjectChangeBody({ name: "Ok", reason: "Valid", extra: true })).toMatch(/unknown fields/i);
+    expect(validateProjectChangeBody({ name: "Renamed", reason: "Valid" }, "project_foundation")).toMatch(
+      /reserved built-in project names/i,
+    );
+    expect(
+      validateProjectChangeBody({ name: "Foundation", description: "Updated", reason: "Valid" }, "project_foundation"),
+    ).toBeNull();
+    expect(validateProjectName("Other", "project_adhoc")).toMatch(/reserved built-in/i);
+    expect(validateProjectName("a".repeat(MAX_PROJECT_NAME_BYTES + 1))).toMatch(/256/i);
+    expect(validateProjectDescription("d".repeat(MAX_PROJECT_DESCRIPTION_BYTES + 1))).toMatch(/32768/i);
+
+    // Project create contract
+    const createPayload = buildProjectCreatePayload({ name: "  Alpha  ", description: "Desc" });
+    expect(createPayload).toEqual({ name: "Alpha", description: "Desc" });
+    expect(validateProjectCreateBody(createPayload)).toBeNull();
+    expect(validateProjectCreateBody({ name: "   ", description: "" })).toMatch(/project name/i);
+    expect(validateProjectCreateBody({ name: "Alpha", description: "", reason: "unexpected" })).toMatch(
+      /unknown fields/i,
+    );
   });
 });

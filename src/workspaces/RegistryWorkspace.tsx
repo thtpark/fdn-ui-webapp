@@ -32,6 +32,7 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
     openAnnouncement,
     setShowAgentAddition,
     resolveEntityLabel,
+    getResource,
   } = useApp();
 
   const [search, setSearch] = useState("");
@@ -57,10 +58,26 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
     }
   }, [selectedId, filtered, setSelectedId]);
 
-  const selected = useMemo(
-    () => list.find((x) => asString(x.id) === selectedId),
-    [list, selectedId],
-  );
+  const selectedProjectResource =
+    kind === "projects" && selectedId
+      ? asObject(getResource({ kind: "project", id: selectedId }).value)
+      : undefined;
+
+  const selected = useMemo(() => {
+    const fromList = list.find((x) => asString(x.id) === selectedId);
+    if (
+      kind === "projects" &&
+      selectedProjectResource &&
+      asString(selectedProjectResource.id) === selectedId
+    ) {
+      const listRev = asNumber(fromList?.revision) ?? 0;
+      const detailRev = asNumber(selectedProjectResource.revision) ?? 0;
+      if (!fromList || detailRev >= listRev) {
+        return selectedProjectResource;
+      }
+    }
+    return fromList;
+  }, [kind, list, selectedId, selectedProjectResource]);
 
   return (
     <div className="split-pane">
@@ -125,8 +142,10 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
               >
                 <div className="row-between">
                   <strong>{asString(item.name)}</strong>
-                  {kind === "agents" && (
+                  {kind === "agents" ? (
                     <StateBadge text={asString(item.mode) ?? "manual"} />
+                  ) : (
+                    asBool(item.archived) && <StateBadge text="Archived" />
                   )}
                 </div>
                 {kind === "agents" ? (
@@ -403,7 +422,10 @@ const ProjectDetail: React.FC<{
       <div className="page-container">
         <div className="page-heading">
           <div>
-            <h1>{name}</h1>
+            <div className="row wrap">
+              <h1>{name}</h1>
+              {asBool(project.archived) && <StateBadge text="Archived" />}
+            </div>
             <div className="page-subtitle mono">
               {id} · Epoch {asNumber(project.epoch) ?? 1} · Rev {rev}
             </div>

@@ -13,6 +13,20 @@ import type {
 } from "@shared/types";
 import type { SavedTaskFilter } from "@shared/navigation";
 
+export class ApiError extends Error {
+  public readonly code: string;
+  public readonly status: number;
+  public readonly retryable: boolean;
+
+  constructor(message: string, options: { code?: string; status: number; retryable?: boolean }) {
+    super(message);
+    this.name = "ApiError";
+    this.code = options.code ?? "internal";
+    this.status = options.status;
+    this.retryable = options.retryable ?? false;
+  }
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -21,10 +35,36 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const data = (await res.json()) as T & { ok?: boolean; error?: { code: string; message: string } };
+  let data:
+    | (T & {
+        ok?: boolean;
+        error?: { code?: string; message?: string; retryable?: boolean };
+      })
+    | null = null;
+  try {
+    data = (await res.json()) as T & {
+      ok?: boolean;
+      error?: { code?: string; message?: string; retryable?: boolean };
+    };
+  } catch {
+    if (!res.ok) {
+      throw new ApiError(`HTTP ${res.status}`, {
+        status: res.status,
+        retryable: res.status >= 500,
+      });
+    }
+    throw new ApiError("Invalid JSON response from local server.", {
+      status: res.status,
+      retryable: false,
+    });
+  }
   if (!res.ok) {
     const msg = data?.error?.message ?? `HTTP ${res.status}`;
-    throw new Error(msg);
+    throw new ApiError(msg, {
+      code: data?.error?.code,
+      status: res.status,
+      retryable: data?.error?.retryable ?? res.status >= 500,
+    });
   }
   return data;
 }

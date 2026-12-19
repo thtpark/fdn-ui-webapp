@@ -1,8 +1,185 @@
-import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
+import type { ConnectionSettings, JSONObject, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
 import { asArray, asBool, asNumber, asString } from "./types.js";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
+export const MAX_PROJECT_NAME_BYTES = 256;
+export const MAX_PROJECT_DESCRIPTION_BYTES = 32768;
+export const MAX_PROJECT_REASON_BYTES = 8192;
+export const RESERVED_BUILTIN_PROJECT_NAMES: Record<string, string> = {
+  project_adhoc: "Adhoc",
+  project_foundation: "Foundation",
+};
+const PROJECT_CREATE_ALLOWED_KEYS = new Set([
+  "name",
+  "description",
+  "operation_id",
+  "expected_revision",
+]);
+const PROJECT_CHANGE_ALLOWED_KEYS = new Set([
+  "name",
+  "description",
+  "archived",
+  "reason",
+  "operation_id",
+  "expected_revision",
+]);
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
+
+export function utf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).length;
+}
+
+export function validateProjectName(name: string, projectId?: string): string | null {
+  if (!name.trim()) {
+    return "Project name is required.";
+  }
+  if (name.includes("\0") || utf8ByteLength(name) > MAX_PROJECT_NAME_BYTES) {
+    return "Project name must be 256 bytes or fewer and cannot contain NUL bytes.";
+  }
+  if (
+    projectId &&
+    Object.prototype.hasOwnProperty.call(RESERVED_BUILTIN_PROJECT_NAMES, projectId) &&
+    name !== RESERVED_BUILTIN_PROJECT_NAMES[projectId]
+  ) {
+    return "Reserved built-in project names cannot be changed.";
+  }
+  return null;
+}
+
+export function validateProjectDescription(description: string): string | null {
+  if (description.includes("\0") || utf8ByteLength(description) > MAX_PROJECT_DESCRIPTION_BYTES) {
+    return "Project description must be 32768 bytes or fewer and cannot contain NUL bytes.";
+  }
+  return null;
+}
+
+export function validateProjectChangeReason(reason: string): string | null {
+  if (!reason.trim()) {
+    return "A clear non-secret reason is required.";
+  }
+  if (reason.includes("\0") || utf8ByteLength(reason) > MAX_PROJECT_REASON_BYTES) {
+    return "Project change reason must be 8192 bytes or fewer and cannot contain NUL bytes.";
+  }
+  return null;
+}
+
+export function buildProjectCreatePayload(input: {
+  name: string;
+  description: string;
+}): JSONObject {
+  return {
+    name: input.name.trim(),
+    description: input.description,
+  };
+}
+
+export function buildProjectChangePayload(input: {
+  name: string;
+  description: string;
+  archived: boolean;
+  reason: string;
+}): JSONObject {
+  return {
+    name: input.name.trim(),
+    description: input.description,
+    archived: input.archived,
+    reason: input.reason.trim(),
+  };
+}
+
+export function validateProjectCreateBody(body: JSONObject | undefined): string | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return "invalid JSON or unknown fields";
+  }
+  for (const key of Object.keys(body)) {
+    if (!PROJECT_CREATE_ALLOWED_KEYS.has(key)) {
+      return "invalid JSON or unknown fields";
+    }
+  }
+  if (typeof body.name !== "string") {
+    return "project name is empty, too long, or contains a NUL byte";
+  }
+  if (
+    !body.name.trim() ||
+    body.name.includes("\0") ||
+    utf8ByteLength(body.name) > MAX_PROJECT_NAME_BYTES
+  ) {
+    return "project name is empty, too long, or contains a NUL byte";
+  }
+  if (body.description !== undefined) {
+    if (typeof body.description !== "string") {
+      return "invalid JSON or unknown fields";
+    }
+    if (
+      body.description.includes("\0") ||
+      utf8ByteLength(body.description) > MAX_PROJECT_DESCRIPTION_BYTES
+    ) {
+      return "project description is empty, too long, or contains a NUL byte";
+    }
+  }
+  return null;
+}
+
+export function validateProjectChangeBody(
+  body: JSONObject | undefined,
+  projectId?: string,
+): string | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return "invalid JSON or unknown fields";
+  }
+  for (const key of Object.keys(body)) {
+    if (!PROJECT_CHANGE_ALLOWED_KEYS.has(key)) {
+      return "invalid JSON or unknown fields";
+    }
+  }
+  if (typeof body.reason !== "string") {
+    return "project change reason is empty, too long, or contains a NUL byte";
+  }
+  if (validateProjectChangeReason(body.reason)) {
+    return "project change reason is empty, too long, or contains a NUL byte";
+  }
+  if (
+    body.name === undefined &&
+    body.description === undefined &&
+    body.archived === undefined
+  ) {
+    return "project change must include an editable field";
+  }
+  if (body.name !== undefined) {
+    if (typeof body.name !== "string") {
+      return "invalid JSON or unknown fields";
+    }
+    if (
+      projectId &&
+      Object.prototype.hasOwnProperty.call(RESERVED_BUILTIN_PROJECT_NAMES, projectId) &&
+      body.name !== RESERVED_BUILTIN_PROJECT_NAMES[projectId]
+    ) {
+      return "reserved built-in project names are fixed";
+    }
+    if (
+      !body.name.trim() ||
+      body.name.includes("\0") ||
+      utf8ByteLength(body.name) > MAX_PROJECT_NAME_BYTES
+    ) {
+      return "project name is empty, too long, or contains a NUL byte";
+    }
+  }
+  if (body.description !== undefined) {
+    if (typeof body.description !== "string") {
+      return "invalid JSON or unknown fields";
+    }
+    if (
+      body.description.includes("\0") ||
+      utf8ByteLength(body.description) > MAX_PROJECT_DESCRIPTION_BYTES
+    ) {
+      return "project description is empty, too long, or contains a NUL byte";
+    }
+  }
+  if (body.archived !== undefined && typeof body.archived !== "boolean") {
+    return "invalid JSON or unknown fields";
+  }
+  return null;
+}
 
 export const PAGED_QUERY_KINDS = new Set<ReadQueryKind>([
   "tasks",

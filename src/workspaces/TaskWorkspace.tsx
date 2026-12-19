@@ -16,6 +16,7 @@ import {
 import type { JSONObject, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
+import { extractTaskRecurrenceSnapshot } from "@shared/recurrence";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, formatRelative, JSONInspector, StateBadge } from "../components/Common";
 import { EntityLinkButton } from "../components/EntityLink";
@@ -424,7 +425,7 @@ export const TaskWorkspace: React.FC = () => {
                 </div>
               )}
 
-              {asBool(recurrenceObj?.configured) && (
+              {(asBool(selectedTask.repetitive) || asBool(recurrenceObj?.configured)) && (
                 <div className="card">
                   <div className="card-title">
                     <span>Recurring schedule</span>
@@ -432,16 +433,39 @@ export const TaskWorkspace: React.FC = () => {
                       type="button"
                       className="btn btn-sm"
                       disabled={!manualAvailable}
-                      onClick={() => openEditor({ kind: "taskRecurrence", target: tid, revision: rev })}
+                      onClick={() => {
+                        const detailRes = getResource({ kind: "task", id: tid });
+                        const detailSnapshot =
+                          detailRes.failure === undefined
+                            ? extractTaskRecurrenceSnapshot(detailRes.value, tid)
+                            : null;
+                        openEditor({
+                          kind: "taskRecurrence",
+                          target: tid,
+                          revision: detailSnapshot?.revision,
+                          contextTitle: asString(selectedTask.title),
+                          initial: detailSnapshot
+                            ? {
+                                id: detailSnapshot.taskId,
+                                revision: detailSnapshot.revision,
+                                ...(detailSnapshot.rule ? { recurrence: detailSnapshot.rule } : {}),
+                              }
+                            : undefined,
+                        });
+                      }}
                     >
                       Configure schedule
                     </button>
                   </div>
-                  <div className="row wrap small muted">
-                    <span>Cadence: <strong>{asString(recurrenceObj?.cadence)}</strong></span>
-                    <span>Local time: <strong>{asString(recurrenceObj?.local_time)} ({asString(recurrenceObj?.timezone)})</strong></span>
-                    <span>Generated: <strong>{asNumber(recurrenceObj?.generated_count) ?? 0}</strong></span>
-                  </div>
+                  {asBool(recurrenceObj?.configured) ? (
+                    <div className="row wrap small muted">
+                      <span>Cadence: <strong>{asString(recurrenceObj?.cadence)}</strong></span>
+                      <span>Local time: <strong>{asString(recurrenceObj?.local_time)} ({asString(recurrenceObj?.timezone)})</strong></span>
+                      <span>Generated: <strong>{asNumber(recurrenceObj?.generated_count) ?? 0}</strong></span>
+                    </div>
+                  ) : (
+                    <div className="small muted">No recurring schedule configured yet.</div>
+                  )}
                   {occurrences.length > 0 && (
                     <table className="data-table" style={{ marginTop: 10 }}>
                       <thead>

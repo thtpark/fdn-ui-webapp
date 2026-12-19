@@ -27,7 +27,7 @@ import {
 } from "@shared/navigation";
 import { parseEntityId, type EntityReference } from "@shared/entityReference";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
-import { api, connectEventSocket } from "../api/client";
+import { api, ApiError, connectEventSocket } from "../api/client";
 
 declare global {
   interface Window {
@@ -102,7 +102,14 @@ export interface AppContextValue {
   executeMutation: (
     mutation: Mutation,
     opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-  ) => Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }>;
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    code?: string;
+    retryable?: boolean;
+    operationId?: string;
+    result?: JSONValue;
+  }>;
   acknowledgeRoomRead: (roomId: string, upToMessageId?: string) => Promise<void>;
   proposals: ProposalRecord[];
   refreshProposals: () => Promise<void>;
@@ -298,7 +305,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setResources((prev) => ({ ...prev, [key]: next }));
       return next;
     } catch (err) {
-      const failure = err instanceof Error ? err.message : String(err);
+      const failure = (err instanceof Error ? err.message : String(err)) || "Request failed.";
       let nextState: ResourceState = { loading: false, failure, warnings: [] };
       setResources((prev) => {
         nextState = {
@@ -352,6 +359,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     if (selectedTaskId) {
       list.push({ kind: "task", id: selectedTaskId });
+      list.push({ kind: "taskRecurrence", id: selectedTaskId });
       list.push({ kind: "discussion", id: selectedTaskId });
       list.push({ kind: "runs", id: selectedTaskId });
     }
@@ -451,11 +459,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSection("connection");
   }, [writing]);
 
+  const editorSeqRef = useRef(0);
+
   const executeMutation = useCallback(
     async (
       mutation: Mutation,
       opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-    ): Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }> => {
+    ): Promise<{
+      ok: boolean;
+      error?: string;
+      code?: string;
+      retryable?: boolean;
+      operationId?: string;
+      result?: JSONValue;
+    }> => {
       setWriting(true);
       try {
         const res = await api.mutate({
@@ -477,9 +494,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        const code = err instanceof ApiError ? err.code : undefined;
+        const retryable = err instanceof ApiError ? err.retryable : undefined;
         setNotice(msg);
         await refreshProposals();
-        return { ok: false, error: msg };
+        return { ok: false, error: msg, code, retryable };
       } finally {
         setWriting(false);
       }
@@ -869,7 +888,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     sendChatPrompt,
     confirmChatAction,
     editorRequest,
-    openEditor: (req) => setEditorRequest({ ...req, id: `ed_${Date.now()}` }),
+    openEditor: (req) =>
+      setEditorRequest({ ...req, id: `ed_${Date.now()}_${++editorSeqRef.current}` }),
     closeEditor: () => setEditorRequest(null),
     announcementRequest,
     openAnnouncement: (req) => setAnnouncementRequest({ ...req, id: `ann_${Date.now()}` }),

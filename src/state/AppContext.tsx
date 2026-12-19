@@ -92,6 +92,7 @@ export interface AppContextValue {
   setUsageAgentId: (id: string) => void;
   diagnosticsAgentId: string;
   setDiagnosticsAgentId: (id: string) => void;
+  observeOperationId: (id: string) => void;
 
   // Connection & Resources
   connect: (opts: { preview?: boolean; settings?: ConnectionSettings }) => Promise<void>;
@@ -209,6 +210,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [roomFilter, setRoomFilter] = useState<"all" | "direct" | "group" | "project">("all");
   const [usageAgentId, setUsageAgentId] = useState<string>("");
   const [diagnosticsAgentId, setDiagnosticsAgentId] = useState<string>("");
+  const [observedOperationIds, setObservedOperationIds] = useState<string[]>([]);
+
+  const observeOperationId = useCallback((id: string) => {
+    const trimmed = id.trim();
+    if (!trimmed) return;
+    setObservedOperationIds((prev) => [trimmed, ...prev.filter((item) => item !== trimmed)].slice(0, 6));
+  }, []);
 
   // Resources & Proposals
   const [resources, setResources] = useState<Record<string, ResourceState>>({});
@@ -364,8 +372,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (selectedFileId) {
       list.push({ kind: "file", id: selectedFileId });
     }
+    if (section === "diagnostics") {
+      if (diagnosticsAgentId) {
+        list.push({ kind: "diagnostics", id: diagnosticsAgentId });
+      }
+      for (const opId of observedOperationIds) {
+        list.push({ kind: "operation", id: opId });
+      }
+    }
     return list;
-  }, [selectedRoomId, selectedTaskId, selectedAgentId, selectedProjectId, selectedFileId]);
+  }, [
+    selectedRoomId,
+    selectedTaskId,
+    selectedAgentId,
+    selectedProjectId,
+    selectedFileId,
+    section,
+    diagnosticsAgentId,
+    observedOperationIds,
+  ]);
 
   const activeSubscriptionsRef = useRef<ReadQuery[]>(activeSubscriptions);
   activeSubscriptionsRef.current = activeSubscriptions;
@@ -447,6 +472,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSnapshot(res.snapshot);
     setResources({});
     setProposals([]);
+    setObservedOperationIds([]);
     setChats([]);
     setSection("connection");
   }, [writing]);
@@ -842,6 +868,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setUsageAgentId,
     diagnosticsAgentId,
     setDiagnosticsAgentId,
+    observeOperationId,
     connect,
     disconnect,
     getResource,

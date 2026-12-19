@@ -85,4 +85,124 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(conflict.data.ok).toBe(false);
     expect(conflict.data.error.code).toBe("conflict");
   });
+
+  it("gates sessionRepair on fresh matching diagnostics and rejects invalid, missing, or mismatched requests", async () => {
+    // 1. Reason-only sessionRepair is rejected locally before dispatch
+    const reasonOnly = await post<{ ok: boolean; error: { code: string; message: string } }>(
+      "/api/mutate",
+      {
+        mutation: {
+          kind: "sessionRepair",
+          target: PREVIEW_IDS.ember,
+          body: { reason: "Reason only" },
+        },
+      },
+    );
+    expect(reasonOnly.status).toBe(400);
+    expect(reasonOnly.data.ok).toBe(false);
+    expect(reasonOnly.data.error.code).toBe("invalid");
+    expect(reasonOnly.data.error.message).toMatch(/no fence cleanup occurred/i);
+
+    // 2. Request fresh diagnostic inspection for Ember (inert closed-session fixture)
+    const emberRefresh = await post<{
+      ok: boolean;
+      response: { data: { id: string; state: string } };
+    }>("/api/mutate", {
+      mutation: { kind: "diagnosticRefresh", target: PREVIEW_IDS.ember },
+    });
+    expect(emberRefresh.status).toBe(200);
+    const emberDiagOpId = emberRefresh.data.response.data.id;
+
+    // 3. Mismatched target (using Ember's inspection ID for Atlas) is rejected
+    const targetMismatch = await post<{ ok: boolean; error: { code: string; message: string } }>(
+      "/api/mutate",
+      {
+        mutation: {
+          kind: "sessionRepair",
+          target: PREVIEW_IDS.atlas,
+          inspectionID: emberDiagOpId,
+          body: {
+            session_id: PREVIEW_IDS.previewClosedSession,
+            expected_fence: PREVIEW_IDS.previewClosedFence,
+            reason: "Wrong target",
+          },
+        },
+      },
+    );
+    expect(targetMismatch.status).toBe(400);
+    expect(targetMismatch.data.ok).toBe(false);
+    expect(targetMismatch.data.error.message).toMatch(/no fence cleanup occurred/i);
+
+    // 4. Non-canonical uppercase expected_fence is rejected
+    const uppercaseFence = await post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+      mutation: {
+        kind: "sessionRepair",
+        target: PREVIEW_IDS.ember,
+        inspectionID: emberDiagOpId,
+        body: {
+          session_id: PREVIEW_IDS.previewClosedSession,
+          expected_fence: PREVIEW_IDS.previewClosedFence.toUpperCase(),
+          reason: "Non-canonical hash",
+        },
+      },
+    });
+    expect(uppercaseFence.status).toBe(400);
+    expect(uppercaseFence.data.error.code).toBe("invalid");
+
+    // 5. Atlas diagnostic refresh has no fence -> rejected
+    const atlasRefresh = await post<{ ok: boolean; response: { data: { id: string } } }>(
+      "/api/mutate",
+      {
+        mutation: { kind: "diagnosticRefresh", target: PREVIEW_IDS.atlas },
+      },
+    );
+    const atlasDiagOpId = atlasRefresh.data.response.data.id;
+    const noFenceRepair = await post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+      mutation: {
+        kind: "sessionRepair",
+        target: PREVIEW_IDS.atlas,
+        inspectionID: atlasDiagOpId,
+        body: {
+          session_id: PREVIEW_IDS.previewClosedSession,
+          expected_fence: PREVIEW_IDS.previewClosedFence,
+          reason: "No fence on Atlas",
+        },
+      },
+    });
+    expect(noFenceRepair.status).toBe(400);
+    expect(noFenceRepair.data.error.code).toBe("prerequisite");
+
+    // 6. Valid Founder sessionRepair bound to Ember's fresh diagnostic succeeds and queues repair
+    const validRepair = await post<{
+      ok: boolean;
+      response: {
+        data: {
+          id: string;
+          kind: string;
+          state: string;
+          session_id: string;
+          expected_fence: string;
+          reason: string;
+        };
+      };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "sessionRepair",
+        target: PREVIEW_IDS.ember,
+        inspectionID: emberDiagOpId,
+        body: {
+          session_id: PREVIEW_IDS.previewClosedSession,
+          expected_fence: PREVIEW_IDS.previewClosedFence,
+          reason: "Recover exact inert closed session",
+        },
+      },
+    });
+    expect(validRepair.status).toBe(200);
+    expect(validRepair.data.ok).toBe(true);
+    expect(validRepair.data.response.data.kind).toBe("session-recovery");
+    expect(validRepair.data.response.data.state).toBe("queued");
+    expect(validRepair.data.response.data.session_id).toBe(PREVIEW_IDS.previewClosedSession);
+    expect(validRepair.data.response.data.expected_fence).toBe(PREVIEW_IDS.previewClosedFence);
+    expect(validRepair.data.response.data.reason).toBe("Recover exact inert closed session");
+  });
 });

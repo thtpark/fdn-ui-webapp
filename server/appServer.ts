@@ -19,9 +19,11 @@ import type {
 } from "../shared/types.js";
 import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "../shared/types.js";
 import { checkWritePolicy } from "../shared/writePolicy.js";
+import { validateSessionRepairPayload } from "../shared/fenceRepair.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
 import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "./cliClient.js";
+import { verifySessionRepairBeforeMutate } from "./sessionRepairGate.js";
 import { PrivateStore } from "./privateStore.js";
 import { discoverChatProviders, FounderChatService } from "./founderChatEngine.js";
 import { TerminalManager } from "./terminalManager.js";
@@ -569,13 +571,68 @@ export class FoundationLocalServer {
         });
       }
 
+      let mutationToSend = body.mutation;
+      if (body.mutation.kind === "sessionRepair") {
+        const payloadCheck = validateSessionRepairPayload(body.mutation);
+        if (!payloadCheck.ok) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: {
+              code: "invalid",
+              message: `${payloadCheck.reason} No repair request was sent and no fence cleanup occurred.`,
+              retryable: false,
+            },
+          });
+        }
+        const canonicalCandidate: Mutation = {
+          ...body.mutation,
+          target: payloadCheck.target,
+          body: {
+            session_id: payloadCheck.body.session_id,
+            expected_fence: payloadCheck.body.expected_fence,
+            reason: payloadCheck.body.reason,
+          },
+        };
+        const existingProposal = body.operationId
+          ? this.store.listProposals(this.binding).find((p) => p.id === body.operationId)
+          : undefined;
+        const isExactUncertainReplay = Boolean(
+          existingProposal &&
+            existingProposal.state === "uncertain" &&
+            existingProposal.mutation.kind === "sessionRepair" &&
+            existingProposal.mutation.target === canonicalCandidate.target &&
+            existingProposal.mutation.inspectionID === canonicalCandidate.inspectionID &&
+            JSON.stringify(existingProposal.mutation.body) === JSON.stringify(canonicalCandidate.body),
+        );
+        if (isExactUncertainReplay) {
+          mutationToSend = canonicalCandidate;
+        } else {
+          const gate = await verifySessionRepairBeforeMutate(
+            this.cli,
+            this.actor,
+            canonicalCandidate,
+          );
+          if (!gate.ok) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: {
+                code: gate.code,
+                message: gate.message,
+                retryable: false,
+              },
+            });
+          }
+          mutationToSend = gate.sanitizedMutation;
+        }
+      }
+
       const opId = body.operationId || `ui_${crypto.randomUUID()}`;
       const now = Math.floor(Date.now() / 1000);
       const proposal: ProposalRecord = {
         id: opId,
         binding: this.binding,
         settings: this.settings,
-        mutation: body.mutation,
+        mutation: mutationToSend,
         draftKey: body.draftKey,
         createdAt: now,
         updatedAt: now,
@@ -585,7 +642,7 @@ export class FoundationLocalServer {
       this.store.saveProposal(proposal);
 
       try {
-        const result = await this.cli.mutate(body.mutation, opId);
+        const result = await this.cli.mutate(mutationToSend, opId);
         proposal.state = "accepted";
         proposal.result = result.data;
         proposal.warnings = result.warnings;

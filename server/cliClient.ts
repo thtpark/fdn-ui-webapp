@@ -19,6 +19,7 @@ import {
   requiresProtectedTerminal,
   validateSettings,
 } from "../shared/commands.js";
+import { validateSessionRepairPayload } from "../shared/fenceRepair.js";
 import { PreviewCLIEngine } from "../shared/previewData.js";
 
 export interface AgentCLIAdapter {
@@ -446,7 +447,18 @@ export class LocalCLIAdapter implements AgentCLIAdapter {
       } satisfies CLIFailure);
     }
     const { args, usesStdin } = buildMutationArguments(m);
-    const stdinBody = m.kind === "cliCommand" ? m.body?.input ?? {} : m.body ?? {};
+    let stdinBody: unknown = m.kind === "cliCommand" ? m.body?.input ?? {} : m.body ?? {};
+    if (m.kind === "sessionRepair") {
+      const check = validateSessionRepairPayload(m);
+      if (!check.ok) {
+        return Promise.reject({
+          code: "invalid",
+          message: check.reason,
+          retryable: false,
+        } satisfies CLIFailure);
+      }
+      stdinBody = check.body;
+    }
     const run = async (): Promise<CLIResponse> => {
       const response = await this.spawnOnce(args, {
         stdin: usesStdin ? JSON.stringify(stdinBody) : undefined,

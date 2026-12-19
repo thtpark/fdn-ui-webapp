@@ -13,6 +13,33 @@ import type {
 } from "@shared/types";
 import type { SavedTaskFilter } from "@shared/navigation";
 
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly code?: string;
+  public readonly retryable?: boolean;
+  public readonly proposal?: ProposalRecord;
+  public readonly snapshot?: ConnectionSnapshot;
+
+  constructor(
+    message: string,
+    opts: {
+      status: number;
+      code?: string;
+      retryable?: boolean;
+      proposal?: ProposalRecord;
+      snapshot?: ConnectionSnapshot;
+    },
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = opts.status;
+    this.code = opts.code;
+    this.retryable = opts.retryable;
+    this.proposal = opts.proposal;
+    this.snapshot = opts.snapshot;
+  }
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -21,10 +48,21 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const data = (await res.json()) as T & { ok?: boolean; error?: { code: string; message: string } };
+  const data = (await res.json()) as T & {
+    ok?: boolean;
+    error?: { code?: string; message?: string; retryable?: boolean };
+    proposal?: ProposalRecord;
+    snapshot?: ConnectionSnapshot;
+  };
   if (!res.ok) {
     const msg = data?.error?.message ?? `HTTP ${res.status}`;
-    throw new Error(msg);
+    throw new ApiError(msg, {
+      status: res.status,
+      code: data?.error?.code,
+      retryable: data?.error?.retryable,
+      proposal: data?.proposal,
+      snapshot: data?.snapshot,
+    });
   }
   return data;
 }

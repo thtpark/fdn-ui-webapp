@@ -192,6 +192,124 @@ describe("modelCatalog resolution", () => {
     });
   });
 
+  it("accounts for local elapsed time since loadedAtMs and computes exact expiresAtMs", () => {
+    const loadedAtMs = 1_700_000_000_000;
+
+    // 10s old at load -> 80s remaining fresh window
+    const tenSecondsOld = makeCatalog({
+      server_observed_at: BASE_NOW,
+      computers: [
+        makeComputer({
+          received_at: BASE_NOW - 10,
+          observation: {
+            version: 1,
+            observed_at: BASE_NOW - 10,
+            providers: [makeProvider({ observed_at: BASE_NOW - 10 })],
+          },
+        }),
+      ],
+    });
+
+    const atLoad = resolveEligibleModelOptions(tenSecondsOld, workerTarget, "copilot", {
+      loadedAtMs,
+      nowMs: loadedAtMs,
+    });
+    expect(atLoad).toMatchObject({
+      status: "eligible",
+      models: ["claude-sonnet-4.5", "gpt-5.4"],
+      expiresAtMs: loadedAtMs + 80_000,
+    });
+
+    // At exactly 80s elapsed (total age 90s), still eligible
+    expect(
+      resolveEligibleModelOptions(tenSecondsOld, workerTarget, "copilot", {
+        loadedAtMs,
+        nowMs: loadedAtMs + 80_000,
+      }),
+    ).toMatchObject({
+      status: "eligible",
+      models: ["claude-sonnet-4.5", "gpt-5.4"],
+    });
+
+    // At 80.001s elapsed (total age > 90s) and at 91s elapsed, expired -> stale
+    expect(
+      resolveEligibleModelOptions(tenSecondsOld, workerTarget, "copilot", {
+        loadedAtMs,
+        nowMs: loadedAtMs + 80_001,
+      }),
+    ).toEqual({ models: [], status: "stale" });
+
+    expect(
+      resolveEligibleModelOptions(tenSecondsOld, workerTarget, "copilot", {
+        loadedAtMs,
+        nowMs: loadedAtMs + 91_000,
+      }),
+    ).toEqual({ models: [], status: "stale" });
+
+    // Provider lag (20s) + receipt age (10s) = 30s initial age -> expires at +60s
+    const laggedProvider = makeCatalog({
+      server_observed_at: BASE_NOW,
+      computers: [
+        makeComputer({
+          received_at: BASE_NOW - 10,
+          observation: {
+            version: 1,
+            observed_at: BASE_NOW - 10,
+            providers: [makeProvider({ observed_at: BASE_NOW - 30 })],
+          },
+        }),
+      ],
+    });
+    expect(
+      resolveEligibleModelOptions(laggedProvider, workerTarget, "copilot", {
+        loadedAtMs,
+        nowMs: loadedAtMs + 60_000,
+      }),
+    ).toMatchObject({
+      status: "eligible",
+      expiresAtMs: loadedAtMs + 60_000,
+    });
+    expect(
+      resolveEligibleModelOptions(laggedProvider, workerTarget, "copilot", {
+        loadedAtMs,
+        nowMs: loadedAtMs + 60_001,
+      }),
+    ).toEqual({ models: [], status: "stale" });
+
+    // Backward local clock skew clamps elapsed to 0 (cannot rejuvenate stale catalogs)
+    expect(
+      resolveEligibleModelOptions(tenSecondsOld, workerTarget, "copilot", {
+        loadedAtMs,
+        nowMs: loadedAtMs - 5_000,
+      }),
+    ).toMatchObject({ status: "eligible", expiresAtMs: loadedAtMs + 80_000 });
+
+    const alreadyStale = makeCatalog({
+      server_observed_at: BASE_NOW,
+      computers: [makeComputer({ received_at: BASE_NOW - 91 })],
+    });
+    expect(
+      resolveEligibleModelOptions(alreadyStale, workerTarget, "copilot", {
+        loadedAtMs,
+        nowMs: loadedAtMs - 60_000,
+      }),
+    ).toEqual({ models: [], status: "stale" });
+
+    // Invalid load anchor or nowMs fails closed to stale
+    expect(
+      resolveEligibleModelOptions(tenSecondsOld, workerTarget, "copilot", {
+        loadedAtMs: 0,
+        nowMs: loadedAtMs,
+      }),
+    ).toEqual({ models: [], status: "stale" });
+    expect(
+      resolveEligibleModelOptions(tenSecondsOld, workerTarget, "copilot", {
+        loadedAtMs,
+        nowMs: Number.NaN,
+      }),
+    ).toEqual({ models: [], status: "stale" });
+  });
+
   it("rejects unverified, signed-out, and problem-bearing provider catalogs even if models are present", () => {
     for (const auth of [
       "credentials-present-unverified",

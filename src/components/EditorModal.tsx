@@ -150,6 +150,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     ? getResource({ kind: "modelOptions", id: modelTargetAgentId })
     : EMPTY_MODEL_OPTIONS;
   const [settledCatalogTarget, setSettledCatalogTarget] = useState<string | null>(null);
+  const [freshnessTick, setFreshnessTick] = useState(0);
 
   useEffect(() => {
     if (!showsModelChoice || !modelTargetAgentId) {
@@ -168,15 +169,54 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     };
   }, [showsModelChoice, modelTargetAgentId, loadResource]);
 
-  const catalogResolution = useMemo(
-    () =>
-      resolveEligibleModelOptions(
-        modelOptionsState.failure ? undefined : modelOptionsState.value,
-        modelTarget,
-        provider,
-      ),
-    [modelOptionsState.failure, modelOptionsState.value, modelTarget, provider],
-  );
+  const rawCatalogValue =
+    modelOptionsState.failure || modelOptionsState.loadedAt === undefined
+      ? undefined
+      : modelOptionsState.value;
+
+  const catalogResolution = useMemo(() => {
+    void freshnessTick;
+    return resolveEligibleModelOptions(rawCatalogValue, modelTarget, provider, {
+      loadedAtMs: modelOptionsState.loadedAt,
+      nowMs: Date.now(),
+    });
+  }, [rawCatalogValue, modelOptionsState.loadedAt, modelTarget, provider, freshnessTick]);
+
+  useEffect(() => {
+    if (!showsModelChoice || catalogResolution.expiresAtMs === undefined) {
+      return;
+    }
+    const expiresAtMs = catalogResolution.expiresAtMs;
+    let timerId: number | undefined;
+    const schedule = () => {
+      const remainingMs = expiresAtMs - Date.now();
+      const delayMs = remainingMs >= 0 ? remainingMs + 1 : 0;
+      timerId = window.setTimeout(() => {
+        const now = Date.now();
+        if (now <= expiresAtMs) {
+          schedule();
+          return;
+        }
+        setFreshnessTick((n) => n + 1);
+      }, delayMs);
+    };
+    schedule();
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && Date.now() > expiresAtMs) {
+        setFreshnessTick((n) => n + 1);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+      }
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [showsModelChoice, catalogResolution.expiresAtMs]);
+
   const authenticatedModels = catalogResolution.models;
   const effectiveModel = reconcileSelectedModel(model, authenticatedModels);
   const modelHint = showsModelChoice
@@ -248,7 +288,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const modeAllowed =
     request.kind === "agentMode" || request.kind === "knowledgeEdit" ? true : manualAvailable;
 
-  const buildMutation = (): { mutation: Mutation; refresh: ReadQuery[] } => {
+  const buildMutation = (resolvedModel: string): { mutation: Mutation; refresh: ReadQuery[] } => {
     const t = request.target ?? "";
     switch (request.kind) {
       case "taskCreate":
@@ -262,7 +302,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
               status,
               priority: Number.parseInt(priority, 10) || 3,
               provider,
-              model: effectiveModel,
+              model: resolvedModel,
               description: body,
               acceptance_criteria: criteria,
             },
@@ -300,7 +340,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             kind: "taskChange",
             target: t,
             revision: request.revision,
-            body: { provider, model: effectiveModel },
+            body: { provider, model: resolvedModel },
           },
           refresh: [{ kind: "task", id: t }],
         };
@@ -471,7 +511,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             kind: "agentPreferences",
             target: t,
             revision: request.revision,
-            body: { provider, model: effectiveModel, ...(reason.trim() ? { reason: reason.trim() } : {}) },
+            body: { provider, model: resolvedModel, ...(reason.trim() ? { reason: reason.trim() } : {}) },
           },
           refresh: [{ kind: "agents" }, { kind: "agent", id: t }],
         };
@@ -479,7 +519,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         return {
           mutation: {
             kind: "preferences",
-            body: { provider, model: effectiveModel },
+            body: { provider, model: resolvedModel },
           },
           refresh: [{ kind: "preferences" }],
         };
@@ -583,7 +623,28 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       setError("Please confirm the acknowledgement checkbox before publishing.");
       return;
     }
-    const { mutation, refresh } = buildMutation();
+    let resolvedModel = effectiveModel;
+    if (showsModelChoice) {
+      const submitResolution = resolveEligibleModelOptions(
+        rawCatalogValue,
+        modelTarget,
+        provider,
+        {
+          loadedAtMs: modelOptionsState.loadedAt,
+          nowMs: Date.now(),
+        },
+      );
+      resolvedModel = reconcileSelectedModel(effectiveModel, submitResolution.models);
+      if (effectiveModel !== "" && resolvedModel === "") {
+        setFreshnessTick((n) => n + 1);
+        setModel("");
+        setError(
+          "The selected model is no longer in a fresh authenticated catalog. Refresh the catalog or publish with the provider session default.",
+        );
+        return;
+      }
+    }
+    const { mutation, refresh } = buildMutation(resolvedModel);
     const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
     if (res.ok) {
       closeEditor();
@@ -768,7 +829,10 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                         type="button"
                         className="btn btn-sm btn-ghost"
                         disabled={modelOptionsState.loading}
-                        onClick={() => void loadResource({ kind: "modelOptions", id: modelTargetAgentId })}
+                        onClick={() => {
+                          setError(null);
+                          void loadResource({ kind: "modelOptions", id: modelTargetAgentId });
+                        }}
                       >
                         {modelOptionsState.loading ? "Refreshing..." : "Refresh"}
                       </button>
@@ -779,7 +843,17 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                     className="select"
                     value={effectiveModel}
                     onChange={(e) => {
-                      setModel(e.target.value);
+                      const nextModel = e.target.value;
+                      if (
+                        nextModel !== "" &&
+                        catalogResolution.expiresAtMs !== undefined &&
+                        Date.now() > catalogResolution.expiresAtMs
+                      ) {
+                        setFreshnessTick((n) => n + 1);
+                        setModel("");
+                        return;
+                      }
+                      setModel(nextModel);
                       markDirty();
                     }}
                   >

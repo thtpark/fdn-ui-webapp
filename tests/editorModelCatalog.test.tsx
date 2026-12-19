@@ -247,6 +247,7 @@ function optionValues(select: HTMLSelectElement): string[] {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -782,5 +783,371 @@ describe("EditorModal authenticated model catalog choices", () => {
     const modelSelect = (await screen.findByLabelText(/Authenticated Model Choice/i)) as HTMLSelectElement;
     expect(optionValues(modelSelect)).toEqual([""]);
     expect(modelQueries).toEqual([]);
+  });
+
+  it("removes expired choices after 91 seconds without a new observation, prevents submitting expired models, and preserves a valid selection across a timely refresh", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-19T12:00:00Z"));
+
+    const { mutations, pushObservation } = setupHarness({
+      modelOptionsByAgent: (aid, callCount) => {
+        if (callCount === 1) {
+          // 10s old at load -> 80s remaining freshness window
+          return makeModelOptionsResponse(
+            aid,
+            [
+              makeComputerCatalog({
+                received_at: BASE_NOW - 10,
+                observation: {
+                  version: 1,
+                  observed_at: BASE_NOW - 10,
+                  providers: [
+                    makeProviderObs({
+                      provider: "copilot",
+                      observed_at: BASE_NOW - 10,
+                      models: ["claude-sonnet-4.5", "gpt-5.4"],
+                    }),
+                  ],
+                },
+              }),
+            ],
+            BASE_NOW,
+          );
+        }
+        // Timely manual refresh at t = +60s: fresh 5s-old observation -> 85s remaining
+        return makeModelOptionsResponse(
+          aid,
+          [
+            makeComputerCatalog({
+              received_at: BASE_NOW + 55,
+              observation: {
+                version: 1,
+                observed_at: BASE_NOW + 55,
+                providers: [
+                  makeProviderObs({
+                    provider: "copilot",
+                    observed_at: BASE_NOW + 55,
+                    models: ["claude-sonnet-4.5", "gpt-5.4"],
+                  }),
+                ],
+              },
+            }),
+          ],
+          BASE_NOW + 60,
+        );
+      },
+      editorRequest: {
+        kind: "localPreferences",
+        initial: { provider: "copilot", model: "" },
+      },
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const modelSelect = screen.getByLabelText(/Authenticated Model Choice/i) as HTMLSelectElement;
+    expect(optionValues(modelSelect)).toEqual(["", "claude-sonnet-4.5", "gpt-5.4"]);
+
+    fireEvent.change(modelSelect, { target: { value: "gpt-5.4" } });
+    expect(modelSelect.value).toBe("gpt-5.4");
+
+    // Advance 60s (total age 70s <= 90s): still eligible and selected
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(optionValues(modelSelect)).toEqual(["", "claude-sonnet-4.5", "gpt-5.4"]);
+    expect(modelSelect.value).toBe("gpt-5.4");
+
+    // Timely manual Refresh extends the freshness window and preserves gpt-5.4
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Refresh$/i }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(optionValues(modelSelect)).toEqual(["", "claude-sonnet-4.5", "gpt-5.4"]);
+    expect(modelSelect.value).toBe("gpt-5.4");
+
+    // Advance 50s more (110s total since open, 50s since refresh -> age 55s <= 90s): still valid
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50_000);
+    });
+    expect(optionValues(modelSelect)).toEqual(["", "claude-sonnet-4.5", "gpt-5.4"]);
+    expect(modelSelect.value).toBe("gpt-5.4");
+
+    // Timely WebSocket observation also extends freshness and preserves gpt-5.4
+    await act(async () => {
+      pushObservation(
+        FOUNDER_ID,
+        makeModelOptionsResponse(
+          FOUNDER_ID,
+          [
+            makeComputerCatalog({
+              received_at: BASE_NOW + 110,
+              observation: {
+                version: 1,
+                observed_at: BASE_NOW + 110,
+                providers: [
+                  makeProviderObs({
+                    provider: "copilot",
+                    observed_at: BASE_NOW + 110,
+                    models: ["claude-sonnet-4.5", "gpt-5.4"],
+                  }),
+                ],
+              },
+            }),
+          ],
+          BASE_NOW + 110,
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(optionValues(modelSelect)).toEqual(["", "claude-sonnet-4.5", "gpt-5.4"]);
+    expect(modelSelect.value).toBe("gpt-5.4");
+
+    // Now advance 91s without a new observation: expired choices must be removed and selection cleared
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(91_000);
+    });
+    expect(optionValues(modelSelect)).toEqual([""]);
+    expect(modelSelect.value).toBe("");
+    expect(screen.getByText(/Reported catalog is stale/i)).toBeTruthy();
+
+    // Publish must NOT send expired gpt-5.4; it submits the reconciled session default ""
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(mutations).toHaveLength(1);
+    expect(mutations[0].mutation).toEqual({
+      kind: "preferences",
+      body: { provider: "copilot", model: "" },
+    });
+  });
+
+  it("rechecks catalog freshness on submission even if the clock jumps past expiry before the timer fires", async () => {
+    vi.useFakeTimers();
+    const startMs = new Date("2026-12-19T12:00:00Z").getTime();
+    vi.setSystemTime(startMs);
+
+    const { mutations } = setupHarness({
+      modelOptionsByAgent: (aid) =>
+        makeModelOptionsResponse(
+          aid,
+          [
+            makeComputerCatalog({
+              received_at: BASE_NOW,
+              observation: {
+                version: 1,
+                observed_at: BASE_NOW,
+                providers: [
+                  makeProviderObs({
+                    provider: "copilot",
+                    observed_at: BASE_NOW,
+                    models: ["claude-sonnet-4.5", "gpt-5.4"],
+                  }),
+                ],
+              },
+            }),
+          ],
+          BASE_NOW,
+        ),
+      editorRequest: {
+        kind: "localPreferences",
+        initial: { provider: "copilot", model: "" },
+      },
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const modelSelect = screen.getByLabelText(/Authenticated Model Choice/i) as HTMLSelectElement;
+    expect(optionValues(modelSelect)).toEqual(["", "claude-sonnet-4.5", "gpt-5.4"]);
+
+    fireEvent.change(modelSelect, { target: { value: "gpt-5.4" } });
+    expect(modelSelect.value).toBe("gpt-5.4");
+
+    // Jump wall clock by 91s without running pending expiration timers
+    vi.setSystemTime(startMs + 91_000);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // Submission must block the stale model, strip expired choices, and reset to session default
+    expect(mutations).toHaveLength(0);
+    expect(optionValues(modelSelect)).toEqual([""]);
+    expect(modelSelect.value).toBe("");
+    expect(screen.getByText(/no longer in a fresh authenticated catalog/i)).toBeTruthy();
+
+    // Publishing again with Provider session default succeeds and sends ""
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(mutations).toHaveLength(1);
+    expect(mutations[0].mutation).toEqual({
+      kind: "preferences",
+      body: { provider: "copilot", model: "" },
+    });
+  });
+
+  it("rejects selecting an expired model and strips expired choices if the clock jumps before timers fire", async () => {
+    vi.useFakeTimers();
+    const startMs = new Date("2026-12-19T12:00:00Z").getTime();
+    vi.setSystemTime(startMs);
+
+    setupHarness({
+      modelOptionsByAgent: (aid) =>
+        makeModelOptionsResponse(
+          aid,
+          [
+            makeComputerCatalog({
+              received_at: BASE_NOW,
+              observation: {
+                version: 1,
+                observed_at: BASE_NOW,
+                providers: [
+                  makeProviderObs({
+                    provider: "copilot",
+                    observed_at: BASE_NOW,
+                    models: ["claude-sonnet-4.5", "gpt-5.4"],
+                  }),
+                ],
+              },
+            }),
+          ],
+          BASE_NOW,
+        ),
+      editorRequest: {
+        kind: "localPreferences",
+        initial: { provider: "copilot", model: "" },
+      },
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const modelSelect = screen.getByLabelText(/Authenticated Model Choice/i) as HTMLSelectElement;
+    expect(optionValues(modelSelect)).toEqual(["", "claude-sonnet-4.5", "gpt-5.4"]);
+
+    // Jump wall clock by 91s without running pending timers, then attempt to select gpt-5.4
+    vi.setSystemTime(startMs + 91_000);
+    fireEvent.change(modelSelect, { target: { value: "gpt-5.4" } });
+
+    expect(optionValues(modelSelect)).toEqual([""]);
+    expect(modelSelect.value).toBe("");
+    expect(screen.getByText(/Reported catalog is stale/i)).toBeTruthy();
+  });
+
+  it("submits the preserved model after a timely refresh past the initial 90s window and hides another provider whose observation already aged out", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-19T12:00:00Z"));
+
+    const { mutations } = setupHarness({
+      modelOptionsByAgent: (aid, callCount) => {
+        if (callCount === 1) {
+          return makeModelOptionsResponse(
+            aid,
+            [
+              makeComputerCatalog({
+                received_at: BASE_NOW - 10,
+                observation: {
+                  version: 1,
+                  observed_at: BASE_NOW - 10,
+                  providers: [
+                    makeProviderObs({
+                      provider: "copilot",
+                      observed_at: BASE_NOW - 10,
+                      models: ["claude-sonnet-4.5", "gpt-5.4"],
+                    }),
+                    makeProviderObs({
+                      provider: "antigravity",
+                      // Already 55s old at load -> expires after 35s
+                      observed_at: BASE_NOW - 55,
+                      models: ["gemini-4-neon"],
+                    }),
+                  ],
+                },
+              }),
+            ],
+            BASE_NOW,
+          );
+        }
+        return makeModelOptionsResponse(
+          aid,
+          [
+            makeComputerCatalog({
+              received_at: BASE_NOW + 55,
+              observation: {
+                version: 1,
+                observed_at: BASE_NOW + 55,
+                providers: [
+                  makeProviderObs({
+                    provider: "copilot",
+                    observed_at: BASE_NOW + 55,
+                    models: ["gpt-5.4", "gpt-5.5"],
+                  }),
+                ],
+              },
+            }),
+          ],
+          BASE_NOW + 60,
+        );
+      },
+      editorRequest: {
+        kind: "localPreferences",
+        initial: { provider: "copilot", model: "" },
+      },
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    const providerSelect = screen.getByLabelText(/^Provider$/i) as HTMLSelectElement;
+    const modelSelect = screen.getByLabelText(/Authenticated Model Choice/i) as HTMLSelectElement;
+    expect(optionValues(modelSelect)).toEqual(["", "claude-sonnet-4.5", "gpt-5.4"]);
+
+    // Advance 40s: copilot (age 50s) is still fresh, but antigravity (age 95s) already expired
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(40_000);
+    });
+    fireEvent.change(providerSelect, { target: { value: "antigravity" } });
+    expect(optionValues(modelSelect)).toEqual([""]);
+    expect(modelSelect.value).toBe("");
+
+    // Switch back to copilot, select gpt-5.4, then refresh at t = 60s
+    fireEvent.change(providerSelect, { target: { value: "copilot" } });
+    expect(optionValues(modelSelect)).toEqual(["", "claude-sonnet-4.5", "gpt-5.4"]);
+    fireEvent.change(modelSelect, { target: { value: "gpt-5.4" } });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Refresh$/i }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(optionValues(modelSelect)).toEqual(["", "gpt-5.4", "gpt-5.5"]);
+    expect(modelSelect.value).toBe("gpt-5.4");
+
+    // Advance 50s (t = 110s total > original 90s window, but only 50s since refresh -> age 55s <= 90s)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50_000);
+    });
+    expect(modelSelect.value).toBe("gpt-5.4");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(mutations).toHaveLength(1);
+    expect(mutations[0].mutation).toEqual({
+      kind: "preferences",
+      body: { provider: "copilot", model: "gpt-5.4" },
+    });
   });
 });

@@ -42,10 +42,19 @@ export type ModelCatalogStatus =
   | "model-problem"
   | "no-models";
 
+export interface ModelCatalogFreshnessOptions {
+  /** Local wall-clock timestamp (ms) when `catalogValue` was loaded or observed. */
+  loadedAtMs?: number;
+  /** Current local wall-clock timestamp (ms) at evaluation time (defaults to `Date.now()`). */
+  nowMs?: number;
+}
+
 export interface ModelCatalogResolution {
   models: string[];
   matchedComputer?: MatchedModelCatalogComputer;
   status: ModelCatalogStatus;
+  /** Local wall-clock timestamp (ms) after which an eligible catalog becomes stale (when `loadedAtMs` was supplied). */
+  expiresAtMs?: number;
 }
 
 export function isModelChoiceEditorKind(kind: EditorKind): boolean {
@@ -147,15 +156,17 @@ function selectTargetComputer(
  * `ComputerModelOptions.Allows` and `ValidateProviderCatalog` checks:
  * - matches `agent_id` and intended computer `binding_id` (and `generation` when known)
  * - requires non-stale server receipt (`stale === false`, `0 <= server_observed_at - received_at <= 90`)
+ * - accounts for local elapsed time since `options.loadedAtMs` when provided
  * - reads `observation.providers` (version 1) by exact `provider`
  * - requires `authentication === "authenticated"`, empty `problem_code` / `model_problem`,
- *   and fresh provider observation (`HealthAge <= 90`)
+ *   and fresh provider observation (`HealthAge <= 90`, including elapsed time since load)
  * - never falls back to other computers, stale/unverified/signed-out catalogs, or legacy top-level `providers`.
  */
 export function resolveEligibleModelOptions(
   catalogValue: JSONValue | undefined,
   target: ModelCatalogTarget | null,
   provider: string,
+  options?: ModelCatalogFreshnessOptions,
 ): ModelCatalogResolution {
   if (!target || !target.agentId || !target.bindingId) {
     return { models: [], status: "no-target" };
@@ -184,6 +195,23 @@ export function resolveEligibleModelOptions(
     return { models: [], status: "different-computer" };
   }
 
+  let hasLoadAnchor = false;
+  let loadedAtMs = 0;
+  let elapsedMs = 0;
+  if (options?.loadedAtMs !== undefined) {
+    if (!Number.isFinite(options.loadedAtMs) || options.loadedAtMs <= 0) {
+      return { models: [], status: "stale" };
+    }
+    const evalNowMs = options.nowMs ?? Date.now();
+    if (!Number.isFinite(evalNowMs)) {
+      return { models: [], status: "stale" };
+    }
+    hasLoadAnchor = true;
+    loadedAtMs = options.loadedAtMs;
+    elapsedMs = Math.max(0, evalNowMs - loadedAtMs);
+  }
+  const freshWindowMs = PROVIDER_CATALOG_FRESH_SECONDS * 1000;
+
   const serverObservedAt = asNumber(root.server_observed_at);
   const receivedAt = asNumber(computer.received_at);
   const stale = asBool(computer.stale);
@@ -194,9 +222,13 @@ export function resolveEligibleModelOptions(
     serverObservedAt <= 0 ||
     receivedAt === undefined ||
     receivedAt <= 0 ||
-    serverObservedAt < receivedAt ||
-    serverObservedAt - receivedAt > PROVIDER_CATALOG_FRESH_SECONDS
+    serverObservedAt < receivedAt
   ) {
+    return { models: [], status: "stale" };
+  }
+
+  const receiptAgeAtLoadMs = (serverObservedAt - receivedAt) * 1000;
+  if (receiptAgeAtLoadMs + elapsedMs > freshWindowMs) {
     return { models: [], status: "stale" };
   }
 
@@ -251,13 +283,17 @@ export function resolveEligibleModelOptions(
     return { models: [], status: "stale" };
   }
 
-  const healthAge = computeCatalogHealthAge(
+  const initialHealthAge = computeCatalogHealthAge(
     obsObservedAt,
     providerObservedAt,
     receivedAt,
     serverObservedAt,
   );
-  if (healthAge < 0 || healthAge > PROVIDER_CATALOG_FRESH_SECONDS) {
+  if (initialHealthAge < 0) {
+    return { models: [], status: "stale" };
+  }
+  const healthAgeAtLoadMs = initialHealthAge * 1000;
+  if (healthAgeAtLoadMs + elapsedMs > freshWindowMs) {
     return { models: [], status: "stale" };
   }
 
@@ -278,11 +314,20 @@ export function resolveEligibleModelOptions(
     receivedAt,
   };
 
+  const initialAgeMs = Math.max(receiptAgeAtLoadMs, healthAgeAtLoadMs);
+  const expiresAtMs = hasLoadAnchor
+    ? loadedAtMs + Math.max(0, freshWindowMs - initialAgeMs)
+    : undefined;
+
   if (models.length === 0) {
-    return { models: [], matchedComputer, status: "no-models" };
+    return expiresAtMs !== undefined
+      ? { models: [], matchedComputer, status: "no-models", expiresAtMs }
+      : { models: [], matchedComputer, status: "no-models" };
   }
 
-  return { models, matchedComputer, status: "eligible" };
+  return expiresAtMs !== undefined
+    ? { models, matchedComputer, status: "eligible", expiresAtMs }
+    : { models, matchedComputer, status: "eligible" };
 }
 
 /**

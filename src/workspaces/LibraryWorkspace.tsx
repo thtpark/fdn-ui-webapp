@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Activity, Book, Folder, Lock, Plus } from "lucide-react";
+import { Activity, Book, Folder, Lock, Plus, RefreshCw } from "lucide-react";
 import { LIBRARY_SECTIONS, type LibrarySection } from "@shared/navigation";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import { useApp } from "../state/AppContext";
@@ -344,7 +344,7 @@ const PrivateKnowledgeView: React.FC = () => {
 
   useEffect(() => {
     void loadResource({ kind: "knowledge", archived: includeArchived });
-  }, [includeArchived]);
+  }, [includeArchived, loadResource]);
 
   const items = extractItems(getResource({ kind: "knowledge", archived: includeArchived }).value);
   const selected = items.find((i) => asString(i.id) === selectedId) ?? items[0];
@@ -355,13 +355,24 @@ const PrivateKnowledgeView: React.FC = () => {
         <div className="split-list-header">
           <div className="row-between">
             <strong>Private knowledge</strong>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => openEditor({ kind: "knowledgeEdit" })}
-            >
-              <Plus size={13} /> New
-            </button>
+            <div className="row" style={{ gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                title="Refresh private knowledge"
+                aria-label="Refresh private knowledge"
+                onClick={() => void loadResource({ kind: "knowledge", archived: includeArchived })}
+              >
+                <RefreshCw size={13} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => openEditor({ kind: "knowledgeEdit", revision: 0 })}
+              >
+                <Plus size={13} /> New
+              </button>
+            </div>
           </div>
           <label className="row small">
             <input
@@ -386,7 +397,14 @@ const PrivateKnowledgeView: React.FC = () => {
                   <strong>{asString(item.name)}</strong>
                   <span className="badge badge-neutral">{asString(item.kind)}</span>
                 </div>
-                {asBool(item.selected) && <span className="small" style={{ color: "var(--accent)" }}>Selected context</span>}
+                <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                  {asBool(item.selected) && (
+                    <span className="small" style={{ color: "var(--accent)" }}>
+                      Selected context
+                    </span>
+                  )}
+                  {asBool(item.archived) && <span className="badge badge-orange">Archived</span>}
+                </div>
               </button>
             );
           })}
@@ -399,9 +417,19 @@ const PrivateKnowledgeView: React.FC = () => {
             <div className="page-container">
               <div className="page-heading">
                 <div>
-                  <h1>{asString(selected.name)}</h1>
+                  <div className="row" style={{ gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <h1>{asString(selected.name)}</h1>
+                    <span className="badge badge-neutral">{asString(selected.kind)}</span>
+                    {asBool(selected.selected) && (
+                      <span className="badge badge-accent">Selected context</span>
+                    )}
+                    {asBool(selected.archived) && (
+                      <span className="badge badge-orange">Archived</span>
+                    )}
+                  </div>
                   <div className="page-subtitle">
-                    Private to this computer · Never shared or auto-uploaded · Rev {asNumber(selected.revision) ?? 1}
+                    Private to this computer · Never shared or auto-uploaded · Rev{" "}
+                    {asNumber(selected.revision) ?? 1}
                   </div>
                 </div>
                 <button
@@ -411,6 +439,7 @@ const PrivateKnowledgeView: React.FC = () => {
                     openEditor({
                       kind: "knowledgeEdit",
                       target: asString(selected.id),
+                      revision: asNumber(selected.revision),
                       initial: selected,
                     })
                   }

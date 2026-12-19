@@ -1,5 +1,6 @@
 import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
 import { asArray, asBool, asNumber, asString } from "./types.js";
+import { validateKnowledgeChangeInput } from "./knowledge.js";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
@@ -347,6 +348,17 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     };
   }
 
+  if (mutation.kind === "knowledgePut") {
+    const validated = validateKnowledgeChangeInput(body);
+    if (mutation.revision !== undefined && mutation.revision !== validated.expected_revision) {
+      throw Object.assign(
+        new Error("Private knowledge mutation revision disagrees with expected_revision."),
+        { code: "conflict", retryable: false },
+      );
+    }
+    return { args: ["knowledge", "put", "--input", "-"], usesStdin: true };
+  }
+
   if (mutation.kind === "diagnosticRefresh") {
     return {
       args: ["agent", "diagnose", assertEntityId(target, "agent ID"), "--refresh"],
@@ -451,7 +463,6 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     projectCreate: { prefix: ["project", "create"] },
     projectChange: { prefix: ["project", "change"], needsTarget: true },
     noteSet: { prefix: ["note", "set"] },
-    knowledgePut: { prefix: ["knowledge", "put"] },
     status: { prefix: ["agent", "status"] },
     mode: { prefix: ["agent", "mode"], needsTarget: true },
     preferences: { prefix: ["preferences", "set"] },

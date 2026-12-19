@@ -5,6 +5,7 @@ import {
   evaluateRecurrenceDraft,
   extractTaskRecurrenceSnapshot,
   formatRecurrenceRuleSummary,
+  formatUtcTimestampIso,
   isRecurrenceTaskChangePayload,
   parseExistingRecurrenceRuleToFormState,
   parseRecurrenceMinuteInput,
@@ -12,6 +13,7 @@ import {
   parseRecurrenceTimeInput,
   parseRecurrenceWeekdaysInput,
   parseTaskRecurrenceSnapshot,
+  parseUtcTimestampInput,
   recurrenceRuleToFormState,
   validateRecurrenceChangeBody,
   validateRecurrenceRuleInput,
@@ -732,6 +734,136 @@ describe("Typed recurring schedule contract and validation", () => {
         extractTaskRecurrenceSnapshot({ id: taskId, revision: 8, repetitive: true, recurrence: tc.rule }, taskId),
         tc.name,
       ).toBeNull();
+    }
+  });
+
+  it("validates calendar dates, times, and numeric offsets before offset conversion for both First eligible and Until", () => {
+    const invalidTimestamps = [
+      // Non-existent calendar dates with numeric offsets and Z (must NEVER roll over to March/May/etc.)
+      "2026-02-30T10:00:00+02:00",
+      "2026-02-30T10:00:00-05:00",
+      "2026-02-30T10:00:00+00:00",
+      "2026-02-30T00:00:00Z",
+      "2026-02-29T12:00:00+09:00",
+      "2026-02-29T23:00:00-02:00",
+      "2100-02-29T12:00:00+00:00",
+      "2026-04-31T00:00:00+02:00",
+      "2026-06-31T15:00:00-04:00",
+      "2026-09-31T08:00:00+05:30",
+      "2026-11-31T23:59:59+01:00",
+      "2026-00-15T10:00:00+02:00",
+      "2026-13-01T10:00:00+02:00",
+      "2026-01-00T10:00:00+02:00",
+      "2026-01-32T10:00:00-05:00",
+      // Invalid wall-clock times with Z and numeric offsets
+      "2026-12-18T24:00:00Z",
+      "2026-12-18T24:00:00+02:00",
+      "2026-12-18T25:00:00-05:00",
+      "2026-12-18T10:60:00Z",
+      "2026-12-18T10:60:00+02:00",
+      "2026-12-18T10:00:60Z",
+      "2026-12-18T10:00:60-05:00",
+      "2026-12-18T10:00.500+02:00",
+      "2026-12-18T10:00:00.Z",
+      // Missing or malformed timezone designator / out-of-range numeric offsets
+      "2026-12-18T10:00:00",
+      "2026-12-18T10:00:00+0200",
+      "2026-12-18T10:00:00+24:00",
+      "2026-12-18T10:00:00-24:00",
+      "2026-12-18T10:00:00+02:60",
+      "2026-12-18T10:00:00-05:60",
+      // Non-positive or pre-epoch (including two-digit year 0075 that Date.UTC would map to 1975)
+      "0075-01-01T00:00:00Z",
+      "1970-01-01T00:00:00Z",
+      "1970-01-01T02:00:00+02:00",
+      "1970-01-01T00:30:00+01:00",
+    ];
+
+    for (const bad of invalidTimestamps) {
+      expect(parseUtcTimestampInput(bad, "First eligible timestamp", true).ok, `parse first ${bad}`).toBe(false);
+      expect(parseUtcTimestampInput(bad, "Until timestamp", false).ok, `parse until ${bad}`).toBe(false);
+      expect(
+        buildRecurrenceChangeFromForm({ ...BASE_FORM, firstEligibleAt: bad }, "Validate first eligible").ok,
+        `form first ${bad}`,
+      ).toBe(false);
+      expect(
+        buildRecurrenceChangeFromForm({ ...BASE_FORM, untilAt: bad }, "Validate until").ok,
+        `form until ${bad}`,
+      ).toBe(false);
+    }
+
+    // Valid timestamps with numeric offsets convert accurately to UTC Unix seconds
+    const validCases: Array<{ input: string; expectedUnix: number; expectedUtcIso: string }> = [
+      { input: "2026-12-18T10:00:00+02:00", expectedUnix: 1797580800, expectedUtcIso: "2026-12-18T08:00:00Z" },
+      { input: "2026-12-18T03:00:00-05:00", expectedUnix: 1797580800, expectedUtcIso: "2026-12-18T08:00:00Z" },
+      { input: "2026-12-18T08:00:00-00:00", expectedUnix: 1797580800, expectedUtcIso: "2026-12-18T08:00:00Z" },
+      { input: "2026-12-18T13:30:00+05:30", expectedUnix: 1797580800, expectedUtcIso: "2026-12-18T08:00:00Z" },
+      { input: "2026-12-18T10:00+02:00", expectedUnix: 1797580800, expectedUtcIso: "2026-12-18T08:00:00Z" },
+      { input: "2026-12-18T10:00:00.000+02:00", expectedUnix: 1797580800, expectedUtcIso: "2026-12-18T08:00:00Z" },
+      { input: "2026-12-18T01:30:00+03:00", expectedUnix: 1797546600, expectedUtcIso: "2026-12-17T22:30:00Z" },
+      { input: "2026-12-31T23:30:00-02:00", expectedUnix: 1798767000, expectedUtcIso: "2027-01-01T01:30:00Z" },
+      { input: "2000-02-29T12:00:00+02:00", expectedUnix: 951818400, expectedUtcIso: "2000-02-29T10:00:00Z" },
+      { input: "2028-02-29T01:30:00+02:00", expectedUnix: 1835393400, expectedUtcIso: "2028-02-28T23:30:00Z" },
+      { input: "2028-02-29T23:30:00-02:00", expectedUnix: 1835487000, expectedUtcIso: "2028-03-01T01:30:00Z" },
+      { input: "1969-12-31T23:00:00-02:00", expectedUnix: 3600, expectedUtcIso: "1970-01-01T01:00:00Z" },
+    ];
+
+    for (const tc of validCases) {
+      const parsedFirst = parseUtcTimestampInput(tc.input, "First eligible timestamp", true);
+      expect(parsedFirst, `first ${tc.input}`).toEqual({ ok: true, value: tc.expectedUnix });
+      const parsedUntil = parseUtcTimestampInput(tc.input, "Until timestamp", false);
+      expect(parsedUntil, `until ${tc.input}`).toEqual({ ok: true, value: tc.expectedUnix });
+      expect(formatUtcTimestampIso(tc.expectedUnix), tc.input).toBe(tc.expectedUtcIso);
+    }
+
+    // Ordering check uses exact UTC instants after offset conversion
+    expect(
+      buildRecurrenceChangeFromForm(
+        {
+          ...BASE_FORM,
+          firstEligibleAt: "2026-12-18T10:00:00+02:00", // 08:00Z
+          untilAt: "2026-12-18T02:30:00-05:00", // 07:30Z (precedes First eligible!)
+        },
+        "Until precedes first eligible across offsets",
+      ).ok,
+    ).toBe(false);
+
+    // Valid offsets on both First eligible and Until round-trip cleanly through snapshot hydration
+    const built = buildRecurrenceChangeFromForm(
+      {
+        ...BASE_FORM,
+        firstEligibleAt: "2026-12-18T10:30:00+02:30", // 2026-12-18T08:00:00Z -> 1797580800
+        untilAt: "2028-02-29T23:30:00-02:00", // 2028-03-01T01:30:00Z -> 1835487000
+      },
+      "Save with valid numeric offsets",
+    );
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.body.recurrence.first_eligible_at).toBe(1797580800);
+    expect(built.body.recurrence.until_at).toBe(1835487000);
+
+    const taskId = "task_66666666666666666666666666666666";
+    const parsedBack = parseTaskRecurrenceSnapshot(
+      {
+        id: taskId,
+        revision: 9,
+        repetitive: true,
+        recurrence: {
+          ...(built.body.recurrence as unknown as JSONObject),
+          revision: 4,
+        },
+      },
+      taskId,
+    );
+    expect(parsedBack.ok).toBe(true);
+    if (!parsedBack.ok || !parsedBack.form) return;
+    expect(parsedBack.form.firstEligibleAt).toBe("2026-12-18T08:00:00Z");
+    expect(parsedBack.form.untilAt).toBe("2028-03-01T01:30:00Z");
+
+    const rebuilt = buildRecurrenceChangeFromForm(parsedBack.form, "Re-save round-tripped timestamps");
+    expect(rebuilt.ok).toBe(true);
+    if (rebuilt.ok) {
+      expect(rebuilt.body.recurrence).toEqual(built.body.recurrence);
     }
   });
 });

@@ -335,6 +335,32 @@ export function parseRecurrenceMaxCatchUpInput(
   return { ok: true, maxCatchUp: count };
 }
 
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function daysInCalendarMonth(year: number, month: number): number {
+  switch (month) {
+    case 1:
+    case 3:
+    case 5:
+    case 7:
+    case 8:
+    case 10:
+    case 12:
+      return 31;
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      return 30;
+    case 2:
+      return isLeapYear(year) ? 29 : 28;
+    default:
+      return 0;
+  }
+}
+
 export function parseUtcTimestampInput(
   raw: string,
   label: string,
@@ -343,7 +369,10 @@ export function parseUtcTimestampInput(
   const trimmed = raw.trim();
   if (!trimmed) {
     if (required) {
-      return { ok: false, error: `${label} is required (enter UTC ISO-8601 like 2026-12-18T00:00:00Z or positive Unix seconds).` };
+      return {
+        ok: false,
+        error: `${label} is required (enter UTC ISO-8601 like 2026-12-18T00:00:00Z or positive Unix seconds).`,
+      };
     }
     return { ok: true, value: undefined };
   }
@@ -354,33 +383,70 @@ export function parseUtcTimestampInput(
     }
     return { ok: true, value: parsed };
   }
-  const isoMatch = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/.exec(
-    trimmed,
-  );
+  const isoMatch =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(Z|([+-])(\d{2}):(\d{2}))$/.exec(
+      trimmed,
+    );
   if (!isoMatch) {
     return {
       ok: false,
       error: `${label} must be an explicit UTC ISO-8601 timestamp (e.g. 2026-12-18T00:00:00Z) or positive Unix seconds.`,
     };
   }
-  const ms = Date.parse(trimmed);
-  if (!Number.isFinite(ms)) {
-    return { ok: false, error: `${label} is not a valid UTC timestamp.` };
+
+  const year = Number.parseInt(isoMatch[1], 10);
+  const month = Number.parseInt(isoMatch[2], 10);
+  const day = Number.parseInt(isoMatch[3], 10);
+  const hour = Number.parseInt(isoMatch[4], 10);
+  const minute = Number.parseInt(isoMatch[5], 10);
+  const second = isoMatch[6] !== undefined ? Number.parseInt(isoMatch[6], 10) : 0;
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > daysInCalendarMonth(year, month) ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    return { ok: false, error: `${label} contains an invalid calendar date or time.` };
   }
-  if (isoMatch[7] === "Z") {
-    const d = new Date(ms);
-    if (
-      d.getUTCFullYear() !== Number.parseInt(isoMatch[1], 10) ||
-      d.getUTCMonth() + 1 !== Number.parseInt(isoMatch[2], 10) ||
-      d.getUTCDate() !== Number.parseInt(isoMatch[3], 10) ||
-      d.getUTCHours() !== Number.parseInt(isoMatch[4], 10) ||
-      d.getUTCMinutes() !== Number.parseInt(isoMatch[5], 10)
-    ) {
-      return { ok: false, error: `${label} contains an invalid calendar date or time.` };
+
+  let offsetSeconds = 0;
+  if (isoMatch[8] !== "Z") {
+    const offsetSign = isoMatch[9] === "+" ? 1 : -1;
+    const offsetHour = Number.parseInt(isoMatch[10], 10);
+    const offsetMinute = Number.parseInt(isoMatch[11], 10);
+    if (offsetHour < 0 || offsetHour > 23 || offsetMinute < 0 || offsetMinute > 59) {
+      return { ok: false, error: `${label} contains an invalid UTC offset.` };
     }
+    offsetSeconds = offsetSign * (offsetHour * 3600 + offsetMinute * 60);
   }
-  const seconds = Math.floor(ms / 1000);
-  if (seconds <= 0) {
+
+  // Convert validated wall-clock date/time components to UTC without Date.parse rollover
+  // or Date.UTC's 00..99 -> 1900..1999 mapping, then apply the explicit offset.
+  const wallDate = new Date(0);
+  wallDate.setUTCFullYear(year, month - 1, day);
+  wallDate.setUTCHours(hour, minute, second, 0);
+  const wallMs = wallDate.getTime();
+  if (
+    !Number.isFinite(wallMs) ||
+    wallDate.getUTCFullYear() !== year ||
+    wallDate.getUTCMonth() + 1 !== month ||
+    wallDate.getUTCDate() !== day ||
+    wallDate.getUTCHours() !== hour ||
+    wallDate.getUTCMinutes() !== minute ||
+    wallDate.getUTCSeconds() !== second
+  ) {
+    return { ok: false, error: `${label} contains an invalid calendar date or time.` };
+  }
+
+  const seconds = Math.trunc(wallMs / 1000) - offsetSeconds;
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) {
     return { ok: false, error: `${label} must be a positive UTC Unix timestamp.` };
   }
   return { ok: true, value: seconds };
@@ -865,7 +931,7 @@ export function parseRecurrenceDraftForm(
   const untilAt = asString(draftForm.untilAt);
   if (untilAt !== undefined) parsed.untilAt = untilAt;
   const effectiveFromAt = asNumber(draftForm.effectiveFromAt);
-  if (effectiveFromAt !== undefined && Number.isInteger(effectiveFromAt) && effectiveFromAt > 0) {
+  if (effectiveFromAt !== undefined && Number.isSafeInteger(effectiveFromAt) && effectiveFromAt > 0) {
     parsed.effectiveFromAt = effectiveFromAt;
   }
   const missed = asString(draftForm.missedPolicy);
@@ -1203,13 +1269,13 @@ export function validateRecurrenceRuleInput(
   }
 
   const firstEligible = obj.first_eligible_at;
-  if (typeof firstEligible !== "number" || !Number.isInteger(firstEligible) || firstEligible <= 0) {
+  if (typeof firstEligible !== "number" || !Number.isSafeInteger(firstEligible) || firstEligible <= 0) {
     throw invalidFailure("Recurrence requires a positive first_eligible_at UTC Unix timestamp.");
   }
 
   let untilAt: number | undefined;
   if (obj.until_at !== undefined && obj.until_at !== 0) {
-    if (typeof obj.until_at !== "number" || !Number.isInteger(obj.until_at) || obj.until_at < firstEligible) {
+    if (typeof obj.until_at !== "number" || !Number.isSafeInteger(obj.until_at) || obj.until_at < firstEligible) {
       throw invalidFailure("Recurrence until_at must be a UTC Unix timestamp on or after first_eligible_at.");
     }
     untilAt = obj.until_at;
@@ -1219,7 +1285,7 @@ export function validateRecurrenceRuleInput(
   if (obj.effective_from_at !== undefined && obj.effective_from_at !== 0) {
     if (
       typeof obj.effective_from_at !== "number" ||
-      !Number.isInteger(obj.effective_from_at) ||
+      !Number.isSafeInteger(obj.effective_from_at) ||
       obj.effective_from_at < 0 ||
       (untilAt !== undefined && obj.effective_from_at > untilAt)
     ) {

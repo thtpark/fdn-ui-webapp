@@ -1133,4 +1133,116 @@ describe("Foundation React UI", () => {
     expect(screen.getByRole("button", { name: "Publish" })).toBeDisabled();
     expect(harness.mutateCalls).toHaveLength(1);
   }, 15_000);
+
+  it("blocks invalid calendar dates, times, and offsets for First eligible and Until with zero mutations and round-trips valid offsets", async () => {
+    const initialRule: JSONObject = {
+      cadence: "daily",
+      interval: 1,
+      timezone: "UTC",
+      hour: 9,
+      minute: 0,
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      revision: 1,
+    };
+    const harness = createConnectedHarness(initialRule);
+
+    render(<App />);
+    await openRecurringTaskScheduleModal();
+
+    const firstEligibleInput = screen.getByLabelText(/First eligible/i);
+    const untilInput = screen.getByLabelText(/Until/i);
+    const reasonInput = screen.getByLabelText(/Non-secret reason/i);
+    const publishBtn = screen.getByRole("button", { name: "Publish" });
+
+    fireEvent.change(reasonInput, { target: { value: "Validate offset timestamp boundaries" } });
+
+    // Invalid First eligible with numeric offset (Feb 30 +02:00 must NEVER roll to Mar 2)
+    fireEvent.change(firstEligibleInput, { target: { value: "2026-02-30T10:00:00+02:00" } });
+    fireEvent.click(publishBtn);
+    expect(await screen.findByText(/First eligible timestamp contains an invalid calendar date or time/i)).toBeInTheDocument();
+    expect(harness.mutateCalls).toHaveLength(0);
+
+    // Invalid First eligible time with numeric offset (24:00:00+02:00)
+    fireEvent.change(firstEligibleInput, { target: { value: "2026-12-18T24:00:00+02:00" } });
+    fireEvent.click(publishBtn);
+    expect(await screen.findByText(/First eligible timestamp contains an invalid calendar date or time/i)).toBeInTheDocument();
+    expect(harness.mutateCalls).toHaveLength(0);
+
+    // Invalid First eligible offset (+24:00)
+    fireEvent.change(firstEligibleInput, { target: { value: "2026-12-18T10:00:00+24:00" } });
+    fireEvent.click(publishBtn);
+    expect(await screen.findByText(/First eligible timestamp contains an invalid UTC offset/i)).toBeInTheDocument();
+    expect(harness.mutateCalls).toHaveLength(0);
+
+    // Valid First eligible, invalid Until with numeric offset (Feb 30 -05:00)
+    fireEvent.change(firstEligibleInput, { target: { value: "2026-12-18T10:30:00+02:30" } });
+    fireEvent.change(untilInput, { target: { value: "2026-02-30T10:00:00-05:00" } });
+    fireEvent.click(publishBtn);
+    expect(await screen.findByText(/Until timestamp contains an invalid calendar date or time/i)).toBeInTheDocument();
+    expect(harness.mutateCalls).toHaveLength(0);
+
+    // Invalid Until non-leap Feb 29 with numeric offset
+    fireEvent.change(untilInput, { target: { value: "2027-02-29T12:00:00+09:00" } });
+    fireEvent.click(publishBtn);
+    expect(await screen.findByText(/Until timestamp contains an invalid calendar date or time/i)).toBeInTheDocument();
+    expect(harness.mutateCalls).toHaveLength(0);
+
+    // Invalid Until offset (-05:60)
+    fireEvent.change(untilInput, { target: { value: "2027-01-18T03:00:00-05:60" } });
+    fireEvent.click(publishBtn);
+    expect(await screen.findByText(/Until timestamp contains an invalid UTC offset/i)).toBeInTheDocument();
+    expect(harness.mutateCalls).toHaveLength(0);
+
+    // Valid numeric offsets for BOTH First eligible (+02:30) and Until (-05:00) save once with exact UTC Unix seconds
+    fireEvent.change(untilInput, { target: { value: "2027-01-18T03:00:00-05:00" } });
+    fireEvent.click(publishBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByText(/Configure recurring schedule/i)).not.toBeInTheDocument();
+    });
+    expect(harness.mutateCalls).toHaveLength(1);
+    expect(harness.mutateCalls[0].mutation.body).toEqual({
+      kind: "recurrence",
+      recurrence: {
+        cadence: "daily",
+        interval: 1,
+        timezone: "UTC",
+        hour: 9,
+        minute: 0,
+        first_eligible_at: 1797580800,
+        until_at: 1800259200,
+        missed_policy: "skip",
+        edit_effect: "next-period",
+      },
+      reason: "Validate offset timestamp boundaries",
+    });
+
+    // Reopen at rev 5 and confirm exact UTC ISO read-back and round-trip save
+    fireEvent.click(await screen.findByRole("button", { name: "Configure schedule" }));
+    await screen.findByText("Expected revision: 5");
+    expect(screen.getByLabelText(/First eligible/i)).toHaveValue("2026-12-18T08:00:00Z");
+    expect(screen.getByLabelText(/Until/i)).toHaveValue("2027-01-18T08:00:00Z");
+
+    fireEvent.change(screen.getByLabelText(/Non-secret reason/i), {
+      target: { value: "Confirm offset round-trip save" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    await waitFor(() => {
+      expect(screen.queryByText(/Configure recurring schedule/i)).not.toBeInTheDocument();
+    });
+    expect(harness.mutateCalls).toHaveLength(2);
+    expect((harness.mutateCalls[1].mutation.body as JSONObject).recurrence).toEqual({
+      cadence: "daily",
+      interval: 1,
+      timezone: "UTC",
+      hour: 9,
+      minute: 0,
+      first_eligible_at: 1797580800,
+      until_at: 1800259200,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+    });
+  }, 15_000);
 });

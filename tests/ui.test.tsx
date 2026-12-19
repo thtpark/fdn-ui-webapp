@@ -936,4 +936,201 @@ describe("Foundation React UI", () => {
     expect(screen.getByLabelText(/Non-secret reason/i)).toHaveValue("");
     expect(harness.mutateCalls).toHaveLength(0);
   }, 15_000);
+
+  it("preserves unsupported browser timezones such as America/Coyhaique across pause-only edits and drafts", async () => {
+    const coyhaiqueRule: JSONObject = {
+      cadence: "daily",
+      interval: 1,
+      timezone: "America/Coyhaique",
+      hour: 16,
+      minute: 45,
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      paused: false,
+      revision: 3,
+    };
+    const harness = createConnectedHarness(coyhaiqueRule);
+    harness.task = { ...harness.task, revision: 8, recurrence: coyhaiqueRule };
+    harness.recurrenceStatus = {
+      ...harness.recurrenceStatus,
+      configured: true,
+      schedule_revision: 3,
+      rule: coyhaiqueRule,
+    };
+
+    render(<App />);
+    await openRecurringTaskScheduleModal();
+
+    // Must preserve America/Coyhaique verbatim instead of substituting UTC
+    expect(screen.getByText("Expected revision: 8")).toBeInTheDocument();
+    expect(screen.getByLabelText("Timezone (IANA)")).toHaveValue("America/Coyhaique");
+    expect(screen.getByLabelText("Local time (24h HH:MM)")).toHaveValue("16:45");
+    expect(screen.getByLabelText("Paused")).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Publish" })).toBeEnabled();
+
+    // Pause-only edit keeps America/Coyhaique and all other fields intact
+    fireEvent.click(screen.getByLabelText("Paused"));
+    fireEvent.change(screen.getByLabelText(/Non-secret reason/i), {
+      target: { value: "Pause Coyhaique daily schedule" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+
+    await waitFor(() => {
+      expect(screen.queryByText(/Configure recurring schedule/i)).not.toBeInTheDocument();
+    });
+
+    expect(harness.mutateCalls).toHaveLength(1);
+    expect(harness.mutateCalls[0].mutation.revision).toBe(8);
+    expect(harness.mutateCalls[0].mutation.body).toEqual({
+      kind: "recurrence",
+      recurrence: {
+        cadence: "daily",
+        interval: 1,
+        timezone: "America/Coyhaique",
+        hour: 16,
+        minute: 45,
+        first_eligible_at: 1797580800,
+        missed_policy: "skip",
+        edit_effect: "next-period",
+        paused: true,
+      },
+      reason: "Pause Coyhaique daily schedule",
+    });
+
+    // Reopen at rev 9: saved rule reads back with America/Coyhaique + paused: true
+    fireEvent.click(await screen.findByRole("button", { name: "Configure schedule" }));
+    await screen.findByText("Expected revision: 9");
+    expect(screen.getByLabelText("Timezone (IANA)")).toHaveValue("America/Coyhaique");
+    expect(screen.getByLabelText("Paused")).toBeChecked();
+
+    // Editing timezone to a bogus value is still blocked with 0 extra RPCs
+    fireEvent.change(screen.getByLabelText("Timezone (IANA)"), { target: { value: "Mars/Olympus" } });
+    fireEvent.change(screen.getByLabelText(/Non-secret reason/i), { target: { value: "Bad tz edit" } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    expect(await screen.findByText(/Unknown IANA timezone/i)).toBeInTheDocument();
+    expect(harness.mutateCalls).toHaveLength(1);
+
+    // Restoring America/Coyhaique, saving a draft, reopening at rev 9, and unpausing still preserves America/Coyhaique
+    fireEvent.change(screen.getByLabelText("Timezone (IANA)"), { target: { value: "America/Coyhaique" } });
+    fireEvent.click(screen.getByLabelText("Paused"));
+    fireEvent.change(screen.getByLabelText(/Non-secret reason/i), { target: { value: "Resume Coyhaique schedule" } });
+    fireEvent.click(screen.getByRole("button", { name: /Keep draft/i }));
+    await waitFor(() => {
+      expect(screen.queryByText(/Configure recurring schedule/i)).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Configure schedule" }));
+    await screen.findByText("Expected revision: 9");
+    expect(screen.getByText(/Restored unpublished private draft/i)).toBeInTheDocument();
+    expect(screen.getByLabelText("Timezone (IANA)")).toHaveValue("America/Coyhaique");
+    expect(screen.getByLabelText("Paused")).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+
+    await waitFor(() => {
+      expect(screen.queryByText(/Configure recurring schedule/i)).not.toBeInTheDocument();
+    });
+    expect(harness.mutateCalls).toHaveLength(2);
+    expect((harness.mutateCalls[1].mutation.body as JSONObject).recurrence).toEqual({
+      cadence: "daily",
+      interval: 1,
+      timezone: "America/Coyhaique",
+      hour: 16,
+      minute: 45,
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+    });
+  }, 15_000);
+
+  it("blocks publishing when an existing server rule is incomplete or unrepresentable on open and conflict reload", async () => {
+    const missingHourRule: JSONObject = {
+      cadence: "daily",
+      interval: 1,
+      timezone: "UTC",
+      minute: 45,
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      revision: 2,
+    };
+    const harness = createConnectedHarness(missingHourRule);
+    harness.task = { ...harness.task, revision: 8, recurrence: missingHourRule };
+
+    render(<App />);
+    await openRecurringTaskScheduleModal(false);
+
+    // Missing hour must block publishing and NEVER fabricate 09:45
+    const errorBanner = await screen.findByTestId("recurrence-snapshot-error");
+    expect(within(errorBanner).getByText(/missing a valid hour \(0-23\)/i)).toBeInTheDocument();
+    expect(screen.queryByDisplayValue("09:45")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Expected revision:/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Publish" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Keep draft/i })).toBeDisabled();
+    expect(harness.mutateCalls).toHaveLength(0);
+
+    // Existing rule with unknown future server field also stays blocked on reload
+    harness.task = {
+      ...harness.task,
+      revision: 8,
+      recurrence: {
+        cadence: "daily",
+        interval: 1,
+        timezone: "UTC",
+        hour: 16,
+        minute: 45,
+        first_eligible_at: 1797580800,
+        missed_policy: "skip",
+        edit_effect: "next-period",
+        blackout_dates: ["2027-01-01"],
+        revision: 2,
+      },
+    };
+    fireEvent.click(within(errorBanner).getByRole("button", { name: "Reload latest schedule" }));
+    const unknownFieldBanner = await screen.findByTestId("recurrence-snapshot-error");
+    expect(
+      await within(unknownFieldBanner).findByText(/unsupported field "blackout_dates"/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Publish" })).toBeDisabled();
+
+    // Once the server returns a complete rule, Reload latest schedule recovers cleanly
+    const validRule: JSONObject = {
+      cadence: "daily",
+      interval: 1,
+      timezone: "Europe/London",
+      hour: 16,
+      minute: 45,
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      revision: 3,
+    };
+    harness.task = { ...harness.task, revision: 8, recurrence: validRule };
+    fireEvent.click(
+      within(unknownFieldBanner).getByRole("button", {
+        name: "Reload latest schedule",
+      }),
+    );
+    await screen.findByText("Expected revision: 8");
+    expect(screen.getByLabelText("Local time (24h HH:MM)")).toHaveValue("16:45");
+    expect(screen.getByRole("button", { name: "Publish" })).toBeEnabled();
+
+    // If a conflict refresh returns an incomplete server rule (missing hour), keep conflict open and Publish disabled
+    harness.nextConflict = { serverRevision: 9, serverRule: missingHourRule };
+    fireEvent.change(screen.getByLabelText("Local time (24h HH:MM)"), { target: { value: "17:00" } });
+    fireEvent.change(screen.getByLabelText(/Non-secret reason/i), { target: { value: "Update London daily time" } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+
+    const conflictBanner = await screen.findByTestId("recurrence-conflict-banner");
+    expect(within(conflictBanner).getByText(/missing a valid hour \(0-23\)/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Publish" })).toBeDisabled();
+
+    // Clicking Reload latest schedule against the still-incomplete rev 9 rule keeps conflict open and Publish disabled
+    fireEvent.click(within(conflictBanner).getByRole("button", { name: "Reload latest schedule" }));
+    expect(
+      await within(screen.getByTestId("recurrence-conflict-banner")).findByText(/missing a valid hour \(0-23\)/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Publish" })).toBeDisabled();
+    expect(harness.mutateCalls).toHaveLength(1);
+  }, 15_000);
 });

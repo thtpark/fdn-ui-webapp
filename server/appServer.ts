@@ -586,7 +586,9 @@ export class FoundationLocalServer {
           });
         }
         try {
-          const validated = validateRecurrenceChangeBody(body.mutation.body ?? {});
+          const validated = validateRecurrenceChangeBody(body.mutation.body ?? {}, {
+            skipIntlCheck: true,
+          });
           body.mutation = {
             ...body.mutation,
             body: validated as unknown as Record<string, JSONValue>,

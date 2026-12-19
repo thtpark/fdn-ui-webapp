@@ -5,17 +5,18 @@ import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from 
 import {
   buildRecurrenceChangeFromForm,
   COMMON_IANA_TIMEZONES,
+  emptyRecurrenceFormState,
   evaluateRecurrenceDraft,
-  extractTaskRecurrenceSnapshot,
   extractValidWeekdaysForDisplay,
   formatRecurrenceRuleSummary,
   ISO_WEEKDAYS,
+  parseTaskRecurrenceSnapshot,
   RECURRENCE_CADENCES,
   recurrenceRuleToFormState,
+  type ParsedTaskRecurrenceSnapshot,
   type RecurrenceCadence,
   type RecurrenceFormState,
   type RecurrenceMissedPolicy,
-  type TaskRecurrenceSnapshot,
 } from "@shared/recurrence";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
@@ -121,11 +122,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [expectedRevision, setExpectedRevision] = useState<number | undefined>(
     isRecurrenceEditor ? undefined : request.revision,
   );
-  const [recurrenceSnapshot, setRecurrenceSnapshot] = useState<TaskRecurrenceSnapshot | null>(null);
+  const [recurrenceSnapshotState, setRecurrenceSnapshotState] =
+    useState<ParsedTaskRecurrenceSnapshot | null>(null);
+  const recurrenceSnapshot = recurrenceSnapshotState?.snapshot ?? null;
   const [recurrenceSnapshotLoading, setRecurrenceSnapshotLoading] = useState(isRecurrenceEditor);
   const [recurrenceSnapshotError, setRecurrenceSnapshotError] = useState<string | null>(null);
   const [recurrenceForm, setRecurrenceForm] = useState<RecurrenceFormState>(() =>
-    recurrenceRuleToFormState(undefined),
+    isRecurrenceEditor ? emptyRecurrenceFormState() : recurrenceRuleToFormState(undefined),
   );
   const [recurrenceConflict, setRecurrenceConflict] = useState<RecurrenceConflictState | null>(null);
   const [staleDraftNotice, setStaleDraftNotice] = useState<string | null>(null);
@@ -151,8 +154,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     const seq = ++snapshotRequestSeqRef.current;
     const t = request.target ?? "";
     if (!t) {
-      setRecurrenceSnapshot(null);
+      setRecurrenceSnapshotState(null);
       setExpectedRevision(undefined);
+      setRecurrenceForm(emptyRecurrenceFormState());
       setRecurrenceSnapshotLoading(false);
       setRecurrenceSnapshotError("Task ID is missing; cannot load a consistent schedule snapshot.");
       return;
@@ -166,32 +170,37 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     ]);
     if (!mountedRef.current || seq !== snapshotRequestSeqRef.current) return;
     if (freshTaskRes.failure !== undefined) {
-      setRecurrenceSnapshot(null);
+      setRecurrenceSnapshotState(null);
       setExpectedRevision(undefined);
+      setRecurrenceForm(emptyRecurrenceFormState());
       setRecurrenceSnapshotError(
         freshTaskRes.failure || "Could not load the current task snapshot from the server.",
       );
       setRecurrenceSnapshotLoading(false);
       return;
     }
-    const snap = extractTaskRecurrenceSnapshot(freshTaskRes.value, t);
-    if (!snap) {
-      setRecurrenceSnapshot(null);
+    const parsed = parseTaskRecurrenceSnapshot(freshTaskRes.value, t);
+    if (!parsed.ok) {
+      setRecurrenceSnapshotState(null);
       setExpectedRevision(undefined);
-      setRecurrenceSnapshotError(
-        "Current task schedule snapshot is unavailable or missing a valid revision.",
-      );
+      setRecurrenceForm(emptyRecurrenceFormState());
+      setRecurrenceSnapshotError(parsed.error);
       setRecurrenceSnapshotLoading(false);
       return;
     }
-    const baseForm = recurrenceRuleToFormState(snap.rule);
+    const snap = parsed.snapshot;
+    const baseForm = parsed.form ?? recurrenceRuleToFormState(undefined);
     const draftEval = evaluateRecurrenceDraft(draftRes.draft, snap.revision, snap.taskId);
-    setRecurrenceSnapshot(snap);
+    setRecurrenceSnapshotState(parsed);
     setExpectedRevision(snap.revision);
     setRecurrenceSnapshotError(null);
     setRecurrenceSnapshotLoading(false);
     if (draftEval.status === "restore") {
-      setRecurrenceForm({ ...baseForm, ...draftEval.form });
+      setRecurrenceForm({
+        ...baseForm,
+        ...draftEval.form,
+        preservedTimezone: parsed.preservedTimezone,
+      });
       setReason(draftEval.reason ?? "");
       setRestoredDraft(true);
       setStaleDraftNotice(null);
@@ -473,7 +482,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         if (!recurrenceSnapshot) {
           throw new Error("Current task schedule snapshot is unavailable.");
         }
-        const built = buildRecurrenceChangeFromForm(recurrenceForm, reason);
+        const built = buildRecurrenceChangeFromForm(recurrenceForm, reason, {
+          preservedTimezone: recurrenceSnapshotState?.preservedTimezone,
+        });
         if (!built.ok) {
           throw new Error(built.error);
         }
@@ -717,25 +728,24 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       );
       return;
     }
-    const snap = extractTaskRecurrenceSnapshot(freshTaskRes.value, t);
-    if (!snap) {
-      const loadFailure =
-        "Could not reload a consistent task snapshot from the server (missing valid task revision or schedule).";
+    const parsed = parseTaskRecurrenceSnapshot(freshTaskRes.value, t);
+    if (!parsed.ok) {
       setRecurrenceConflict((prev) =>
         prev
           ? {
               ...prev,
               reloading: false,
               snapshotUnavailable: true,
-              snapshotError: loadFailure,
+              snapshotError: parsed.error,
             }
           : prev,
       );
       return;
     }
-    setRecurrenceSnapshot(snap);
+    const snap = parsed.snapshot;
+    setRecurrenceSnapshotState(parsed);
     setExpectedRevision(snap.revision);
-    setRecurrenceForm(recurrenceRuleToFormState(snap.rule));
+    setRecurrenceForm(parsed.form ?? recurrenceRuleToFormState(undefined));
     setReason("");
     setRecurrenceConflict(null);
     setRecurrenceSnapshotError(null);
@@ -775,7 +785,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         setError("Expected task revision is unavailable. Reload the latest schedule before publishing.");
         return;
       }
-      const built = buildRecurrenceChangeFromForm(recurrenceForm, reason);
+      const built = buildRecurrenceChangeFromForm(recurrenceForm, reason, {
+        preservedTimezone: recurrenceSnapshotState?.preservedTimezone,
+      });
       if (!built.ok) {
         setError(built.error);
         return;
@@ -832,17 +844,18 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             });
             return;
           }
-          const latestSnap = extractTaskRecurrenceSnapshot(freshTaskRes.value, t);
-          if (!latestSnap) {
+          const parsedLatest = parseTaskRecurrenceSnapshot(freshTaskRes.value, t);
+          if (!parsedLatest.ok) {
             setRecurrenceConflict({
               message: errMsg,
               staleRevision: snapshotRevision,
               snapshotUnavailable: true,
-              snapshotError: "Latest task snapshot is unavailable or missing a valid revision.",
+              snapshotError: parsedLatest.error,
               reloading: false,
             });
             return;
           }
+          const latestSnap = parsedLatest.snapshot;
           setRecurrenceConflict({
             message: errMsg,
             staleRevision: snapshotRevision,
@@ -1262,6 +1275,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                       <option key={tz} value={tz} />
                     ))}
                   </datalist>
+                  {recurrenceSnapshotState?.browserUnsupportedTimezone &&
+                    recurrenceSnapshotState.preservedTimezone &&
+                    recurrenceForm.timezone.trim() === recurrenceSnapshotState.preservedTimezone && (
+                      <div className="small muted" data-testid="recurrence-preserved-timezone-note">
+                        Server timezone &quot;{recurrenceSnapshotState.preservedTimezone}&quot; is not in this browser&apos;s timezone list and will be preserved unchanged.
+                      </div>
+                    )}
                 </div>
 
                 {recurrenceForm.cadence === "hourly" ? (

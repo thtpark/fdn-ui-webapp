@@ -1619,7 +1619,9 @@ function encodeUtf8Base64(text: string): string {
               retryable: false,
             };
           }
-          const validated = validateRecurrenceChangeBody(body);
+          const validated = validateRecurrenceChangeBody(body, {
+            preservedTimezone: asString(existingRule?.timezone),
+          });
           const prevRuleRev = asNumber(existingRule?.revision) ?? 0;
           const savedRule: JSONObject = {
             ...(validated.recurrence as unknown as JSONObject),

@@ -6,10 +6,12 @@ import {
   extractTaskRecurrenceSnapshot,
   formatRecurrenceRuleSummary,
   isRecurrenceTaskChangePayload,
+  parseExistingRecurrenceRuleToFormState,
   parseRecurrenceMinuteInput,
   parseRecurrenceMonthDayInput,
   parseRecurrenceTimeInput,
   parseRecurrenceWeekdaysInput,
+  parseTaskRecurrenceSnapshot,
   recurrenceRuleToFormState,
   validateRecurrenceChangeBody,
   validateRecurrenceRuleInput,
@@ -486,5 +488,250 @@ describe("Typed recurring schedule contract and validation", () => {
       taskId,
     );
     expect(wrongTask.status).toBe("stale");
+  });
+
+  it("preserves server timezones unsupported by browser Intl (such as America/Coyhaique) while rejecting invalid edits", () => {
+    const taskId = "task_66666666666666666666666666666666";
+    const coyhaiqueRule: JSONObject = {
+      cadence: "daily",
+      interval: 1,
+      timezone: "America/Coyhaique",
+      hour: 16,
+      minute: 45,
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      paused: false,
+      revision: 3,
+    };
+
+    const parsed = parseTaskRecurrenceSnapshot(
+      { id: taskId, revision: 8, repetitive: true, recurrence: coyhaiqueRule },
+      taskId,
+    );
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    expect(parsed.preservedTimezone).toBe("America/Coyhaique");
+    expect(parsed.form?.timezone).toBe("America/Coyhaique");
+    expect(parsed.form?.localTime).toBe("16:45");
+
+    // Pause-only edit keeps America/Coyhaique intact (never silently rewrites to UTC)
+    const pausedBuilt = buildRecurrenceChangeFromForm(
+      { ...parsed.form!, paused: true },
+      "Pause schedule during maintenance",
+      { preservedTimezone: parsed.preservedTimezone },
+    );
+    expect(pausedBuilt.ok).toBe(true);
+    if (pausedBuilt.ok) {
+      expect(pausedBuilt.body.recurrence).toEqual({
+        cadence: "daily",
+        interval: 1,
+        timezone: "America/Coyhaique",
+        hour: 16,
+        minute: 45,
+        first_eligible_at: 1797580800,
+        missed_policy: "skip",
+        edit_effect: "next-period",
+        paused: true,
+      });
+    }
+
+    // Direct recurrenceRuleToFormState -> buildRecurrenceChangeFromForm also preserves America/Coyhaique
+    const directForm = recurrenceRuleToFormState(coyhaiqueRule);
+    expect(directForm.timezone).toBe("America/Coyhaique");
+    const directPaused = buildRecurrenceChangeFromForm({ ...directForm, paused: true }, "Pause directly");
+    expect(directPaused.ok).toBe(true);
+    if (directPaused.ok) {
+      expect(directPaused.body.recurrence.timezone).toBe("America/Coyhaique");
+      expect(directPaused.body.recurrence.paused).toBe(true);
+    }
+
+    // Changing timezone to a bogus value is still rejected even when another server timezone is preserved
+    const bogusEdit = buildRecurrenceChangeFromForm(
+      { ...parsed.form!, timezone: "Mars/Olympus" },
+      "Invalid timezone edit",
+      { preservedTimezone: parsed.preservedTimezone },
+    );
+    expect(bogusEdit.ok).toBe(false);
+
+    // Local Node bridge validation (skipIntlCheck) passes America/Coyhaique while still rejecting bad syntax
+    expect(
+      validateRecurrenceChangeBody(
+        {
+          kind: "recurrence",
+          recurrence: {
+            cadence: "daily",
+            interval: 1,
+            timezone: "America/Coyhaique",
+            hour: 16,
+            minute: 45,
+            first_eligible_at: 1797580800,
+            missed_policy: "skip",
+            edit_effect: "next-period",
+            paused: true,
+          },
+          reason: "Bridge check",
+        },
+        { skipIntlCheck: true },
+      ).recurrence.timezone,
+    ).toBe("America/Coyhaique");
+
+    for (const badSyntaxTz of ["", "local", "Local", "../UTC", "/UTC", "America/.", "+09:00"]) {
+      expect(() =>
+        validateRecurrenceRuleInput(
+          {
+            cadence: "daily",
+            interval: 1,
+            timezone: badSyntaxTz,
+            hour: 16,
+            minute: 45,
+            first_eligible_at: 1797580800,
+            missed_policy: "skip",
+          },
+          { skipIntlCheck: true },
+        ),
+      ).toThrow();
+    }
+  });
+
+  it("blocks incomplete or unrepresentable existing server rules without fabricating defaults", () => {
+    const taskId = "task_66666666666666666666666666666666";
+    const validDaily: JSONObject = {
+      cadence: "daily",
+      interval: 1,
+      timezone: "UTC",
+      hour: 16,
+      minute: 45,
+      first_eligible_at: 1797580800,
+      missed_policy: "skip",
+      edit_effect: "next-period",
+      revision: 2,
+    };
+
+    // Exact regression: daily rule missing hour with minute: 45 must NOT become 09:45
+    const missingHour: JSONObject = { ...validDaily };
+    delete missingHour.hour;
+    const missingHourHydrated = parseExistingRecurrenceRuleToFormState(missingHour);
+    expect(missingHourHydrated.ok).toBe(false);
+    expect(
+      extractTaskRecurrenceSnapshot({ id: taskId, revision: 8, repetitive: true, recurrence: missingHour }, taskId),
+    ).toBeNull();
+    const missingHourForm = recurrenceRuleToFormState(missingHour);
+    expect(missingHourForm.localTime).toBe("");
+    expect(buildRecurrenceChangeFromForm(missingHourForm, "Should fail").ok).toBe(false);
+    expect(formatRecurrenceRuleSummary(missingHour)).toContain("incomplete time");
+
+    const invalidExistingRules: Array<{ name: string; rule: JSONObject }> = [
+      { name: "daily missing hour", rule: missingHour },
+      {
+        name: "daily missing minute",
+        rule: (() => {
+          const r = { ...validDaily };
+          delete r.minute;
+          return r;
+        })(),
+      },
+      {
+        name: "hourly non-zero hour",
+        rule: {
+          cadence: "hourly",
+          interval: 1,
+          timezone: "UTC",
+          hour: 9,
+          minute: 15,
+          first_eligible_at: 1797580800,
+          missed_policy: "skip",
+          edit_effect: "next-period",
+        },
+      },
+      {
+        name: "hourly missing hour",
+        rule: {
+          cadence: "hourly",
+          interval: 1,
+          timezone: "UTC",
+          minute: 15,
+          first_eligible_at: 1797580800,
+          missed_policy: "skip",
+          edit_effect: "next-period",
+        },
+      },
+      {
+        name: "missing timezone",
+        rule: (() => {
+          const r = { ...validDaily };
+          delete r.timezone;
+          return r;
+        })(),
+      },
+      { name: "invalid local timezone", rule: { ...validDaily, timezone: "local" } },
+      { name: "invalid interval 0", rule: { ...validDaily, interval: 0 } },
+      {
+        name: "missing first_eligible_at",
+        rule: (() => {
+          const r = { ...validDaily };
+          delete r.first_eligible_at;
+          return r;
+        })(),
+      },
+      { name: "until_at before first_eligible_at", rule: { ...validDaily, until_at: 1797580000 } },
+      {
+        name: "weekly missing weekdays",
+        rule: { ...validDaily, cadence: "weekly" },
+      },
+      {
+        name: "weekly duplicate weekdays",
+        rule: { ...validDaily, cadence: "weekly", weekdays: [1, 1] },
+      },
+      {
+        name: "weekly out-of-range weekday",
+        rule: { ...validDaily, cadence: "weekly", weekdays: [1, 8] },
+      },
+      {
+        name: "monthly missing month_day",
+        rule: { ...validDaily, cadence: "monthly" },
+      },
+      {
+        name: "daily unexpected weekdays",
+        rule: { ...validDaily, weekdays: [1, 3] },
+      },
+      {
+        name: "unknown missed_policy",
+        rule: { ...validDaily, missed_policy: "defer" },
+      },
+      {
+        name: "catch-up missing max_catch_up",
+        rule: { ...validDaily, missed_policy: "catch-up" },
+      },
+      {
+        name: "skip with unexpected max_catch_up",
+        rule: { ...validDaily, missed_policy: "skip", max_catch_up: 3 },
+      },
+      {
+        name: "unsupported edit_effect",
+        rule: { ...validDaily, edit_effect: "immediate" },
+      },
+      {
+        name: "non-boolean paused flag",
+        rule: { ...validDaily, paused: "yes" },
+      },
+      {
+        name: "unknown future server field",
+        rule: { ...validDaily, blackout_dates: ["2027-01-01"] },
+      },
+    ];
+
+    for (const tc of invalidExistingRules) {
+      const parsedSnap = parseTaskRecurrenceSnapshot(
+        { id: taskId, revision: 8, repetitive: true, recurrence: tc.rule },
+        taskId,
+      );
+      expect(parsedSnap.ok, tc.name).toBe(false);
+      expect(
+        extractTaskRecurrenceSnapshot({ id: taskId, revision: 8, repetitive: true, recurrence: tc.rule }, taskId),
+        tc.name,
+      ).toBeNull();
+    }
   });
 });

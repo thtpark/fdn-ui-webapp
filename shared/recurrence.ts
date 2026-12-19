@@ -34,6 +34,7 @@ export interface RecurrenceFormState {
   cadence: RecurrenceCadence;
   interval: string;
   timezone: string;
+  preservedTimezone?: string;
   localTime: string;
   hourlyMinute: string;
   weekdaysText: string;
@@ -46,6 +47,11 @@ export interface RecurrenceFormState {
   inheritReadiness: boolean;
   requirePriorTerminal: boolean;
   paused: boolean;
+}
+
+export interface RecurrenceTimezoneValidationOptions {
+  preservedTimezone?: string;
+  skipIntlCheck?: boolean;
 }
 
 export const MAX_RECURRENCE_INTERVAL = 366;
@@ -132,7 +138,12 @@ export function formatHourMinute(hour: number, minute: number): string {
   return `${pad2(hour)}:${pad2(minute)}`;
 }
 
+const MAX_ISO_YEAR_9999_SECONDS = 253402300799;
+
 export function formatUtcTimestampIso(unixSeconds: number): string {
+  if (unixSeconds > MAX_ISO_YEAR_9999_SECONDS) {
+    return String(unixSeconds);
+  }
   return new Date(unixSeconds * 1000).toISOString().replace(".000Z", "Z");
 }
 
@@ -150,8 +161,18 @@ export function validateChangeReason(raw: unknown): { ok: true; value: string } 
   return { ok: true, value: trimmed };
 }
 
+export function isRuntimeSupportedTimezone(timezone: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: timezone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function validateRecurrenceTimezone(
   raw: unknown,
+  opts?: RecurrenceTimezoneValidationOptions,
 ): { ok: true; value: string } | { ok: false; error: string } {
   if (typeof raw !== "string") {
     return { ok: false, error: "Timezone must be an explicit canonical IANA timezone such as UTC or America/Los_Angeles." };
@@ -165,6 +186,7 @@ export function validateRecurrenceTimezone(
     trimmed.startsWith("/") ||
     trimmed.includes("..") ||
     trimmed.includes("\\") ||
+    trimmed.split("/").some((seg) => seg === "." || seg === "..") ||
     !IANA_TIMEZONE_PATTERN.test(trimmed)
   ) {
     return {
@@ -172,9 +194,9 @@ export function validateRecurrenceTimezone(
       error: "Timezone must be an explicit canonical IANA timezone such as UTC or America/Los_Angeles.",
     };
   }
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
-  } catch {
+  const matchesPreserved =
+    opts?.preservedTimezone !== undefined && trimmed === opts.preservedTimezone.trim();
+  if (!opts?.skipIntlCheck && !matchesPreserved && !isRuntimeSupportedTimezone(trimmed)) {
     return { ok: false, error: `Unknown IANA timezone "${trimmed}". Use a canonical name like UTC or America/Los_Angeles.` };
   }
   return { ok: true, value: trimmed };
@@ -371,6 +393,30 @@ export interface TaskRecurrenceSnapshot {
   reconcileRequired: boolean;
 }
 
+export type RecurrenceRuleHydrationResult =
+  | {
+      ok: true;
+      form: RecurrenceFormState;
+      preservedTimezone: string;
+      browserUnsupportedTimezone: boolean;
+      reconcileRequired: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+export interface ParsedTaskRecurrenceSnapshot {
+  snapshot: TaskRecurrenceSnapshot;
+  form?: RecurrenceFormState;
+  preservedTimezone?: string;
+  browserUnsupportedTimezone: boolean;
+}
+
+export type TaskRecurrenceSnapshotResult =
+  | ({ ok: true } & ParsedTaskRecurrenceSnapshot)
+  | { ok: false; error: string };
+
 export type RecurrenceDraftEvaluation =
   | { status: "none" }
   | {
@@ -386,39 +432,410 @@ export type RecurrenceDraftEvaluation =
       message: string;
     };
 
+export function emptyRecurrenceFormState(): RecurrenceFormState {
+  return {
+    cadence: "weekly",
+    interval: "",
+    timezone: "",
+    localTime: "",
+    hourlyMinute: "",
+    weekdaysText: "",
+    monthDay: "",
+    firstEligibleAt: "",
+    untilAt: "",
+    missedPolicy: "skip",
+    maxCatchUp: "",
+    inheritReadiness: false,
+    requirePriorTerminal: false,
+    paused: false,
+  };
+}
+
+export function defaultRecurrenceFormState(
+  nowUnix = Math.floor(Date.now() / 1000),
+): RecurrenceFormState {
+  return {
+    cadence: "weekly",
+    interval: "1",
+    timezone: defaultBrowserTimezone(),
+    localTime: "09:00",
+    hourlyMinute: "0",
+    weekdaysText: "1",
+    monthDay: "1",
+    firstEligibleAt: formatUtcTimestampIso(Math.max(1, nowUnix)),
+    untilAt: "",
+    missedPolicy: "skip",
+    maxCatchUp: "1",
+    inheritReadiness: false,
+    requirePriorTerminal: false,
+    paused: false,
+  };
+}
+
+export function parseExistingRecurrenceRuleToFormState(
+  rule: JSONObject,
+): RecurrenceRuleHydrationResult {
+  const obj = rule as Record<string, unknown>;
+
+  for (const key of Object.keys(obj)) {
+    if (obj[key] === undefined) continue;
+    if (!ALLOWED_RULE_INPUT_KEYS.has(key) && !SERVER_MAINTAINED_RULE_KEYS.has(key)) {
+      return {
+        ok: false,
+        error: `Existing recurring schedule cannot be represented safely: unsupported field "${key}" cannot be preserved.`,
+      };
+    }
+  }
+
+  if (obj.reconcile_required !== undefined && typeof obj.reconcile_required !== "boolean") {
+    return {
+      ok: false,
+      error: "Existing recurring schedule cannot be represented safely: reconcile_required must be a boolean.",
+    };
+  }
+  const reconcileRequired = obj.reconcile_required === true;
+
+  const rawCadence = obj.cadence;
+  if (
+    rawCadence !== "hourly" &&
+    rawCadence !== "daily" &&
+    rawCadence !== "weekly" &&
+    rawCadence !== "monthly"
+  ) {
+    return {
+      ok: false,
+      error: "Existing recurring schedule cannot be represented safely: unsupported or missing cadence.",
+    };
+  }
+  const cadence: RecurrenceCadence = rawCadence;
+
+  const rawInterval = obj.interval;
+  if (
+    typeof rawInterval !== "number" ||
+    !Number.isInteger(rawInterval) ||
+    rawInterval < 1 ||
+    rawInterval > MAX_RECURRENCE_INTERVAL
+  ) {
+    return {
+      ok: false,
+      error: `Existing ${cadence} schedule cannot be represented safely: missing a valid interval (1-${MAX_RECURRENCE_INTERVAL}).`,
+    };
+  }
+
+  const rawTz = obj.timezone;
+  if (typeof rawTz !== "string" || rawTz !== rawTz.trim()) {
+    return {
+      ok: false,
+      error: `Existing ${cadence} schedule cannot be represented safely: missing a valid IANA timezone.`,
+    };
+  }
+  const tzSyntax = validateRecurrenceTimezone(rawTz, { skipIntlCheck: true });
+  if (!tzSyntax.ok) {
+    return {
+      ok: false,
+      error: `Existing ${cadence} schedule cannot be represented safely: ${tzSyntax.error}`,
+    };
+  }
+  const preservedTimezone = tzSyntax.value;
+  const browserUnsupportedTimezone = !isRuntimeSupportedTimezone(preservedTimezone);
+
+  const rawMinute = obj.minute;
+  if (typeof rawMinute !== "number" || !Number.isInteger(rawMinute) || rawMinute < 0 || rawMinute > 59) {
+    return {
+      ok: false,
+      error: `Existing ${cadence} schedule cannot be represented safely: missing a valid minute (0-59).`,
+    };
+  }
+
+  const rawHour = obj.hour;
+  const hourlyMinute = String(rawMinute);
+  let localTime = "";
+  if (cadence === "hourly") {
+    if (typeof rawHour !== "number" || !Number.isInteger(rawHour) || rawHour !== 0) {
+      return {
+        ok: false,
+        error: "Existing hourly schedule cannot be represented safely: hourly rules require hour 0.",
+      };
+    }
+    localTime = formatHourMinute(9, rawMinute);
+  } else {
+    if (typeof rawHour !== "number" || !Number.isInteger(rawHour) || rawHour < 0 || rawHour > 23) {
+      return {
+        ok: false,
+        error: `Existing ${cadence} schedule cannot be represented safely: missing a valid hour (0-23).`,
+      };
+    }
+    localTime = formatHourMinute(rawHour, rawMinute);
+  }
+
+  const hasWeekdaysValue =
+    obj.weekdays !== undefined &&
+    obj.weekdays !== null &&
+    !(Array.isArray(obj.weekdays) && obj.weekdays.length === 0);
+  const hasMonthDayValue =
+    obj.month_day !== undefined && obj.month_day !== null && obj.month_day !== 0;
+
+  let weekdaysText = "1";
+  let monthDay = "1";
+
+  if (cadence === "weekly") {
+    if (hasMonthDayValue) {
+      return {
+        ok: false,
+        error: "Existing weekly schedule cannot be represented safely: unexpected month_day field.",
+      };
+    }
+    if (!Array.isArray(obj.weekdays) || obj.weekdays.length === 0 || obj.weekdays.length > 7) {
+      return {
+        ok: false,
+        error: "Existing weekly schedule cannot be represented safely: missing valid ISO weekdays (1-7).",
+      };
+    }
+    const seen = new Set<number>();
+    const validDays: number[] = [];
+    for (const day of obj.weekdays) {
+      if (typeof day !== "number" || !Number.isInteger(day) || day < 1 || day > 7 || seen.has(day)) {
+        return {
+          ok: false,
+          error: "Existing weekly schedule cannot be represented safely: weekdays must be unique ISO integers 1-7.",
+        };
+      }
+      seen.add(day);
+      validDays.push(day);
+    }
+    validDays.sort((a, b) => a - b);
+    weekdaysText = validDays.join(", ");
+  } else if (cadence === "monthly") {
+    if (hasWeekdaysValue) {
+      return {
+        ok: false,
+        error: "Existing monthly schedule cannot be represented safely: unexpected weekdays field.",
+      };
+    }
+    if (
+      typeof obj.month_day !== "number" ||
+      !Number.isInteger(obj.month_day) ||
+      obj.month_day < 1 ||
+      obj.month_day > 31
+    ) {
+      return {
+        ok: false,
+        error: "Existing monthly schedule cannot be represented safely: missing a valid day of month (1-31).",
+      };
+    }
+    monthDay = String(obj.month_day);
+  } else {
+    if (hasWeekdaysValue) {
+      return {
+        ok: false,
+        error: `Existing ${cadence} schedule cannot be represented safely: unexpected weekdays field.`,
+      };
+    }
+    if (hasMonthDayValue) {
+      return {
+        ok: false,
+        error: `Existing ${cadence} schedule cannot be represented safely: unexpected month_day field.`,
+      };
+    }
+  }
+
+  const rawFirstEligible = obj.first_eligible_at;
+  if (
+    typeof rawFirstEligible !== "number" ||
+    !Number.isSafeInteger(rawFirstEligible) ||
+    rawFirstEligible <= 0
+  ) {
+    return {
+      ok: false,
+      error: `Existing ${cadence} schedule cannot be represented safely: missing a valid first_eligible_at timestamp.`,
+    };
+  }
+
+  let untilAt = "";
+  let untilUnix: number | undefined;
+  if (obj.until_at !== undefined && obj.until_at !== null && obj.until_at !== 0) {
+    if (
+      typeof obj.until_at !== "number" ||
+      !Number.isSafeInteger(obj.until_at) ||
+      obj.until_at < rawFirstEligible
+    ) {
+      return {
+        ok: false,
+        error: `Existing ${cadence} schedule cannot be represented safely: invalid until_at timestamp.`,
+      };
+    }
+    untilUnix = obj.until_at;
+    untilAt = formatUtcTimestampIso(untilUnix);
+  }
+
+  let effectiveFromAt: number | undefined;
+  if (obj.effective_from_at !== undefined && obj.effective_from_at !== null && obj.effective_from_at !== 0) {
+    if (
+      typeof obj.effective_from_at !== "number" ||
+      !Number.isSafeInteger(obj.effective_from_at) ||
+      obj.effective_from_at < 0 ||
+      (untilUnix !== undefined && obj.effective_from_at > untilUnix)
+    ) {
+      return {
+        ok: false,
+        error: `Existing ${cadence} schedule cannot be represented safely: invalid effective_from_at timestamp.`,
+      };
+    }
+    effectiveFromAt = obj.effective_from_at;
+  }
+
+  const rawMissedPolicy = obj.missed_policy;
+  if (rawMissedPolicy !== "skip" && rawMissedPolicy !== "catch-up") {
+    return {
+      ok: false,
+      error: `Existing ${cadence} schedule cannot be represented safely: unsupported or missing missed_policy.`,
+    };
+  }
+  const missedPolicy: RecurrenceMissedPolicy = rawMissedPolicy;
+
+  let maxCatchUp = "1";
+  if (missedPolicy === "catch-up") {
+    if (
+      typeof obj.max_catch_up !== "number" ||
+      !Number.isInteger(obj.max_catch_up) ||
+      obj.max_catch_up < 1 ||
+      obj.max_catch_up > MAX_CATCH_UP_PERIODS
+    ) {
+      return {
+        ok: false,
+        error: `Existing ${cadence} schedule cannot be represented safely: catch-up rule is missing a valid max_catch_up (1-${MAX_CATCH_UP_PERIODS}).`,
+      };
+    }
+    maxCatchUp = String(obj.max_catch_up);
+  } else if (obj.max_catch_up !== undefined && obj.max_catch_up !== null && obj.max_catch_up !== 0) {
+    return {
+      ok: false,
+      error: `Existing ${cadence} schedule cannot be represented safely: skip-missed rule has unexpected max_catch_up.`,
+    };
+  }
+
+  if (obj.edit_effect !== undefined && obj.edit_effect !== "" && obj.edit_effect !== "next-period") {
+    return {
+      ok: false,
+      error: `Existing ${cadence} schedule cannot be represented safely: unsupported edit_effect "${String(obj.edit_effect)}".`,
+    };
+  }
+
+  for (const boolKey of ["inherit_readiness", "require_prior_terminal", "paused"] as const) {
+    if (obj[boolKey] !== undefined && typeof obj[boolKey] !== "boolean") {
+      return {
+        ok: false,
+        error: `Existing ${cadence} schedule cannot be represented safely: "${boolKey}" must be a boolean.`,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    preservedTimezone,
+    browserUnsupportedTimezone,
+    reconcileRequired,
+    form: {
+      cadence,
+      interval: String(rawInterval),
+      timezone: preservedTimezone,
+      preservedTimezone,
+      localTime,
+      hourlyMinute,
+      weekdaysText,
+      monthDay,
+      firstEligibleAt: formatUtcTimestampIso(rawFirstEligible),
+      untilAt,
+      effectiveFromAt,
+      missedPolicy,
+      maxCatchUp,
+      inheritReadiness: obj.inherit_readiness === true,
+      requirePriorTerminal: obj.require_prior_terminal === true,
+      paused: obj.paused === true,
+    },
+  };
+}
+
+export function parseTaskRecurrenceSnapshot(
+  source: JSONValue | undefined,
+  expectedTaskId?: string,
+): TaskRecurrenceSnapshotResult {
+  const obj = asObject(source);
+  if (!obj) {
+    return {
+      ok: false,
+      error: "Current task schedule snapshot is unavailable or missing a valid revision.",
+    };
+  }
+
+  const taskId = asString(obj.id);
+  if (!taskId) {
+    return {
+      ok: false,
+      error: "Current task schedule snapshot is unavailable (missing valid task revision or schedule).",
+    };
+  }
+  if (expectedTaskId && taskId !== expectedTaskId) {
+    return {
+      ok: false,
+      error: "Task snapshot mismatched the requested task ID (missing valid task revision or schedule).",
+    };
+  }
+
+  const revision = asNumber(obj.revision);
+  if (revision === undefined || !Number.isInteger(revision) || revision < 1) {
+    return {
+      ok: false,
+      error: "Current task schedule snapshot is unavailable or missing a valid revision.",
+    };
+  }
+
+  if (obj.recurrence === undefined || obj.recurrence === null) {
+    return {
+      ok: true,
+      snapshot: {
+        taskId,
+        revision,
+        rule: undefined,
+        reconcileRequired: false,
+      },
+      browserUnsupportedTimezone: false,
+    };
+  }
+
+  const ruleObj = asObject(obj.recurrence);
+  if (!ruleObj) {
+    return {
+      ok: false,
+      error: "Current task schedule snapshot contains a malformed recurring schedule.",
+    };
+  }
+
+  const hydrated = parseExistingRecurrenceRuleToFormState(ruleObj);
+  if (!hydrated.ok) {
+    return { ok: false, error: hydrated.error };
+  }
+
+  return {
+    ok: true,
+    snapshot: {
+      taskId,
+      revision,
+      rule: ruleObj,
+      reconcileRequired: hydrated.reconcileRequired,
+    },
+    form: hydrated.form,
+    preservedTimezone: hydrated.preservedTimezone,
+    browserUnsupportedTimezone: hydrated.browserUnsupportedTimezone,
+  };
+}
+
 export function extractTaskRecurrenceSnapshot(
   source: JSONValue | undefined,
   expectedTaskId?: string,
 ): TaskRecurrenceSnapshot | null {
-  const obj = asObject(source);
-  if (!obj) return null;
-
-  const taskId = asString(obj.id);
-  if (!taskId) return null;
-  if (expectedTaskId && taskId !== expectedTaskId) return null;
-
-  const revision = asNumber(obj.revision);
-  if (revision === undefined || !Number.isInteger(revision) || revision < 1) {
-    return null;
-  }
-
-  let rule: JSONObject | undefined;
-  if (obj.recurrence !== undefined && obj.recurrence !== null) {
-    const ruleObj = asObject(obj.recurrence);
-    if (!ruleObj) return null;
-    const cadence = asString(ruleObj.cadence);
-    if (cadence !== "hourly" && cadence !== "daily" && cadence !== "weekly" && cadence !== "monthly") {
-      return null;
-    }
-    rule = ruleObj;
-  }
-
-  return {
-    taskId,
-    revision,
-    rule,
-    reconcileRequired: asBool(rule?.reconcile_required) ?? false,
-  };
+  const parsed = parseTaskRecurrenceSnapshot(source, expectedTaskId);
+  return parsed.ok ? parsed.snapshot : null;
 }
 
 export function parseRecurrenceDraftForm(
@@ -534,67 +951,88 @@ export function recurrenceRuleToFormState(
   rule: JSONObject | undefined,
   nowUnix = Math.floor(Date.now() / 1000),
 ): RecurrenceFormState {
-  const rawCadence = asString(rule?.cadence);
+  if (!rule) {
+    return defaultRecurrenceFormState(nowUnix);
+  }
+  const hydrated = parseExistingRecurrenceRuleToFormState(rule);
+  if (hydrated.ok) {
+    return hydrated.form;
+  }
+
+  const rawCadence = asString(rule.cadence);
   const cadence: RecurrenceCadence =
     rawCadence === "hourly" || rawCadence === "daily" || rawCadence === "weekly" || rawCadence === "monthly"
       ? rawCadence
       : "weekly";
 
-  const intervalNum = asNumber(rule?.interval);
+  const intervalNum = asNumber(rule.interval);
   const interval =
     intervalNum !== undefined && Number.isInteger(intervalNum) && intervalNum >= 1 && intervalNum <= MAX_RECURRENCE_INTERVAL
       ? String(intervalNum)
-      : "1";
+      : "";
 
-  const rawTz = asString(rule?.timezone);
-  const timezone = rawTz && validateRecurrenceTimezone(rawTz).ok ? rawTz : defaultBrowserTimezone();
+  const rawTz = asString(rule.timezone);
+  const timezone = rawTz ? rawTz.trim() : "";
 
-  const rawHour = asNumber(rule?.hour);
-  const rawMinute = asNumber(rule?.minute);
-  const safeHour = rawHour !== undefined && Number.isInteger(rawHour) && rawHour >= 0 && rawHour <= 23 ? rawHour : 9;
-  const safeMinute = rawMinute !== undefined && Number.isInteger(rawMinute) && rawMinute >= 0 && rawMinute <= 59 ? rawMinute : 0;
+  const rawHour = asNumber(rule.hour);
+  const rawMinute = asNumber(rule.minute);
+  const validHour = rawHour !== undefined && Number.isInteger(rawHour) && rawHour >= 0 && rawHour <= 23;
+  const validMinute = rawMinute !== undefined && Number.isInteger(rawMinute) && rawMinute >= 0 && rawMinute <= 59;
 
-  const hourlyMinute = String(safeMinute);
-  const localTime = cadence === "hourly" ? formatHourMinute(9, safeMinute) : formatHourMinute(safeHour, safeMinute);
+  const hourlyMinute = validMinute ? String(rawMinute) : "";
+  const localTime =
+    cadence === "hourly"
+      ? validMinute
+        ? formatHourMinute(9, rawMinute)
+        : ""
+      : validHour && validMinute
+        ? formatHourMinute(rawHour, rawMinute)
+        : "";
 
-  const rawWeekdays = (asArray(rule?.weekdays) ?? [])
-    .map((v) => asNumber(v))
-    .filter((v): v is number => v !== undefined && Number.isInteger(v) && v >= 1 && v <= 7);
-  const uniqueWeekdays = Array.from(new Set(rawWeekdays)).sort((a, b) => a - b);
-  const weekdaysText = uniqueWeekdays.length > 0 ? uniqueWeekdays.join(", ") : "1";
+  const rawWeekdaysArr = asArray(rule.weekdays);
+  let weekdaysText = "";
+  if (rawWeekdaysArr && rawWeekdaysArr.length > 0 && rawWeekdaysArr.length <= 7) {
+    const parsedDays = rawWeekdaysArr.map((v) => asNumber(v));
+    if (parsedDays.every((v): v is number => v !== undefined && Number.isInteger(v) && v >= 1 && v <= 7)) {
+      const unique = Array.from(new Set(parsedDays)).sort((a, b) => a - b);
+      if (unique.length === parsedDays.length) {
+        weekdaysText = unique.join(", ");
+      }
+    }
+  }
 
-  const rawMonthDay = asNumber(rule?.month_day);
+  const rawMonthDay = asNumber(rule.month_day);
   const monthDay =
     rawMonthDay !== undefined && Number.isInteger(rawMonthDay) && rawMonthDay >= 1 && rawMonthDay <= 31
       ? String(rawMonthDay)
-      : "1";
+      : "";
 
-  const rawFirstEligible = asNumber(rule?.first_eligible_at);
-  const firstEligibleUnix =
-    rawFirstEligible !== undefined && Number.isInteger(rawFirstEligible) && rawFirstEligible > 0
-      ? rawFirstEligible
-      : Math.max(1, nowUnix);
+  const rawFirstEligible = asNumber(rule.first_eligible_at);
+  const firstEligibleAt =
+    rawFirstEligible !== undefined && Number.isSafeInteger(rawFirstEligible) && rawFirstEligible > 0
+      ? formatUtcTimestampIso(rawFirstEligible)
+      : "";
 
-  const rawUntil = asNumber(rule?.until_at);
+  const rawUntil = asNumber(rule.until_at);
   const untilAt =
-    rawUntil !== undefined && Number.isInteger(rawUntil) && rawUntil > 0
+    rawUntil !== undefined && Number.isSafeInteger(rawUntil) && rawUntil > 0
       ? formatUtcTimestampIso(rawUntil)
       : "";
 
-  const rawEffectiveFrom = asNumber(rule?.effective_from_at);
+  const rawEffectiveFrom = asNumber(rule.effective_from_at);
   const effectiveFromAt =
-    rawEffectiveFrom !== undefined && Number.isInteger(rawEffectiveFrom) && rawEffectiveFrom > 0
+    rawEffectiveFrom !== undefined && Number.isSafeInteger(rawEffectiveFrom) && rawEffectiveFrom > 0
       ? rawEffectiveFrom
       : undefined;
 
-  const rawMissedPolicy = asString(rule?.missed_policy);
+  const rawMissedPolicy = asString(rule.missed_policy);
   const missedPolicy: RecurrenceMissedPolicy = rawMissedPolicy === "catch-up" ? "catch-up" : "skip";
 
-  const rawMaxCatchUp = asNumber(rule?.max_catch_up);
+  const rawMaxCatchUp = asNumber(rule.max_catch_up);
   const maxCatchUp =
     rawMaxCatchUp !== undefined && Number.isInteger(rawMaxCatchUp) && rawMaxCatchUp >= 1 && rawMaxCatchUp <= MAX_CATCH_UP_PERIODS
       ? String(rawMaxCatchUp)
-      : "1";
+      : "";
 
   return {
     cadence,
@@ -604,20 +1042,21 @@ export function recurrenceRuleToFormState(
     hourlyMinute,
     weekdaysText,
     monthDay,
-    firstEligibleAt: formatUtcTimestampIso(firstEligibleUnix),
+    firstEligibleAt,
     untilAt,
     effectiveFromAt,
     missedPolicy,
     maxCatchUp,
-    inheritReadiness: asBool(rule?.inherit_readiness) ?? false,
-    requirePriorTerminal: asBool(rule?.require_prior_terminal) ?? false,
-    paused: asBool(rule?.paused) ?? false,
+    inheritReadiness: asBool(rule.inherit_readiness) ?? false,
+    requirePriorTerminal: asBool(rule.require_prior_terminal) ?? false,
+    paused: asBool(rule.paused) ?? false,
   };
 }
 
 export function buildRecurrenceChangeFromForm(
   form: RecurrenceFormState,
   reason: string,
+  opts?: RecurrenceTimezoneValidationOptions,
 ): { ok: true; body: TypedRecurrenceChangeBody } | { ok: false; error: string } {
   const reasonCheck = validateChangeReason(reason);
   if (!reasonCheck.ok) return reasonCheck;
@@ -625,7 +1064,11 @@ export function buildRecurrenceChangeFromForm(
   const intervalCheck = parseRecurrenceIntervalInput(form.interval);
   if (!intervalCheck.ok) return intervalCheck;
 
-  const tzCheck = validateRecurrenceTimezone(form.timezone);
+  const effectiveTzOpts: RecurrenceTimezoneValidationOptions = {
+    preservedTimezone: opts?.preservedTimezone ?? form.preservedTimezone,
+    skipIntlCheck: opts?.skipIntlCheck,
+  };
+  const tzCheck = validateRecurrenceTimezone(form.timezone, effectiveTzOpts);
   if (!tzCheck.ok) return tzCheck;
 
   let hour = 0;
@@ -702,11 +1145,14 @@ export function buildRecurrenceChangeFromForm(
   if (form.paused) rule.paused = true;
 
   try {
-    const validated = validateRecurrenceChangeBody({
-      kind: "recurrence",
-      recurrence: rule as unknown as JSONObject,
-      reason: reasonCheck.value,
-    });
+    const validated = validateRecurrenceChangeBody(
+      {
+        kind: "recurrence",
+        recurrence: rule as unknown as JSONObject,
+        reason: reasonCheck.value,
+      },
+      effectiveTzOpts,
+    );
     return { ok: true, body: validated };
   } catch (err) {
     const msg = (err as Partial<CLIFailure>)?.message ?? (err instanceof Error ? err.message : String(err));
@@ -714,7 +1160,10 @@ export function buildRecurrenceChangeFromForm(
   }
 }
 
-export function validateRecurrenceRuleInput(raw: unknown): RecurrenceRuleInput {
+export function validateRecurrenceRuleInput(
+  raw: unknown,
+  tzOpts?: RecurrenceTimezoneValidationOptions,
+): RecurrenceRuleInput {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw invalidFailure("Recurrence rule is required.");
   }
@@ -738,7 +1187,7 @@ export function validateRecurrenceRuleInput(raw: unknown): RecurrenceRuleInput {
     throw invalidFailure(`Recurrence interval must be an integer between 1 and ${MAX_RECURRENCE_INTERVAL}.`);
   }
 
-  const tzCheck = validateRecurrenceTimezone(obj.timezone);
+  const tzCheck = validateRecurrenceTimezone(obj.timezone, tzOpts);
   if (!tzCheck.ok) {
     throw invalidFailure(tzCheck.error);
   }
@@ -886,7 +1335,10 @@ export function isRecurrenceTaskChangePayload(body: JSONObject | undefined): boo
   return Object.keys(body).some((k) => LEGACY_RECURRENCE_KEYS.has(k));
 }
 
-export function validateRecurrenceChangeBody(body: JSONObject): TypedRecurrenceChangeBody {
+export function validateRecurrenceChangeBody(
+  body: JSONObject,
+  tzOpts?: RecurrenceTimezoneValidationOptions,
+): TypedRecurrenceChangeBody {
   for (const key of Object.keys(body)) {
     if (!ALLOWED_RECURRENCE_CHANGE_KEYS.has(key)) {
       throw invalidFailure(`Field "${key}" is not valid for a recurrence task change.`);
@@ -899,7 +1351,7 @@ export function validateRecurrenceChangeBody(body: JSONObject): TypedRecurrenceC
   if (!reasonCheck.ok) {
     throw invalidFailure(reasonCheck.error);
   }
-  const recurrence = validateRecurrenceRuleInput(body.recurrence);
+  const recurrence = validateRecurrenceRuleInput(body.recurrence, tzOpts);
   return {
     kind: "recurrence",
     recurrence,
@@ -911,34 +1363,40 @@ export function formatRecurrenceRuleSummary(rule: JSONObject | RecurrenceRuleInp
   if (!rule) return "No recurring schedule configured.";
   const r = rule as Record<string, unknown>;
   const cadence = asString(r.cadence as JSONValue) ?? "unknown";
-  const interval = asNumber(r.interval as JSONValue) ?? 1;
-  const tz = asString(r.timezone as JSONValue) ?? "UTC";
-  const hour = asNumber(r.hour as JSONValue) ?? 0;
-  const minute = asNumber(r.minute as JSONValue) ?? 0;
-  const missedPolicy = asString(r.missed_policy as JSONValue) ?? "skip";
+  const rawInterval = asNumber(r.interval as JSONValue);
+  const validInterval =
+    rawInterval !== undefined && Number.isInteger(rawInterval) && rawInterval >= 1 ? rawInterval : undefined;
+  const tz = asString(r.timezone as JSONValue)?.trim() || "unknown timezone";
+  const rawHour = asNumber(r.hour as JSONValue);
+  const rawMinute = asNumber(r.minute as JSONValue);
+  const validHour = rawHour !== undefined && Number.isInteger(rawHour) && rawHour >= 0 && rawHour <= 23;
+  const validMinute = rawMinute !== undefined && Number.isInteger(rawMinute) && rawMinute >= 0 && rawMinute <= 59;
+  const timeText = validHour && validMinute ? formatHourMinute(rawHour, rawMinute) : "incomplete time";
+  const minuteText = validMinute ? `:${pad2(rawMinute)}` : "incomplete minute";
+  const missedPolicy = asString(r.missed_policy as JSONValue);
   const maxCatchUp = asNumber(r.max_catch_up as JSONValue);
   const paused = asBool(r.paused as JSONValue) ?? false;
   const scheduleRev = asNumber(r.revision as JSONValue);
 
   let timing = "";
   if (cadence === "hourly") {
-    const unit = interval === 1 ? "hour" : `${interval} hours`;
-    timing = `Hourly (every ${unit} at :${pad2(minute)} ${tz})`;
+    const unit = validInterval === 1 ? "hour" : `${validInterval ?? "?"} hours`;
+    timing = `Hourly (every ${unit} at ${minuteText} ${tz})`;
   } else if (cadence === "daily") {
-    const unit = interval === 1 ? "day" : `${interval} days`;
-    timing = `Daily (every ${unit} at ${formatHourMinute(hour, minute)} ${tz})`;
+    const unit = validInterval === 1 ? "day" : `${validInterval ?? "?"} days`;
+    timing = `Daily (every ${unit} at ${timeText} ${tz})`;
   } else if (cadence === "weekly") {
-    const unit = interval === 1 ? "week" : `${interval} weeks`;
+    const unit = validInterval === 1 ? "week" : `${validInterval ?? "?"} weeks`;
     const days = (asArray(r.weekdays as JSONValue) ?? [])
       .map((d) => asNumber(d))
-      .filter((d): d is number => d !== undefined)
+      .filter((d): d is number => d !== undefined && Number.isInteger(d) && d >= 1 && d <= 7)
       .map((d) => ISO_WEEKDAYS.find((w) => w.value === d)?.short ?? String(d))
       .join(", ");
-    timing = `Weekly (every ${unit}${days ? ` on ${days}` : ""} at ${formatHourMinute(hour, minute)} ${tz})`;
+    timing = `Weekly (every ${unit}${days ? ` on ${days}` : ""} at ${timeText} ${tz})`;
   } else if (cadence === "monthly") {
-    const unit = interval === 1 ? "month" : `${interval} months`;
+    const unit = validInterval === 1 ? "month" : `${validInterval ?? "?"} months`;
     const day = asNumber(r.month_day as JSONValue);
-    timing = `Monthly (every ${unit}${day ? ` on day ${day}` : ""} at ${formatHourMinute(hour, minute)} ${tz})`;
+    timing = `Monthly (every ${unit}${day ? ` on day ${day}` : ""} at ${timeText} ${tz})`;
   } else {
     timing = `${cadence} (${tz})`;
   }
@@ -946,11 +1404,13 @@ export function formatRecurrenceRuleSummary(rule: JSONObject | RecurrenceRuleInp
   const extras: string[] = [];
   if (missedPolicy === "catch-up" && maxCatchUp) {
     extras.push(`catch-up max ${maxCatchUp}`);
-  } else {
+  } else if (missedPolicy === "skip") {
     extras.push("skip missed");
+  } else if (missedPolicy) {
+    extras.push(missedPolicy);
   }
   if (paused) extras.push("paused");
   if (scheduleRev !== undefined && scheduleRev > 0) extras.push(`schedule rev ${scheduleRev}`);
 
-  return `${timing} · ${extras.join(" · ")}`;
+  return extras.length > 0 ? `${timing} · ${extras.join(" · ")}` : timing;
 }

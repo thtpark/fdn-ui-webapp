@@ -15,10 +15,10 @@ import type {
   Mutation,
   ObservationEvent,
   ProposalRecord,
-  ReadQuery,
 } from "../shared/types.js";
 import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "../shared/types.js";
 import { checkWritePolicy } from "../shared/writePolicy.js";
+import { InvalidRequestError, validateReadQuery } from "../shared/commands.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
 import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "./cliClient.js";
@@ -91,12 +91,17 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
     const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
     total += buf.length;
     if (total > 8 * 1024 * 1024) {
-      throw new Error("Request body exceeded 8 MiB limit.");
+      throw new InvalidRequestError("Request body exceeded 8 MiB limit.");
     }
     chunks.push(buf);
   }
   const text = Buffer.concat(chunks).toString("utf8").trim();
-  return (text ? JSON.parse(text) : {}) as T;
+  if (!text) return {} as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new InvalidRequestError("Request body must be valid JSON.");
+  }
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -510,7 +515,8 @@ export class FoundationLocalServer {
     }
 
     if (p === "/api/query" && method === "POST") {
-      const query = await readJsonBody<ReadQuery>(req);
+      const rawQuery = await readJsonBody<unknown>(req);
+      const query = validateReadQuery(rawQuery);
       // Offline guides work even before connect using Preview fallback
       if (!this.cli) {
         if (query.kind === "guides" || query.kind === "guide" || query.kind === "doctor") {
@@ -538,9 +544,17 @@ export class FoundationLocalServer {
     }
 
     if (p === "/api/subscriptions" && method === "POST") {
-      const body = await readJsonBody<{ queries: ReadQuery[] }>(req);
+      const body = await readJsonBody<unknown>(req);
+      if (body === null || typeof body !== "object" || Array.isArray(body)) {
+        throw new InvalidRequestError("Subscriptions payload must be a JSON object.");
+      }
+      const rawQueries = (body as { queries?: unknown }).queries;
+      if (rawQueries !== undefined && !Array.isArray(rawQueries)) {
+        throw new InvalidRequestError("Subscriptions 'queries' must be an array.");
+      }
+      const queries = (rawQueries ?? []).map((q) => validateReadQuery(q));
       if (this.cli) {
-        await this.cli.setSubscriptions(body.queries ?? []);
+        await this.cli.setSubscriptions(queries);
       }
       return sendJson(res, 200, { ok: true });
     }

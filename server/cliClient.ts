@@ -17,6 +17,7 @@ import {
   isSubscribableQuery,
   queryKey,
   requiresProtectedTerminal,
+  validateReadQuery,
   validateSettings,
 } from "../shared/commands.js";
 import { PreviewCLIEngine } from "../shared/previewData.js";
@@ -281,12 +282,13 @@ class ObserverSession {
   }
 
   public query(q: ReadQuery): Promise<CLIResponse> {
-    buildReadArguments(q);
-    return this.request({ op: "get", query: q });
+    const validated = validateReadQuery(q);
+    return this.request({ op: "get", query: validated });
   }
 
   public async subscribe(queries: ReadQuery[]): Promise<void> {
-    const filtered = queries.filter((q) => isSubscribableQuery(q.kind));
+    const validated = queries.map((q) => validateReadQuery(q));
+    const filtered = validated.filter((q) => isSubscribableQuery(q.kind));
     const map = new Map<string, ReadQuery>();
     for (const q of filtered) {
       map.set(queryKey(q), q);
@@ -416,11 +418,14 @@ export class LocalCLIAdapter implements AgentCLIAdapter {
   }
 
   public async query(q: ReadQuery): Promise<CLIResponse> {
-    const direct = ["additionStatus", "assistanceStatus", "sharingStatus", "provider"].includes(q.kind);
-    const offline = ["version", "help", "guides", "guide"].includes(q.kind);
+    const validated = validateReadQuery(q);
+    const direct = ["additionStatus", "assistanceStatus", "sharingStatus", "provider"].includes(
+      validated.kind,
+    );
+    const offline = ["version", "help", "guides", "guide"].includes(validated.kind);
     if (!direct && (!offline || this.observer.started)) {
       try {
-        return await this.observer.query(q);
+        return await this.observer.query(validated);
       } catch (err) {
         const failure = err as CLIFailure;
         const msg = failure?.message?.toLowerCase() ?? "";
@@ -434,7 +439,7 @@ export class LocalCLIAdapter implements AgentCLIAdapter {
         }
       }
     }
-    return this.spawnOnce(buildReadArguments(q));
+    return this.spawnOnce(buildReadArguments(validated));
   }
 
   public mutate(m: Mutation, operationId: string): Promise<CLIResponse> {

@@ -1,8 +1,23 @@
-import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
-import { asArray, asBool, asNumber, asString } from "./types.js";
+import type { CLIFailure, ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
+import { asArray, asBool, asNumber, asString, READ_QUERY_KINDS } from "./types.js";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
+const MAX_QUERY_STRING_LENGTH = 512;
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
+
+export class InvalidRequestError extends Error implements CLIFailure {
+  public readonly code = "invalid";
+  public readonly retryable = false;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidRequestError";
+  }
+}
+
+export const SUPPORTED_READ_QUERY_KINDS: ReadonlySet<ReadQueryKind> = new Set<ReadQueryKind>(
+  READ_QUERY_KINDS,
+);
 
 export const PAGED_QUERY_KINDS = new Set<ReadQueryKind>([
   "tasks",
@@ -33,12 +48,132 @@ export const NON_SUBSCRIBABLE_QUERY_KINDS = new Set<ReadQueryKind>([
   "sharingStatus",
 ]);
 
+export function isSupportedReadQueryKind(kind: unknown): kind is ReadQueryKind {
+  return typeof kind === "string" && SUPPORTED_READ_QUERY_KINDS.has(kind as ReadQueryKind);
+}
+
 export function isPagedQuery(kind: ReadQueryKind): boolean {
-  return PAGED_QUERY_KINDS.has(kind);
+  return isSupportedReadQueryKind(kind) && PAGED_QUERY_KINDS.has(kind);
 }
 
 export function isSubscribableQuery(kind: ReadQueryKind): boolean {
-  return !NON_SUBSCRIBABLE_QUERY_KINDS.has(kind);
+  return isSupportedReadQueryKind(kind) && !NON_SUBSCRIBABLE_QUERY_KINDS.has(kind);
+}
+
+function formatQueryKindForError(kind: string): string {
+  const sanitized = kind.replace(/[\x00-\x1f\x7f]/g, " ").trim();
+  return sanitized.length > 64 ? `${sanitized.slice(0, 64)}...` : sanitized;
+}
+
+function readOptionalQueryString(
+  raw: Record<string, unknown>,
+  field: Exclude<keyof ReadQuery, "kind" | "archived" | "urgent" | "limit" | "offset">,
+  options?: { allowLeadingDash?: boolean },
+): string | undefined {
+  const value = raw[field];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    throw new InvalidRequestError(`Read query field '${field}' must be a string.`);
+  }
+  if (/[\0\r\n]/.test(value)) {
+    throw new InvalidRequestError(`Read query field '${field}' contains invalid control characters.`);
+  }
+  if (value.length > MAX_QUERY_STRING_LENGTH) {
+    throw new InvalidRequestError(`Read query field '${field}' exceeds maximum length.`);
+  }
+  if (value === "") return undefined;
+  if (!options?.allowLeadingDash && value.startsWith("-")) {
+    throw new InvalidRequestError(`Read query field '${field}' cannot start with '-'.`);
+  }
+  return value;
+}
+
+function readOptionalQueryBoolean(
+  raw: Record<string, unknown>,
+  field: "archived" | "urgent",
+): boolean | undefined {
+  const value = raw[field];
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw new InvalidRequestError(`Read query field '${field}' must be a boolean.`);
+  }
+  return value;
+}
+
+function normalizeReadQuery(input: unknown): ReadQuery {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    throw new InvalidRequestError("Read query must be a JSON object.");
+  }
+  const raw = input as Record<string, unknown>;
+  const rawKind = Object.prototype.hasOwnProperty.call(raw, "kind") ? raw.kind : undefined;
+  if (rawKind === undefined || rawKind === null) {
+    throw new InvalidRequestError("Read query requires a 'kind' field.");
+  }
+  if (typeof rawKind !== "string" || rawKind.trim().length === 0) {
+    throw new InvalidRequestError("Read query 'kind' must be a non-empty string.");
+  }
+  if (!isSupportedReadQueryKind(rawKind)) {
+    throw new InvalidRequestError(
+      `Unsupported read query kind '${formatQueryKindForError(rawKind)}'.`,
+    );
+  }
+
+  const normalized: ReadQuery = { kind: rawKind };
+
+  const stringFields: Array<
+    Exclude<keyof ReadQuery, "kind" | "archived" | "urgent" | "limit" | "offset" | "cursor">
+  > = [
+    "id",
+    "scope",
+    "project",
+    "assignee",
+    "status",
+    "folder",
+    "state",
+    "peer",
+    "publication_kind",
+    "start",
+    "end",
+  ];
+  for (const field of stringFields) {
+    const val = readOptionalQueryString(raw, field);
+    if (val !== undefined) normalized[field] = val;
+  }
+
+  const cursor = readOptionalQueryString(raw, "cursor", { allowLeadingDash: true });
+  if (cursor !== undefined) normalized.cursor = cursor;
+
+  const archived = readOptionalQueryBoolean(raw, "archived");
+  if (archived !== undefined) normalized.archived = archived;
+
+  const urgent = readOptionalQueryBoolean(raw, "urgent");
+  if (urgent !== undefined) normalized.urgent = urgent;
+
+  if (raw.limit !== undefined) {
+    if (
+      typeof raw.limit !== "number" ||
+      !Number.isInteger(raw.limit) ||
+      raw.limit < 1 ||
+      raw.limit > 200
+    ) {
+      throw new InvalidRequestError("Page size must be 1-200.");
+    }
+    normalized.limit = raw.limit;
+  }
+
+  if (raw.offset !== undefined) {
+    if (
+      typeof raw.offset !== "number" ||
+      !Number.isInteger(raw.offset) ||
+      raw.offset < 0 ||
+      raw.offset > MAX_FILE_SIZE
+    ) {
+      throw new InvalidRequestError("Invalid file chunk offset.");
+    }
+    normalized.offset = raw.offset;
+  }
+
+  return normalized;
 }
 
 export function queryKey(query: ReadQuery): string {
@@ -76,16 +211,16 @@ export function validateSettings(settings: ConnectionSettings): void {
 }
 
 function assertEntityId(id: string | undefined, label = "item ID"): string {
-  if (!id || id.startsWith("-") || id.includes("\0")) {
-    throw new Error(`Choose a valid ${label}.`);
+  if (!id || !id.trim() || id.startsWith("-") || /[\0\r\n]/.test(id)) {
+    throw new InvalidRequestError(`Choose a valid ${label}.`);
   }
   return id;
 }
 
-export function buildReadArguments(query: ReadQuery): string[] {
+function buildReadArgumentsFromNormalized(query: ReadQuery): string[] {
   const limit = query.limit ?? 50;
-  if (limit < 1 || limit > 200) {
-    throw new Error("Page size must be 1-200.");
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+    throw new InvalidRequestError("Page size must be 1-200.");
   }
 
   let args: string[];
@@ -211,13 +346,13 @@ export function buildReadArguments(query: ReadQuery): string[] {
     case "noteHistory": {
       const scope = query.scope ?? "";
       if (!["company", "project", "agent"].includes(scope)) {
-        throw new Error("Choose a note scope (company, project, or agent).");
+        throw new InvalidRequestError("Choose a note scope (company, project, or agent).");
       }
       args = ["note", query.kind === "note" ? "show" : "history", scope];
       if (scope !== "company") {
         args.push(assertEntityId(query.id, `${scope} ID`));
       } else if (query.id) {
-        throw new Error("Company notes have no target ID.");
+        throw new InvalidRequestError("Company notes have no target ID.");
       }
       return args;
     }
@@ -242,7 +377,7 @@ export function buildReadArguments(query: ReadQuery): string[] {
     case "provider":
       if (!query.id) return ["provider", "status"];
       if (!["codex", "copilot", "antigravity", "local"].includes(query.id)) {
-        throw new Error("Choose a supported provider.");
+        throw new InvalidRequestError("Choose a supported provider.");
       }
       return ["provider", "status", "--provider", query.id];
     case "sessions":
@@ -284,8 +419,8 @@ export function buildReadArguments(query: ReadQuery): string[] {
       return ["file", "show", assertEntityId(query.id, "file ID")];
     case "fileChunk": {
       const offset = query.offset ?? 0;
-      if (offset < 0 || offset > MAX_FILE_SIZE) {
-        throw new Error("Invalid file chunk offset.");
+      if (!Number.isInteger(offset) || offset < 0 || offset > MAX_FILE_SIZE) {
+        throw new InvalidRequestError("Invalid file chunk offset.");
       }
       return ["file", "chunk", assertEntityId(query.id, "file ID"), "--offset", String(offset)];
     }
@@ -293,7 +428,7 @@ export function buildReadArguments(query: ReadQuery): string[] {
       args = ["publication", "list"];
       if (query.publication_kind) args.push("--kind", query.publication_kind);
       if (query.scope) args.push("--scope", query.scope);
-      if (query.id) args.push("--target", query.id);
+      if (query.id) args.push("--target", assertEntityId(query.id, "target ID"));
       if (query.archived) args.push("--include-archived");
       break;
     case "publication":
@@ -303,6 +438,12 @@ export function buildReadArguments(query: ReadQuery): string[] {
     case "publicationVersions":
       args = ["publication", "versions", assertEntityId(query.id, "publication ID")];
       break;
+    default: {
+      const exhaustive: never = query.kind;
+      throw new InvalidRequestError(
+        `Unsupported read query kind '${formatQueryKindForError(String(exhaustive))}'.`,
+      );
+    }
   }
 
   args.push("--limit", String(limit));
@@ -310,6 +451,17 @@ export function buildReadArguments(query: ReadQuery): string[] {
     args.push(query.kind === "events" ? "--since" : "--cursor", query.cursor);
   }
   return args;
+}
+
+export function validateReadQuery(input: unknown): ReadQuery {
+  const normalized = normalizeReadQuery(input);
+  buildReadArgumentsFromNormalized(normalized);
+  return normalized;
+}
+
+export function buildReadArguments(query: ReadQuery): string[] {
+  const normalized = normalizeReadQuery(query);
+  return buildReadArgumentsFromNormalized(normalized);
 }
 
 export function requiresProtectedTerminal(mutation: Mutation): boolean {

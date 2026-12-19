@@ -90,80 +90,83 @@ export interface AgentSnapshot {
   active: boolean;
 }
 
-export type ReadQueryKind =
-  | "version"
-  | "help"
-  | "status"
-  | "identity"
-  | "work"
-  | "agents"
-  | "agent"
-  | "projects"
-  | "project"
-  | "tasks"
-  | "taskSummary"
-  | "task"
-  | "taskRecurrence"
-  | "taskOccurrences"
-  | "taskHistory"
-  | "runs"
-  | "run"
-  | "discussion"
-  | "entry"
-  | "inbox"
-  | "message"
-  | "messageHistory"
-  | "thread"
-  | "threadPage"
-  | "messageDiagnostics"
-  | "rooms"
-  | "room"
-  | "roomMessages"
-  | "roomMessage"
-  | "mentions"
-  | "note"
-  | "noteHistory"
-  | "noteContext"
-  | "knowledge"
-  | "knowledgeItem"
-  | "knowledgeHistory"
-  | "workspaces"
-  | "inventory"
-  | "inventoryRefresh"
-  | "preferences"
-  | "provider"
-  | "sessions"
-  | "session"
-  | "grants"
-  | "grant"
-  | "screens"
-  | "devices"
-  | "diagnostics"
-  | "operation"
-  | "retention"
-  | "upgrade"
-  | "configuration"
-  | "guides"
-  | "guide"
-  | "doctor"
-  | "events"
-  | "additionStatus"
-  | "assistanceStatus"
-  | "environment"
-  | "modelOptions"
-  | "usage"
-  | "usageQuery"
-  | "announcementAudience"
-  | "files"
-  | "file"
-  | "fileChunk"
-  | "publications"
-  | "publication"
-  | "publicationVersions"
-  | "publicationVersion"
-  | "sharing"
-  | "sharingSessions"
-  | "sharingStatus";
+export const READ_QUERY_KINDS = [
+  "version",
+  "help",
+  "status",
+  "identity",
+  "work",
+  "agents",
+  "agent",
+  "projects",
+  "project",
+  "tasks",
+  "taskSummary",
+  "task",
+  "taskRecurrence",
+  "taskOccurrences",
+  "taskHistory",
+  "runs",
+  "run",
+  "discussion",
+  "entry",
+  "inbox",
+  "message",
+  "messageHistory",
+  "thread",
+  "threadPage",
+  "messageDiagnostics",
+  "rooms",
+  "room",
+  "roomMessages",
+  "roomMessage",
+  "mentions",
+  "note",
+  "noteHistory",
+  "noteContext",
+  "knowledge",
+  "knowledgeItem",
+  "knowledgeHistory",
+  "workspaces",
+  "inventory",
+  "inventoryRefresh",
+  "preferences",
+  "provider",
+  "sessions",
+  "session",
+  "grants",
+  "grant",
+  "screens",
+  "devices",
+  "diagnostics",
+  "operation",
+  "retention",
+  "upgrade",
+  "configuration",
+  "guides",
+  "guide",
+  "doctor",
+  "events",
+  "additionStatus",
+  "assistanceStatus",
+  "environment",
+  "modelOptions",
+  "usage",
+  "usageQuery",
+  "announcementAudience",
+  "files",
+  "file",
+  "fileChunk",
+  "publications",
+  "publication",
+  "publicationVersions",
+  "publicationVersion",
+  "sharing",
+  "sharingSessions",
+  "sharingStatus",
+] as const;
+
+export type ReadQueryKind = (typeof READ_QUERY_KINDS)[number];
 
 export interface ReadQuery {
   kind: ReadQueryKind;

@@ -7,7 +7,7 @@ import type {
   ReadQuery,
 } from "./types.js";
 import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
-import { queryKey } from "./commands.js";
+import { queryKey, validateReadQuery } from "./commands.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -83,7 +83,7 @@ export class PreviewCLIEngine {
   }
 
   public setSubscriptions(queries: ReadQuery[]): void {
-    this.subscriptions = queries;
+    this.subscriptions = queries.map((q) => validateReadQuery(q));
   }
 
   private emit(ev: ObservationEvent): void {
@@ -897,7 +897,8 @@ function encodeUtf8Base64(text: string): string {
     }));
   }
 
-  public query(q: ReadQuery): CLIResponse {
+  public query(rawQuery: ReadQuery): CLIResponse {
+    const q = validateReadQuery(rawQuery);
     const now = Math.floor(Date.now() / 1000);
     const ok = (data: JSONValue, warnings: string[] = []): CLIResponse => ({
       data,

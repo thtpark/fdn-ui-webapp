@@ -27,7 +27,11 @@ import {
 } from "@shared/navigation";
 import { parseEntityId, type EntityReference } from "@shared/entityReference";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
-import { api, connectEventSocket } from "../api/client";
+import {
+  canActorInspectTargetSharingSessions,
+  isAuthorizationClearedFailure,
+} from "@shared/sharing";
+import { api, ApiError, connectEventSocket } from "../api/client";
 
 declare global {
   interface Window {
@@ -92,6 +96,9 @@ export interface AppContextValue {
   setUsageAgentId: (id: string) => void;
   diagnosticsAgentId: string;
   setDiagnosticsAgentId: (id: string) => void;
+  assistanceAgentId: string;
+  setAssistanceAgentId: (id: string) => void;
+  reconnectVersion: number;
 
   // Connection & Resources
   connect: (opts: { preview?: boolean; settings?: ConnectionSettings }) => Promise<void>;
@@ -152,6 +159,23 @@ export interface AppContextValue {
 
 const EMPTY_RESOURCE: ResourceState = { loading: false, warnings: [] };
 
+function shouldClearValueOnFailure(kind: ReadQuery["kind"] | undefined, code?: string): boolean {
+  return (
+    isAuthorizationClearedFailure(code) ||
+    kind === "sharing" ||
+    kind === "sharingSessions"
+  );
+}
+
+function failureCodeFromError(err: unknown): string | undefined {
+  if (err instanceof ApiError) {
+    if (err.code) return err.code;
+    if (err.status === 403) return "permission-denied";
+    if (err.status === 404) return "not-found";
+  }
+  return undefined;
+}
+
 const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -209,10 +233,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [roomFilter, setRoomFilter] = useState<"all" | "direct" | "group" | "project">("all");
   const [usageAgentId, setUsageAgentId] = useState<string>("");
   const [diagnosticsAgentId, setDiagnosticsAgentId] = useState<string>("");
+  const [assistanceAgentId, setAssistanceAgentId] = useState<string>("");
+  const [reconnectVersion, setReconnectVersion] = useState(0);
 
   // Resources & Proposals
   const [resources, setResources] = useState<Record<string, ResourceState>>({});
   const [proposals, setProposals] = useState<ProposalRecord[]>([]);
+  const requestSeqRef = useRef<Record<string, number>>({});
+  const connectionEpochRef = useRef(0);
+  const observerLiveRef = useRef<boolean | null>(null);
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const assistanceAgentIdRef = useRef(assistanceAgentId);
+  assistanceAgentIdRef.current = assistanceAgentId;
 
   // Founder Chat
   const [chatProviders, setChatProviders] = useState<ChatProviderOption[]>([]);
@@ -283,9 +316,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loadResource = useCallback(async (q: ReadQuery): Promise<ResourceState> => {
     const key = queryKey(q);
+    const epoch = connectionEpochRef.current;
+    const seq = (requestSeqRef.current[key] ?? 0) + 1;
+    requestSeqRef.current[key] = seq;
+
     setResources((prev) => ({
       ...prev,
-      [key]: { ...(prev[key] ?? EMPTY_RESOURCE), loading: true, failure: undefined },
+      [key]: {
+        ...(prev[key] ?? EMPTY_RESOURCE),
+        loading: true,
+        failure: undefined,
+        failureCode: undefined,
+      },
     }));
     try {
       const { response } = await api.query(q);
@@ -293,19 +335,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         loading: false,
         loadedAt: Date.now(),
         value: response.data,
+        failure: undefined,
+        failureCode: undefined,
         warnings: response.warnings ?? [],
       };
+      if (connectionEpochRef.current !== epoch || requestSeqRef.current[key] !== seq) {
+        return next;
+      }
       setResources((prev) => ({ ...prev, [key]: next }));
       return next;
     } catch (err) {
       const failure = err instanceof Error ? err.message : String(err);
-      let nextState: ResourceState = { loading: false, failure, warnings: [] };
+      const failureCode = failureCodeFromError(err);
+      const clearValue = shouldClearValueOnFailure(q.kind, failureCode);
+      let nextState: ResourceState = {
+        loading: false,
+        failure,
+        failureCode,
+        warnings: [],
+      };
+      if (connectionEpochRef.current !== epoch || requestSeqRef.current[key] !== seq) {
+        return nextState;
+      }
       setResources((prev) => {
         nextState = {
           loading: false,
-          value: prev[key]?.value,
-          loadedAt: prev[key]?.loadedAt,
+          value: clearValue ? undefined : prev[key]?.value,
+          loadedAt: clearValue ? undefined : prev[key]?.loadedAt,
           failure,
+          failureCode,
           warnings: [],
         };
         return { ...prev, [key]: nextState };
@@ -364,11 +422,58 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (selectedFileId) {
       list.push({ kind: "file", id: selectedFileId });
     }
-    return list;
-  }, [selectedRoomId, selectedTaskId, selectedAgentId, selectedProjectId, selectedFileId]);
+    if (section === "sessions") {
+      list.push({ kind: "grants" });
+      list.push({ kind: "sessions" });
+      if (assistanceAgentId) {
+        list.push({ kind: "agent", id: assistanceAgentId });
+        list.push({ kind: "sharing", id: assistanceAgentId });
+        if (canActorInspectTargetSharingSessions(snapshot.actor, assistanceAgentId)) {
+          list.push({ kind: "sharingSessions", id: assistanceAgentId });
+        }
+      }
+    }
+    const dedup = new Map<string, ReadQuery>();
+    for (const q of list) {
+      dedup.set(queryKey(q), q);
+    }
+    return Array.from(dedup.values());
+  }, [
+    selectedRoomId,
+    selectedTaskId,
+    selectedAgentId,
+    selectedProjectId,
+    selectedFileId,
+    section,
+    assistanceAgentId,
+    snapshot.actor,
+  ]);
 
   const activeSubscriptionsRef = useRef<ReadQuery[]>(activeSubscriptions);
   activeSubscriptionsRef.current = activeSubscriptions;
+
+  const refreshActiveWorkspace = useCallback(() => {
+    void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
+    void loadResource({ kind: "agents" });
+    void loadResource({ kind: "rooms" });
+    const roomId = currentRouteRef.current.roomId;
+    if (roomId) {
+      void loadResource({ kind: "room", id: roomId });
+      void loadResource({ kind: "roomMessages", id: roomId });
+    }
+    if (currentRouteRef.current.section === "sessions") {
+      void loadResource({ kind: "grants" });
+      void loadResource({ kind: "sessions" });
+      const targetId = assistanceAgentIdRef.current;
+      if (targetId) {
+        void loadResource({ kind: "agent", id: targetId });
+        void loadResource({ kind: "sharing", id: targetId });
+        if (canActorInspectTargetSharingSessions(snapshotRef.current.actor, targetId)) {
+          void loadResource({ kind: "sharingSessions", id: targetId });
+        }
+      }
+    }
+  }, [loadResource]);
 
   const refreshCore = useCallback(async () => {
     const coreQueries: ReadQuery[] = [
@@ -420,8 +525,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setConnectionError(null);
       try {
         const res = await api.connect(opts);
+        connectionEpochRef.current += 1;
+        requestSeqRef.current = {};
+        observerLiveRef.current = null;
         setSnapshot(res.snapshot);
         setResources({});
+        setAssistanceAgentId("");
         setSection("tasks");
         await refreshCore();
         const [filtersRes, chatsRes, providersRes] = await Promise.all([
@@ -444,8 +553,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const disconnect = useCallback(async () => {
     if (writing) return;
     const res = await api.disconnect();
+    connectionEpochRef.current += 1;
+    requestSeqRef.current = {};
+    observerLiveRef.current = null;
     setSnapshot(res.snapshot);
     setResources({});
+    setAssistanceAgentId("");
     setProposals([]);
     setChats([]);
     setSection("connection");
@@ -620,19 +733,66 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return connectEventSocket(
       (msg) => {
         if (msg.type === "connection_snapshot") {
-          setSnapshot(msg.snapshot);
+          const prev = snapshotRef.current;
+          const next = msg.snapshot;
+          const identityChanged =
+            !next.connected ||
+            (prev.connected &&
+              (prev.binding?.instance_id !== next.binding?.instance_id ||
+                prev.binding?.agent_id !== next.binding?.agent_id ||
+                prev.binding?.generation !== next.binding?.generation ||
+                prev.actor?.id !== next.actor?.id));
+          if (identityChanged) {
+            connectionEpochRef.current += 1;
+            requestSeqRef.current = {};
+            observerLiveRef.current = null;
+            setResources({});
+            setAssistanceAgentId("");
+          } else if (
+            prev.connected &&
+            (prev.actor?.founder !== next.actor?.founder ||
+              prev.actor?.active !== next.actor?.active)
+          ) {
+            setReconnectVersion((v) => v + 1);
+          }
+          setSnapshot(next);
         } else if (msg.type === "observation") {
           if (msg.event.type === "snapshot") {
             const { queryKey: qk, response } = msg.event;
+            requestSeqRef.current[qk] = (requestSeqRef.current[qk] ?? 0) + 1;
             setResources((prev) => ({
               ...prev,
               [qk]: {
                 loading: false,
                 loadedAt: Date.now(),
                 value: response.data,
+                failure: undefined,
+                failureCode: undefined,
                 warnings: response.warnings,
               },
             }));
+          } else if (msg.event.type === "failure" && msg.event.queryKey) {
+            const { queryKey: qk, query, failure } = msg.event;
+            requestSeqRef.current[qk] = (requestSeqRef.current[qk] ?? 0) + 1;
+            const clearValue = shouldClearValueOnFailure(query?.kind, failure.code);
+            setResources((prev) => ({
+              ...prev,
+              [qk]: {
+                loading: false,
+                value: clearValue ? undefined : prev[qk]?.value,
+                loadedAt: clearValue ? undefined : prev[qk]?.loadedAt,
+                failure: failure.message,
+                failureCode: failure.code,
+                warnings: [],
+              },
+            }));
+          } else if (msg.event.type === "connection") {
+            const prevLive = observerLiveRef.current;
+            observerLiveRef.current = msg.event.live;
+            if (prevLive === false && msg.event.live === true) {
+              setReconnectVersion((v) => v + 1);
+              refreshActiveWorkspace();
+            }
           }
         } else if (msg.type === "chat_update") {
           setChats((prev) => [
@@ -651,34 +811,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       },
       () => {
-        // Re-sync live observer subscriptions and visible room state after a WS reconnect
-        void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
-        const roomId = currentRouteRef.current.roomId;
-        void loadResource({ kind: "rooms" });
-        if (roomId) {
-          void loadResource({ kind: "room", id: roomId });
-          void loadResource({ kind: "roomMessages", id: roomId });
-        }
+        // Re-sync live observer subscriptions and active workspace state after a WS reconnect
+        setReconnectVersion((v) => v + 1);
+        refreshActiveWorkspace();
       },
     );
-  }, [navigate, loadResource]);
+  }, [navigate, refreshActiveWorkspace]);
 
   // Re-sync subscriptions and visible data when returning to the browser tab
   useEffect(() => {
     if (!snapshot.connected) return;
     const onVisibility = () => {
       if (document.visibilityState !== "visible") return;
-      void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
-      void loadResource({ kind: "rooms" });
-      const roomId = currentRouteRef.current.roomId;
-      if (roomId) {
-        void loadResource({ kind: "room", id: roomId });
-        void loadResource({ kind: "roomMessages", id: roomId });
-      }
+      refreshActiveWorkspace();
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, [snapshot.connected, loadResource]);
+  }, [snapshot.connected, refreshActiveWorkspace]);
 
   // Keyboard shortcuts & Electron menu actions
   useEffect(() => {
@@ -842,6 +991,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setUsageAgentId,
     diagnosticsAgentId,
     setDiagnosticsAgentId,
+    assistanceAgentId,
+    setAssistanceAgentId,
+    reconnectVersion,
     connect,
     disconnect,
     getResource,

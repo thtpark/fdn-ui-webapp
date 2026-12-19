@@ -20,6 +20,7 @@ const FOUNDER_ONLY_KINDS = new Set<Mutation["kind"]>([
   "usageReset",
   "sharingApprove",
   "sharingRevoke",
+  "sharingInput",
 ]);
 
 const ALLOWED_IN_AI_MODE = new Set<Mutation["kind"]>([
@@ -32,8 +33,10 @@ const ALLOWED_IN_AI_MODE = new Set<Mutation["kind"]>([
   "nativeRestart",
   "localModelInit",
   "sharingOpen",
+  "sharingSelect",
   "sharingInput",
   "sharingReleaseInput",
+  "sessionClose",
   "fileDownloaded",
   "mode",
 ]);
@@ -79,6 +82,12 @@ export function checkWritePolicy(
         reason: "Only Founder can edit shared company notes.",
       };
     }
+  }
+  if (mutation.kind === "sharingSelect" && !actor.founder && mutation.target !== actor.id) {
+    return {
+      allowed: false,
+      reason: "Only Founder or the target agent can select shared terminals or screens.",
+    };
   }
   return { allowed: true };
 }

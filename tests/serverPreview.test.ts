@@ -85,4 +85,63 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(conflict.data.ok).toBe(false);
     expect(conflict.data.error.code).toBe("conflict");
   });
+
+  it("exposes sharing contract resources, two sessions, selection, and revoke in preview mode", async () => {
+    const atlas = await post<{
+      ok: boolean;
+      response: { data: { id: string; screens: Array<{ id: string; scope: string; width: number; height: number }> } };
+    }>("/api/query", { kind: "agent", id: PREVIEW_IDS.atlas });
+    expect(atlas.status).toBe(200);
+    expect(atlas.data.response.data.screens).toHaveLength(1);
+    expect(atlas.data.response.data.screens[0].id).toBe("display-0");
+
+    const ember = await post<{ ok: boolean; response: { data: { screens: unknown[] } } }>(
+      "/api/query",
+      { kind: "agent", id: PREVIEW_IDS.ember },
+    );
+    expect(ember.status).toBe(200);
+    expect(ember.data.response.data.screens).toHaveLength(0);
+
+    const sharing = await post<{
+      ok: boolean;
+      response: {
+        data: {
+          agent_id: string;
+          terminal_id: string;
+          screen_id: string;
+          revision: number;
+          selection_revision: number;
+          terminals: Array<{ id: string }>;
+        };
+      };
+    }>("/api/query", { kind: "sharing", id: PREVIEW_IDS.atlas });
+    expect(sharing.status).toBe(200);
+    expect(sharing.data.response.data.agent_id).toBe(PREVIEW_IDS.atlas);
+    expect(sharing.data.response.data.terminals.map((t) => t.id)).toContain("term_atlas_shell_01");
+    expect(sharing.data.response.data.screen_id).toBe("display-0");
+
+    const sessions = await post<{
+      ok: boolean;
+      response: { data: { items: Array<{ id: string; grant_id: string; expires_at: number }> } };
+    }>("/api/query", { kind: "sharingSessions", id: PREVIEW_IDS.atlas });
+    expect(sessions.status).toBe(200);
+    expect(sessions.data.response.data.items).toHaveLength(2);
+    expect(sessions.data.response.data.items.some((s) => s.grant_id === "" && s.expires_at === 0)).toBe(true);
+    expect(sessions.data.response.data.items.some((s) => s.grant_id !== "" && s.expires_at > 0)).toBe(true);
+
+    const selected = await post<{
+      ok: boolean;
+      response: { data: { terminal_id: string; revision: number; selection_revision: number } };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "sharingSelect",
+        target: PREVIEW_IDS.atlas,
+        revision: sharing.data.response.data.revision,
+        body: { mode: "tmux", resource_id: "execution", protected: false, reason: "Follow execution" },
+      },
+    });
+    expect(selected.status).toBe(200);
+    expect(selected.data.response.data.terminal_id).toBe("execution");
+    expect(selected.data.response.data.revision).toBe(sharing.data.response.data.revision + 1);
+  });
 });

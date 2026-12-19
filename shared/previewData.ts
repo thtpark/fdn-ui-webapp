@@ -57,6 +57,7 @@ export class PreviewCLIEngine {
   private grants: JSONObject[] = [];
   private sessions: JSONObject[] = [];
   private screens: JSONObject[] = [];
+  private sharingByAgent: Record<string, JSONObject> = {};
   private workspaces: JSONObject[] = [];
   private operations: Record<string, JSONObject> = {};
   private receipts = new Map<string, { mutationKey: string; result: JSONValue }>();
@@ -115,6 +116,7 @@ export class PreviewCLIEngine {
         last_seen: now - 5,
         preferred_provider: "copilot",
         preferred_model: "claude-sonnet-4.5",
+        screens: [],
         status: { text: "Manual mode · Reviewing Ubuntu Linux desktop build", stale: false },
       },
       {
@@ -127,6 +129,17 @@ export class PreviewCLIEngine {
         last_seen: now - 14,
         preferred_provider: "copilot",
         preferred_model: "claude-sonnet-4.5",
+        screens: [
+          {
+            id: "display-0",
+            name: "Ubuntu Wayland Display 0",
+            scope: "screen",
+            width: 1920,
+            height: 1080,
+            primary: true,
+            applications: ["Chromium", "Terminal"],
+          },
+        ],
         status: { text: "Running latency benchmark on Fieldwork API", stale: false },
       },
       {
@@ -139,6 +152,7 @@ export class PreviewCLIEngine {
         last_seen: now - 42,
         preferred_provider: "codex",
         preferred_model: "gpt-5.3-codex",
+        screens: [],
         status: { text: "Waiting for verification on review checklist", stale: false },
       },
     ];
@@ -753,38 +767,182 @@ function encodeUtf8Base64(text: string): string {
     ];
     this.syncAgentUsages();
 
+    const sharingGrantId = makeHexId("assistance", 2);
     this.grants = [
       {
-        id: makeHexId("grant", 1),
-        agent_id: PREVIEW_IDS.atlas,
+        id: makeHexId("assistance", 1),
+        target_id: PREVIEW_IDS.atlas,
         requester_id: PREVIEW_IDS.mira,
+        project_id: PREVIEW_IDS.project,
         provider: "copilot",
         mode: "tmux",
         purpose: "authentication",
         active: true,
+        revision: 1,
+        created_by: PREVIEW_IDS.mira,
         created_at: now - 1800,
-        expires_at: now + 86400,
+        updated_at: now - 1800,
+        reason: "Provider sign-in assistance",
+        expires_at: 0,
+      },
+      {
+        id: sharingGrantId,
+        target_id: PREVIEW_IDS.atlas,
+        requester_id: PREVIEW_IDS.ember,
+        project_id: PREVIEW_IDS.project,
+        provider: "",
+        mode: "both",
+        purpose: "sharing",
+        active: true,
+        revision: 1,
+        created_by: PREVIEW_IDS.mira,
+        created_at: now - 900,
+        updated_at: now - 900,
+        reason: "Time-limited pair debugging approval",
+        desktop_fallback: false,
+        expires_at: now + 3600,
       },
     ];
     this.screens = [
       {
-        id: "screen_atlas_display0",
-        agent_id: PREVIEW_IDS.atlas,
-        name: "Ubuntu Wayland Display 0 (1920x1080)",
-        width: 1920,
-        height: 1080,
-        applications: ["Chromium", "Terminal"],
-        headless: false,
-      },
-      {
-        id: "screen_ember_headless",
-        agent_id: PREVIEW_IDS.ember,
-        name: "Headless Linux Worker (tmux only)",
-        headless: true,
-        applications: [],
+        id: "mira-local-display-0",
+        name: "Mira Local Workstation Display",
+        scope: "screen",
+        width: 2560,
+        height: 1440,
+        primary: true,
+        applications: ["Browser", "Terminal"],
       },
     ];
-    this.sessions = [];
+    this.sharingByAgent = {
+      [PREVIEW_IDS.atlas]: {
+        agent_id: PREVIEW_IDS.atlas,
+        terminals: [
+          {
+            id: "term_atlas_shell_01",
+            name: "Atlas Shell",
+            generation: "gen_01",
+            kind: "shell",
+            can_input: true,
+            protected: false,
+          },
+          {
+            id: "execution",
+            name: "Current execution output",
+            generation: "gen_01",
+            kind: "execution",
+            can_input: false,
+            protected: false,
+          },
+        ],
+        terminal_id: "term_atlas_shell_01",
+        screen_id: "display-0",
+        terminal_backend: "tmux",
+        terminal_status: "ready",
+        screen_status: "ready",
+        protected: false,
+        follow_execution: false,
+        revision: 2,
+        selection_revision: 2,
+        updated_at: now - 300,
+        server_observed_at: now,
+      },
+      [PREVIEW_IDS.ember]: {
+        agent_id: PREVIEW_IDS.ember,
+        terminals: [
+          {
+            id: "term_ember_shell_01",
+            name: "Ember Worker Shell",
+            generation: "gen_01",
+            kind: "shell",
+            can_input: true,
+            protected: false,
+          },
+        ],
+        terminal_id: "term_ember_shell_01",
+        screen_id: "",
+        terminal_backend: "tmux",
+        terminal_status: "ready",
+        screen_status: "",
+        protected: false,
+        follow_execution: false,
+        revision: 1,
+        selection_revision: 1,
+        updated_at: now - 600,
+        server_observed_at: now,
+      },
+      [PREVIEW_IDS.mira]: {
+        agent_id: PREVIEW_IDS.mira,
+        terminals: [],
+        terminal_id: "",
+        screen_id: "",
+        terminal_backend: "",
+        terminal_status: "",
+        screen_status: "",
+        protected: false,
+        follow_execution: true,
+        revision: 0,
+        selection_revision: 0,
+        updated_at: 0,
+        server_observed_at: now,
+      },
+    };
+    this.sessions = [
+      {
+        id: makeHexId("session", 1),
+        requester_id: PREVIEW_IDS.mira,
+        target_id: PREVIEW_IDS.atlas,
+        project_id: "",
+        mode: "tmux",
+        purpose: "sharing",
+        provider: "",
+        reason: "Founder terminal observation",
+        state: "active",
+        open_requested: true,
+        expires_at: 0,
+        revision: 2,
+        created_at: now - 600,
+        grant_id: "",
+        screen_id: "",
+        application_id: "",
+        desktop_fallback: false,
+        terminal_id: "term_atlas_shell_01",
+        selection_revision: 2,
+        input_requested_by: "",
+        input_granted: false,
+        input_lease_id: "",
+        parent_session_id: "",
+        input_epoch: 0,
+        server_observed_at: now,
+      },
+      {
+        id: makeHexId("session", 2),
+        requester_id: PREVIEW_IDS.ember,
+        target_id: PREVIEW_IDS.atlas,
+        project_id: PREVIEW_IDS.project,
+        mode: "vnc",
+        purpose: "sharing",
+        provider: "",
+        reason: "Delegate screen observation",
+        state: "active",
+        open_requested: true,
+        expires_at: now + 3600,
+        revision: 2,
+        created_at: now - 300,
+        grant_id: sharingGrantId,
+        screen_id: "display-0",
+        application_id: "",
+        desktop_fallback: false,
+        terminal_id: "",
+        selection_revision: 2,
+        input_requested_by: "",
+        input_granted: false,
+        input_lease_id: "",
+        parent_session_id: "",
+        input_epoch: 0,
+        server_observed_at: now,
+      },
+    ];
     this.workspaces = [
       {
         id: "ws_fieldwork",
@@ -1390,9 +1548,26 @@ function encodeUtf8Base64(text: string): string {
           ],
         });
       case "sessions":
-        return ok({ items: this.sessions });
+        return ok({
+          items: this.sessions
+            .filter((s) => {
+              const st = asString(s.state) ?? "";
+              if (!["requested", "consented", "active"].includes(st)) return false;
+              const exp = asNumber(s.expires_at) ?? 0;
+              return exp === 0 || exp > now;
+            })
+            .map((s) => ({ ...s, server_observed_at: now })),
+        });
       case "grants":
-        return ok({ items: this.grants });
+        return ok({
+          items: this.grants.filter((g) => {
+            if (!asBool(g.active)) return false;
+            if (asString(g.purpose) === "sharing") {
+              return (asNumber(g.expires_at) ?? 0) > now;
+            }
+            return true;
+          }),
+        });
       case "screens":
         return ok({ items: this.screens });
       case "devices":
@@ -1500,15 +1675,42 @@ function encodeUtf8Base64(text: string): string {
           recipients: recipients.map((a) => ({ id: a.id, name: a.name })),
         });
       }
-      case "sharing":
-        return ok({
-          agent_id: q.id ?? PREVIEW_IDS.atlas,
-          selected_terminal: "tmux:atlas-main",
-          selected_screen: "screen_atlas_display0",
-          input_granted: false,
-        });
-      case "sharingSessions":
-        return ok({ items: this.sessions });
+      case "sharing": {
+        const targetId = q.id ?? PREVIEW_IDS.atlas;
+        const agent = this.agents.find((a) => a.id === targetId);
+        if (!agent) {
+          throw { code: "not-found", message: `Agent ${targetId} not found.`, retryable: false };
+        }
+        const record = this.sharingByAgent[targetId] ?? {
+          agent_id: targetId,
+          terminals: [],
+          terminal_id: "",
+          screen_id: "",
+          terminal_backend: "",
+          terminal_status: "",
+          screen_status: "",
+          protected: false,
+          follow_execution: true,
+          revision: 0,
+          selection_revision: 0,
+          updated_at: 0,
+        };
+        return ok({ ...record, server_observed_at: now });
+      }
+      case "sharingSessions": {
+        const targetId = q.id ?? PREVIEW_IDS.atlas;
+        const items = this.sessions
+          .filter((s) => {
+            if (asString(s.target_id) !== targetId) return false;
+            if (asString(s.purpose) !== "sharing") return false;
+            const st = asString(s.state) ?? "";
+            if (st !== "consented" && st !== "active") return false;
+            const exp = asNumber(s.expires_at) ?? 0;
+            return exp === 0 || exp > now;
+          })
+          .map((s) => ({ ...s, server_observed_at: now }));
+        return ok({ items });
+      }
       default:
         return ok({ items: [] });
     }
@@ -1958,25 +2160,162 @@ function encodeUtf8Base64(text: string): string {
         break;
       }
       case "assistanceGrant": {
+        const targetId = asString(body.target_id) ?? asString(body.agent_id) ?? PREVIEW_IDS.atlas;
         const grant: JSONObject = {
-          id: makeHexId("grant", 90000 + this.seq++),
-          agent_id: asString(body.agent_id) || PREVIEW_IDS.atlas,
+          id: makeHexId("assistance", 90000 + this.seq++),
+          target_id: targetId,
           requester_id: PREVIEW_IDS.mira,
+          project_id: asString(body.project_id) ?? PREVIEW_IDS.project,
           provider: asString(body.provider) || "copilot",
           mode: asString(body.mode) || "tmux",
           purpose: asString(body.purpose) || "authentication",
           active: true,
+          revision: 1,
+          created_by: PREVIEW_IDS.mira,
           created_at: now,
-          expires_at: now + 86400,
+          updated_at: now,
+          reason: asString(body.reason) || "Founder assistance grant",
+          expires_at: 0,
         };
         this.grants.unshift(grant);
         result = grant;
         break;
       }
-      case "assistanceRevoke": {
+      case "assistanceRevoke":
+      case "sharingRevoke": {
         const g = this.grants.find((x) => x.id === mutation.target);
-        if (g) g.active = false;
-        result = g ?? { id: mutation.target ?? "", active: false };
+        if (!g) throw { code: "not-found", message: "Grant not found.", retryable: false };
+        g.active = false;
+        g.revision = (asNumber(g.revision) ?? 1) + 1;
+        g.updated_at = now;
+        result = g;
+        break;
+      }
+      case "sharingSelect": {
+        const targetId = mutation.target ?? "";
+        const agent = this.agents.find((a) => a.id === targetId);
+        if (!agent) throw { code: "not-found", message: "Agent not found.", retryable: false };
+        const record = this.sharingByAgent[targetId];
+        const currentRev = asNumber(record?.revision) ?? 0;
+        if (!record || currentRev < 1) {
+          throw {
+            code: "prerequisite",
+            message: "Target has not published sharing state yet.",
+            retryable: false,
+          };
+        }
+        if (mutation.revision !== undefined && mutation.revision !== currentRev) {
+          throw {
+            code: "conflict",
+            message: "Sharing revision changed; reload before selecting again.",
+            retryable: false,
+          };
+        }
+        const activeInput = this.sessions.some(
+          (s) =>
+            asString(s.target_id) === targetId &&
+            asString(s.purpose) === "sharing" &&
+            ["consented", "active"].includes(asString(s.state) ?? "") &&
+            asBool(s.input_granted) === true,
+        );
+        if (activeInput) {
+          throw {
+            code: "prerequisite",
+            message: "Revoke the current input handoff before switching the selected resource.",
+            retryable: false,
+          };
+        }
+        const mode = asString(body.mode) ?? "";
+        const resourceId = asString(body.resource_id) ?? "";
+        if (mode === "tmux") {
+          const terminals = (asArray(record.terminals) as JSONObject[] | undefined) ?? [];
+          if (!terminals.some((t) => asString(t.id) === resourceId)) {
+            throw {
+              code: "prerequisite",
+              message: "Selected terminal is not currently published by the target.",
+              retryable: false,
+            };
+          }
+          record.terminal_id = resourceId;
+          record.follow_execution = resourceId === "execution";
+        } else if (mode === "vnc") {
+          const screens = (asArray(agent.screens) as JSONObject[] | undefined) ?? [];
+          if (!screens.some((s) => asString(s.id) === resourceId)) {
+            throw {
+              code: "prerequisite",
+              message: "Selected screen is not currently published by the target.",
+              retryable: false,
+            };
+          }
+          record.screen_id = resourceId;
+        } else {
+          throw { code: "invalid", message: "Sharing selection mode must be tmux or vnc.", retryable: false };
+        }
+        record.protected = asBool(body.protected) === true;
+        record.revision = currentRev + 1;
+        record.selection_revision = (asNumber(record.selection_revision) ?? 0) + 1;
+        record.updated_at = now;
+        for (const s of this.sessions) {
+          if (
+            asString(s.target_id) === targetId &&
+            asString(s.purpose) === "sharing" &&
+            ["consented", "active"].includes(asString(s.state) ?? "")
+          ) {
+            s.selection_revision = record.selection_revision;
+            if (asString(s.mode) === "tmux") s.terminal_id = record.terminal_id;
+            if (asString(s.mode) === "vnc") s.screen_id = record.screen_id;
+            s.revision = (asNumber(s.revision) ?? 1) + 1;
+          }
+        }
+        result = { ...record, server_observed_at: now };
+        break;
+      }
+      case "sessionClose": {
+        const s = this.sessions.find((x) => x.id === mutation.target);
+        if (!s) throw { code: "not-found", message: "Session not found.", retryable: false };
+        const action = asString(body.action) === "close" ? "closed" : "revoked";
+        s.state = action;
+        s.revision = (asNumber(s.revision) ?? 1) + 1;
+        if (asString(s.purpose) === "sharing-input") {
+          const parent = this.sessions.find((p) => p.id === s.parent_session_id);
+          if (parent && parent.input_lease_id === s.id) {
+            parent.input_requested_by = "";
+            parent.input_granted = false;
+            parent.input_lease_id = "";
+            parent.input_epoch = (asNumber(parent.input_epoch) ?? 0) + 1;
+            parent.revision = (asNumber(parent.revision) ?? 1) + 1;
+          }
+        } else if (asString(s.purpose) === "sharing" && asString(s.input_lease_id)) {
+          const lease = this.sessions.find((l) => l.id === s.input_lease_id);
+          if (lease) {
+            lease.input_requested_by = "";
+            lease.input_granted = false;
+            if (asString(lease.state) === "consented") lease.state = "closed";
+            lease.revision = (asNumber(lease.revision) ?? 1) + 1;
+          }
+          s.input_requested_by = "";
+          s.input_granted = false;
+        }
+        result = { ...s, server_observed_at: now };
+        break;
+      }
+      case "sharingReleaseInput": {
+        const s = this.sessions.find((x) => x.id === mutation.target);
+        if (!s) throw { code: "not-found", message: "Session not found.", retryable: false };
+        s.input_requested_by = "";
+        s.input_granted = false;
+        s.input_epoch = (asNumber(s.input_epoch) ?? 0) + 1;
+        s.revision = (asNumber(s.revision) ?? 1) + 1;
+        if (asString(s.input_lease_id)) {
+          const lease = this.sessions.find((l) => l.id === s.input_lease_id);
+          if (lease) {
+            lease.input_requested_by = "";
+            lease.input_granted = false;
+            if (asString(lease.state) === "consented") lease.state = "closed";
+            lease.revision = (asNumber(lease.revision) ?? 1) + 1;
+          }
+        }
+        result = { ...s, server_observed_at: now };
         break;
       }
       case "diagnosticRefresh":

@@ -174,6 +174,66 @@ describe("CLI commands, policies, and entity references", () => {
         body: { recipient_id: manualWorker.id, body: "hi" },
       }).allowed,
     ).toBe(false);
+
+    // Sharing resource selection: Founder or target only (allowed in both ai and manual modes)
+    const targetId = "agent_22222222222222222222222222222222";
+    const delegateId = "agent_33333333333333333333333333333333";
+    const aiTarget: AgentSnapshot = {
+      raw: {},
+      id: targetId,
+      name: "Atlas",
+      mode: "ai",
+      revision: 1,
+      founder: false,
+      active: true,
+    };
+    const manualDelegate: AgentSnapshot = {
+      raw: {},
+      id: delegateId,
+      name: "Ember",
+      mode: "manual",
+      revision: 1,
+      founder: false,
+      active: true,
+    };
+    expect(
+      checkWritePolicy(aiFounder, {
+        kind: "sharingSelect",
+        target: targetId,
+        revision: 1,
+        body: { mode: "tmux", resource_id: "term_1" },
+      }).allowed,
+    ).toBe(true);
+    expect(
+      checkWritePolicy(aiTarget, {
+        kind: "sharingSelect",
+        target: targetId,
+        revision: 1,
+        body: { mode: "vnc", resource_id: "display-0" },
+      }).allowed,
+    ).toBe(true);
+    expect(
+      checkWritePolicy(manualDelegate, {
+        kind: "sharingSelect",
+        target: targetId,
+        revision: 1,
+        body: { mode: "tmux", resource_id: "term_1" },
+      }).allowed,
+    ).toBe(false);
+    expect(
+      checkWritePolicy(manualWorker, {
+        kind: "sharingInput",
+        target: "session_11111111111111111111111111111111",
+      }).allowed,
+    ).toBe(false);
+    expect(
+      checkWritePolicy(aiTarget, {
+        kind: "sessionClose",
+        target: "session_11111111111111111111111111111111",
+        revision: 2,
+        body: { action: "revoke" },
+      }).allowed,
+    ).toBe(true);
   });
 
   it("parses named entity references and foundation://entity URLs", () => {

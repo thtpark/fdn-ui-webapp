@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   allowedTaskStatusTransitions,
+  applyTaskEditDraft,
   buildGlobalArgs,
   buildMutationArguments,
   buildReadArguments,
   buildTaskArchivePayload,
+  buildTaskEditDraft,
   buildTaskEditPayload,
   buildTaskProviderPayload,
   buildTaskStatusPayload,
@@ -444,5 +446,160 @@ describe("CLI commands, policies, and entity references", () => {
         "copilot",
       ),
     ).toEqual(["claude-sonnet-4.5"]);
+  });
+
+  it("preserves only user-edited fields when saving and restoring taskEdit drafts across revisions", () => {
+    const rev2Task = {
+      id: "task_55555555555555555555555555555555",
+      title: "Draft web task",
+      description: "Initial description",
+      acceptance_criteria: "Initial criteria",
+      priority: 2,
+      importance: 2,
+      revision: 2,
+    };
+
+    // Unchanged form with blank reason produces null (no stale draft saved)
+    expect(
+      buildTaskEditDraft(
+        rev2Task,
+        {
+          title: "Draft web task",
+          body: "Initial description",
+          criteria: "Initial criteria",
+          priority: "2",
+          importance: "2",
+          reason: "",
+        },
+        2,
+      ),
+    ).toBeNull();
+
+    // Editing only title and priority omits untouched description/criteria/importance from saved draft
+    const saved = buildTaskEditDraft(
+      rev2Task,
+      {
+        title: "My edited title",
+        body: "Initial description",
+        criteria: "Initial criteria",
+        priority: "1",
+        importance: "2",
+        reason: "Clarify scope and raise priority",
+      },
+      2,
+    );
+    expect(saved).toEqual({
+      version: 2,
+      base_revision: 2,
+      edited_fields: ["title", "priority"],
+      title: "My edited title",
+      priority: "1",
+      reason: "Clarify scope and raise priority",
+    });
+
+    // Restoring onto rev 3 preserves concurrent changes to description, acceptance_criteria, and importance
+    const rev3Task = {
+      ...rev2Task,
+      description: "Concurrent rev 3 description",
+      acceptance_criteria: "Concurrent rev 3 criteria",
+      importance: 1,
+      revision: 3,
+    };
+    const restored = applyTaskEditDraft(rev3Task, saved!, 3);
+    expect(restored).toEqual({
+      values: {
+        title: "My edited title",
+        body: "Concurrent rev 3 description",
+        criteria: "Concurrent rev 3 criteria",
+        priority: "1",
+        importance: "1",
+        reason: "Clarify scope and raise priority",
+      },
+      restoredFields: ["title", "priority"],
+      restoredReason: true,
+      baseRevision: 2,
+      hasChanges: true,
+    });
+
+    // Publishing restored draft against rev 3 emits ONLY edited fields (no stale description/criteria/importance)
+    expect(
+      buildTaskEditPayload(
+        rev3Task,
+        {
+          title: restored.values.title,
+          description: restored.values.body,
+          acceptance_criteria: restored.values.criteria,
+          priority: Number(restored.values.priority),
+          importance: Number(restored.values.importance),
+        },
+        restored.values.reason,
+      ),
+    ).toEqual({
+      kind: "edit",
+      title: "My edited title",
+      priority: 1,
+      reason: "Clarify scope and raise priority",
+    });
+
+    // Re-saving at rev 3 before a second concurrent edit (rev 4) still carries only edited fields
+    const resavedAtRev3 = buildTaskEditDraft(rev3Task, restored.values, 3);
+    expect(resavedAtRev3).toEqual({
+      version: 2,
+      base_revision: 3,
+      edited_fields: ["title", "priority"],
+      title: "My edited title",
+      priority: "1",
+      reason: "Clarify scope and raise priority",
+    });
+    const rev4Task = {
+      ...rev3Task,
+      description: "Concurrent rev 4 description",
+      revision: 4,
+    };
+    const restoredAtRev4 = applyTaskEditDraft(rev4Task, resavedAtRev3!, 4);
+    expect(restoredAtRev4.values.body).toBe("Concurrent rev 4 description");
+    expect(restoredAtRev4.values.title).toBe("My edited title");
+    expect(restoredAtRev4.values.priority).toBe("1");
+
+    // Intentionally clearing description to empty string is tracked and preserved on restore
+    const clearedDescDraft = buildTaskEditDraft(
+      rev2Task,
+      {
+        title: "Draft web task",
+        body: "",
+        criteria: "Initial criteria",
+        priority: "2",
+        importance: "2",
+        reason: "Clear obsolete description",
+      },
+      2,
+    );
+    expect(clearedDescDraft).toEqual({
+      version: 2,
+      base_revision: 2,
+      edited_fields: ["body"],
+      body: "",
+      reason: "Clear obsolete description",
+    });
+    const restoredClear = applyTaskEditDraft(rev3Task, clearedDescDraft!, 3);
+    expect(restoredClear.values.body).toBe("");
+    expect(restoredClear.values.criteria).toBe("Concurrent rev 3 criteria");
+    expect(restoredClear.values.importance).toBe("1");
+
+    // Legacy unmarked draft from a different base_revision does not blindly overwrite task fields
+    const legacyStale = applyTaskEditDraft(
+      rev3Task,
+      {
+        base_revision: 2,
+        title: "Stale title",
+        body: "Initial description",
+        reason: "Carry reason only",
+      },
+      3,
+    );
+    expect(legacyStale.values.title).toBe("Draft web task");
+    expect(legacyStale.values.body).toBe("Concurrent rev 3 description");
+    expect(legacyStale.values.reason).toBe("Carry reason only");
+    expect(legacyStale.restoredFields).toEqual([]);
   });
 });

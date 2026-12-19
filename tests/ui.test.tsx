@@ -580,9 +580,16 @@ describe("Foundation React UI", () => {
       target: { value: "Important spec edit" },
     });
 
-    // Server advances to rev 3 concurrently
+    // Server advances to rev 3 concurrently with edits to untouched fields (description, criteria, importance)
     const current = tasks.get("task_draft_1")!;
-    tasks.set("task_draft_1", { ...current, revision: 3, title: "Concurrent server title" });
+    tasks.set("task_draft_1", {
+      ...current,
+      revision: 3,
+      title: "Concurrent server title",
+      description: "Concurrent server description",
+      acceptance_criteria: "Concurrent server criteria",
+      importance: 1,
+    });
 
     fireEvent.click(within(modal).getByRole("button", { name: /^Publish$/i }));
 
@@ -599,7 +606,7 @@ describe("Foundation React UI", () => {
       "Important spec edit",
     );
 
-    // Keep draft & close preserves edits when reopened at revision 3
+    // Keep draft & close preserves ONLY edited fields when reopened at revision 3
     fireEvent.click(within(modal).getByRole("button", { name: /Keep draft & close/i }));
     await waitFor(() => expect(document.querySelector(".modal-panel")).toBeNull());
 
@@ -612,9 +619,45 @@ describe("Foundation React UI", () => {
     expect((within(modal).getByLabelText("Non-secret reason") as HTMLInputElement).value).toBe(
       "Important spec edit",
     );
-    fireEvent.click(within(modal).getByRole("button", { name: /^Cancel$/i }));
-    fireEvent.click(within(modal).getByRole("button", { name: /^Discard$/i }));
+    // Untouched fields keep the concurrent revision 3 server values
+    expect(
+      (within(modal).getByPlaceholderText("Write Markdown content...") as HTMLTextAreaElement).value,
+    ).toBe("Concurrent server description");
+    expect(
+      (within(modal).getByPlaceholderText("- Verification criteria...") as HTMLTextAreaElement).value,
+    ).toBe("Concurrent server criteria");
+    expect((within(modal).getByLabelText("Importance") as HTMLSelectElement).value).toBe("1");
+    expect(
+      within(modal).getByText(/from revision 2 onto revision 3/i),
+    ).toBeInTheDocument();
+
+    // Republish restored draft at revision 3 and confirm concurrent edits to untouched fields survive
+    fireEvent.click(within(modal).getByRole("button", { name: /^Publish$/i }));
     await waitFor(() => expect(document.querySelector(".modal-panel")).toBeNull());
+
+    const rev3Publish = mutateCalls[mutateCalls.length - 1];
+    expect(rev3Publish.mutation).toEqual({
+      kind: "taskChange",
+      target: "task_draft_1",
+      revision: 3,
+      body: {
+        kind: "edit",
+        title: "My carefully edited title",
+        priority: 1,
+        reason: "Important spec edit",
+      },
+    });
+    const mergedTask = tasks.get("task_draft_1")!;
+    expect(mergedTask.revision).toBe(4);
+    expect(mergedTask.title).toBe("My carefully edited title");
+    expect(mergedTask.priority).toBe(1);
+    expect(mergedTask.description).toBe("Concurrent server description");
+    expect(mergedTask.acceptance_criteria).toBe("Concurrent server criteria");
+    expect(mergedTask.importance).toBe(1);
+    expect(await screen.findByRole("heading", { name: "My carefully edited title" })).toBeInTheDocument();
+    expect(screen.getByText("Concurrent server description")).toBeInTheDocument();
+    expect(screen.getByText("Concurrent server criteria")).toBeInTheDocument();
+    expect(screen.getByText(/Rev 4/)).toBeInTheDocument();
 
     // Denied Provider/Model surfaces denial without losing selected provider or reason
     fireEvent.click(screen.getByRole("button", { name: /Provider\/Model/i }));
@@ -651,5 +694,104 @@ describe("Foundation React UI", () => {
     fireEvent.click(within(modal).getByRole("button", { name: /^Publish$/i }));
     await waitFor(() => expect(document.querySelector(".modal-panel")).toBeNull());
     expect(mutateCalls.some((c) => c.mutation.kind === "taskCreate" && c.mutation.body?.title === "Brand new task")).toBe(true);
+  }, 15000);
+
+  it("republishes a restored spec-only draft after concurrent priority/description edits without overwriting untouched fields", async () => {
+    const { tasks, drafts, mutateCalls } = setupConnectedMockBackend({
+      mutateHandler: (payload) => {
+        // Simulate non-authority permission check: priority/importance edits are denied
+        if (
+          payload.mutation.kind === "taskChange" &&
+          payload.mutation.body?.kind === "edit" &&
+          ("priority" in payload.mutation.body || "importance" in payload.mutation.body)
+        ) {
+          return {
+            status: 400,
+            body: {
+              ok: false,
+              error: {
+                code: "permission-denied",
+                message: "Founder or a current delegate of this project is required to change priority or importance",
+                retryable: false,
+              },
+            },
+          };
+        }
+        return null;
+      },
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /List/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Draft web task/i }));
+
+    // Open Edit at rev 2 and change ONLY title (spec-only edit)
+    fireEvent.click(screen.getByRole("button", { name: /^Edit$/i }));
+    let modal = document.querySelector(".modal-panel") as HTMLElement;
+    fireEvent.change(within(modal).getByDisplayValue("Draft web task"), {
+      target: { value: "Worker spec-only title" },
+    });
+    fireEvent.change(within(modal).getByLabelText("Non-secret reason"), {
+      target: { value: "Clarify title wording" },
+    });
+
+    // Concurrently, Founder updates description, priority, and importance to rev 3
+    const rev2 = tasks.get("task_draft_1")!;
+    tasks.set("task_draft_1", {
+      ...rev2,
+      revision: 3,
+      description: "Founder updated description at rev 3",
+      priority: 1,
+      importance: 1,
+    });
+
+    fireEvent.click(within(modal).getByRole("button", { name: /^Publish$/i }));
+    expect(await within(modal).findByText(/Latest task state is now revision/i)).toBeInTheDocument();
+
+    // Save draft and verify untouched fields are NOT stored in draft payload
+    fireEvent.click(within(modal).getByRole("button", { name: /Keep draft & close/i }));
+    await waitFor(() => expect(document.querySelector(".modal-panel")).toBeNull());
+    const savedDraft = drafts.get("taskEdit:task_draft_1") as Record<string, unknown>;
+    expect(savedDraft).toEqual({
+      version: 2,
+      base_revision: 2,
+      edited_fields: ["title"],
+      title: "Worker spec-only title",
+      reason: "Clarify title wording",
+    });
+
+    // Reopen at rev 3: concurrent description, priority, and importance remain intact; publish succeeds as spec-only
+    fireEvent.click(screen.getByRole("button", { name: /^Edit$/i }));
+    modal = document.querySelector(".modal-panel") as HTMLElement;
+    await waitFor(() =>
+      expect(within(modal).getByDisplayValue("Worker spec-only title")).toBeInTheDocument(),
+    );
+    expect(
+      (within(modal).getByPlaceholderText("Write Markdown content...") as HTMLTextAreaElement).value,
+    ).toBe("Founder updated description at rev 3");
+    expect((within(modal).getByLabelText("Priority") as HTMLInputElement).value).toBe("1");
+    expect((within(modal).getByLabelText("Importance") as HTMLSelectElement).value).toBe("1");
+
+    fireEvent.click(within(modal).getByRole("button", { name: /^Publish$/i }));
+    await waitFor(() => expect(document.querySelector(".modal-panel")).toBeNull());
+
+    const publishCall = mutateCalls[mutateCalls.length - 1];
+    expect(publishCall.mutation).toEqual({
+      kind: "taskChange",
+      target: "task_draft_1",
+      revision: 3,
+      body: {
+        kind: "edit",
+        title: "Worker spec-only title",
+        reason: "Clarify title wording",
+      },
+    });
+    const finalTask = tasks.get("task_draft_1")!;
+    expect(finalTask.revision).toBe(4);
+    expect(finalTask.title).toBe("Worker spec-only title");
+    expect(finalTask.description).toBe("Founder updated description at rev 3");
+    expect(finalTask.priority).toBe(1);
+    expect(finalTask.importance).toBe(1);
+    expect(drafts.has("taskEdit:task_draft_1")).toBe(false);
   }, 15000);
 });

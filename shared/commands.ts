@@ -294,6 +294,133 @@ export function buildTaskEditPayload(
   return payload;
 }
 
+export const TASK_EDIT_DRAFT_FIELDS = [
+  "title",
+  "body",
+  "criteria",
+  "priority",
+  "importance",
+] as const;
+export type TaskEditDraftField = (typeof TASK_EDIT_DRAFT_FIELDS)[number];
+
+export interface TaskEditDraftValues {
+  title: string;
+  body: string;
+  criteria: string;
+  priority: string;
+  importance: string;
+  reason: string;
+}
+
+export interface RestoredTaskEditDraft {
+  values: TaskEditDraftValues;
+  restoredFields: TaskEditDraftField[];
+  restoredReason: boolean;
+  baseRevision?: number;
+  hasChanges: boolean;
+}
+
+export function getInitialTaskEditValues(
+  initial: JSONObject,
+): Omit<TaskEditDraftValues, "reason"> {
+  return {
+    title: asString(initial.title) ?? asString(initial.name) ?? "",
+    body:
+      asString(initial.description) ??
+      asString(initial.body) ??
+      asString(initial.content) ??
+      asString(initial.text) ??
+      "",
+    criteria: asString(initial.acceptance_criteria) ?? "",
+    priority: String(asNumber(initial.priority) ?? 2),
+    importance: String(parseTaskImportance(initial.importance) ?? 2),
+  };
+}
+
+export function buildTaskEditDraft(
+  initial: JSONObject,
+  current: TaskEditDraftValues,
+  baseRevision?: number,
+): JSONObject | null {
+  const baseline = getInitialTaskEditValues(initial);
+  const editedFields: TaskEditDraftField[] = [];
+  const payload: JSONObject = { version: 2 };
+  if (baseRevision !== undefined) {
+    payload.base_revision = baseRevision;
+  }
+  for (const field of TASK_EDIT_DRAFT_FIELDS) {
+    if (current[field] !== baseline[field]) {
+      editedFields.push(field);
+      payload[field] = current[field];
+    }
+  }
+  if (current.reason !== "") {
+    payload.reason = current.reason;
+  }
+  if (editedFields.length === 0 && current.reason === "") {
+    return null;
+  }
+  payload.edited_fields = editedFields;
+  return payload;
+}
+
+export function applyTaskEditDraft(
+  initial: JSONObject,
+  draft: JSONObject,
+  currentRevision?: number,
+): RestoredTaskEditDraft {
+  const baseline = getInitialTaskEditValues(initial);
+  const values: TaskEditDraftValues = { ...baseline, reason: "" };
+  const baseRevision = asNumber(draft.base_revision);
+  const rawEditedFields = asArray(draft.edited_fields);
+
+  let allowedFields: Set<TaskEditDraftField>;
+  if (rawEditedFields !== undefined) {
+    allowedFields = new Set(
+      rawEditedFields
+        .map((field) => asString(field))
+        .filter(
+          (field): field is TaskEditDraftField =>
+            field !== undefined && (TASK_EDIT_DRAFT_FIELDS as readonly string[]).includes(field),
+        ),
+    );
+  } else if (
+    baseRevision !== undefined &&
+    currentRevision !== undefined &&
+    baseRevision !== currentRevision
+  ) {
+    // Legacy draft without edited_fields metadata from a different revision: avoid overwriting untouched fields.
+    allowedFields = new Set();
+  } else {
+    allowedFields = new Set(TASK_EDIT_DRAFT_FIELDS);
+  }
+
+  const restoredFields: TaskEditDraftField[] = [];
+  for (const field of TASK_EDIT_DRAFT_FIELDS) {
+    if (!allowedFields.has(field)) continue;
+    const saved = asString(draft[field]);
+    if (saved !== undefined) {
+      values[field] = saved;
+      restoredFields.push(field);
+    }
+  }
+
+  let restoredReason = false;
+  const savedReason = asString(draft.reason);
+  if (savedReason !== undefined) {
+    values.reason = savedReason;
+    restoredReason = savedReason.length > 0;
+  }
+
+  return {
+    values,
+    restoredFields,
+    restoredReason,
+    baseRevision,
+    hasChanges: restoredFields.length > 0 || restoredReason,
+  };
+}
+
 export function buildTaskStatusPayload(
   status: string,
   reason: string,

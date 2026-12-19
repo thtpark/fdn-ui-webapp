@@ -1,20 +1,24 @@
 import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import type { EditorRequest, JSONObject, Mutation, ReadQuery } from "@shared/types";
-import { asBool, asNumber, asObject, asString, isOutcomeUnknown } from "@shared/types";
+import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "@shared/types";
 import {
   allowedTaskStatusTransitions,
+  applyTaskEditDraft,
   buildTaskArchivePayload,
+  buildTaskEditDraft,
   buildTaskEditPayload,
   buildTaskProviderPayload,
   buildTaskStatusPayload,
   buildTaskStopPayload,
   extractAuthenticatedModels,
   formatTaskStatusLabel,
+  getInitialTaskEditValues,
   isTerminalTaskStatus,
   normalizeTaskStatus,
   parseTaskImportance,
   validateChangeReason,
+  type TaskEditDraftField,
 } from "@shared/commands";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
@@ -96,11 +100,19 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       ? allowedTaskStatusTransitions(currentTaskStatus, hasActiveRun)
       : [];
 
-  const [title, setTitle] = useState(asString(init.title) ?? asString(init.name) ?? "");
-  const [body, setBody] = useState(
-    asString(init.description) ?? asString(init.body) ?? asString(init.content) ?? asString(init.text) ?? "",
+  const taskEditBaseline = request.kind === "taskEdit" ? getInitialTaskEditValues(init) : null;
+
+  const [title, setTitle] = useState(
+    taskEditBaseline ? taskEditBaseline.title : asString(init.title) ?? asString(init.name) ?? "",
   );
-  const [criteria, setCriteria] = useState(asString(init.acceptance_criteria) ?? "");
+  const [body, setBody] = useState(
+    taskEditBaseline
+      ? taskEditBaseline.body
+      : asString(init.description) ?? asString(init.body) ?? asString(init.content) ?? asString(init.text) ?? "",
+  );
+  const [criteria, setCriteria] = useState(
+    taskEditBaseline ? taskEditBaseline.criteria : asString(init.acceptance_criteria) ?? "",
+  );
   const [projectId, setProjectId] = useState(
     asString(init.project_id) ?? asString(projects[0]?.id) ?? "",
   );
@@ -113,9 +125,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       : asString(init.status) ?? "todo",
   );
   const [priority, setPriority] = useState(
-    String(asNumber(init.priority) ?? (request.kind === "taskEdit" ? 2 : 3)),
+    taskEditBaseline ? taskEditBaseline.priority : String(asNumber(init.priority) ?? 3),
   );
-  const [importance, setImportance] = useState(String(parseTaskImportance(init.importance) ?? 2));
+  const [importance, setImportance] = useState(
+    taskEditBaseline ? taskEditBaseline.importance : String(parseTaskImportance(init.importance) ?? 2),
+  );
   const [provider, setProvider] = useState(
     request.kind === "taskProvider"
       ? asString(init.provider) ?? ""
@@ -138,6 +152,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [error, setError] = useState<string | null>(null);
   const [conflictServerRev, setConflictServerRev] = useState<number | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
+  const [restoredDraftNotice, setRestoredDraftNotice] = useState<string | null>(null);
   const submittingRef = useRef(false);
   const userEditedRef = useRef(false);
   const pendingOpRef = useRef<{ operationId: string; fingerprint: string } | null>(null);
@@ -150,24 +165,97 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       const d = asObject(res.draft);
       if (!d) return;
       if (request.kind === "taskEdit") {
-        if (asString(d.title) !== undefined) setTitle(asString(d.title) ?? "");
-        if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
-        if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
-        if (asString(d.priority) !== undefined) setPriority(asString(d.priority) ?? "2");
-        if (asString(d.importance) !== undefined) setImportance(asString(d.importance) ?? "2");
-        if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+        const restored = applyTaskEditDraft(init, d, request.revision);
+        if (!restored.hasChanges) return;
+        setTitle(restored.values.title);
+        setBody(restored.values.body);
+        setCriteria(restored.values.criteria);
+        setPriority(restored.values.priority);
+        setImportance(restored.values.importance);
+        setReason(restored.values.reason);
+        setRestoredDraft(true);
+        if (
+          restored.baseRevision !== undefined &&
+          request.revision !== undefined &&
+          restored.baseRevision !== request.revision
+        ) {
+          const fieldLabels: Record<TaskEditDraftField, string> = {
+            title: "title",
+            body: "description",
+            criteria: "acceptance criteria",
+            priority: "priority",
+            importance: "importance",
+          };
+          const restoredSummary =
+            restored.restoredFields.length > 0
+              ? `your edited fields (${restored.restoredFields.map((f) => fieldLabels[f]).join(", ")})`
+              : "your saved reason";
+          setRestoredDraftNotice(
+            `Restored ${restoredSummary} from revision ${restored.baseRevision} onto revision ${request.revision}. Untouched fields reflect the latest task state.`,
+          );
+        } else {
+          setRestoredDraftNotice(null);
+        }
+        setDirty(true);
+        return;
       } else if (request.kind === "taskStatus") {
         const draftStatus = asString(d.status);
-        if (draftStatus && (statusTransitions as readonly string[]).includes(draftStatus)) {
-          setStatus(draftStatus);
+        const draftReason = asString(d.reason);
+        let applied = false;
+        let statusWarning: string | null = null;
+        if (draftStatus) {
+          if ((statusTransitions as readonly string[]).includes(draftStatus)) {
+            setStatus(draftStatus);
+            applied = true;
+          } else {
+            statusWarning = `Saved status (${formatTaskStatusLabel(draftStatus)}) is no longer an allowed transition from ${formatTaskStatusLabel(currentTaskStatus || "the current status")}. Review the next status before publishing.`;
+          }
         }
-        if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+        if (draftReason !== undefined && draftReason.length > 0) {
+          setReason(draftReason);
+          applied = true;
+        }
+        if (!applied && !statusWarning) return;
+        setRestoredDraft(true);
+        setRestoredDraftNotice(statusWarning);
+        setDirty(true);
+        return;
       } else if (request.kind === "taskProvider") {
-        if (asString(d.provider) !== undefined) setProvider(asString(d.provider) ?? "");
-        if (asString(d.model) !== undefined) setModel(asString(d.model) ?? "");
-        if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+        const rawEdited = asArray(d.edited_fields);
+        const baseRev = asNumber(d.base_revision);
+        const restoreProviderFields =
+          rawEdited !== undefined
+            ? rawEdited.some((f) => f === "provider" || f === "model")
+            : !(baseRev !== undefined && request.revision !== undefined && baseRev !== request.revision);
+        let applied = false;
+        if (restoreProviderFields) {
+          if (asString(d.provider) !== undefined) {
+            setProvider(asString(d.provider) ?? "");
+            applied = true;
+          }
+          if (asString(d.model) !== undefined) {
+            setModel(asString(d.model) ?? "");
+            applied = true;
+          }
+        }
+        const draftReason = asString(d.reason);
+        if (draftReason !== undefined && draftReason.length > 0) {
+          setReason(draftReason);
+          applied = true;
+        }
+        if (!applied) return;
+        setRestoredDraft(true);
+        setRestoredDraftNotice(null);
+        setDirty(true);
+        return;
       } else if (request.kind === "taskStop" || request.kind === "taskArchive") {
-        if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+        const draftReason = asString(d.reason);
+        if (draftReason === undefined || draftReason.length === 0) return;
+        setReason(draftReason);
+        setRestoredDraft(true);
+        setRestoredDraftNotice(null);
+        setDirty(true);
+        return;
       } else {
         if (asString(d.title) !== undefined) setTitle(asString(d.title) ?? "");
         if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
@@ -175,12 +263,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
       }
       setRestoredDraft(true);
+      setRestoredDraftNotice(null);
       setDirty(true);
     }).catch(() => {});
     return () => {
       active = false;
     };
-  }, [draftKey, request.kind]);
+  }, [draftKey, request.id, request.kind, request.revision]);
 
   // Load authenticated model options when editing provider/model
   const modelTargetId =
@@ -211,17 +300,46 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   };
 
   const saveDraftNow = async () => {
-    let payload: JSONObject;
+    let payload: JSONObject | null;
     if (request.kind === "taskEdit") {
-      payload = { title, body, criteria, priority, importance, reason };
+      payload = buildTaskEditDraft(
+        init,
+        { title, body, criteria, priority, importance, reason },
+        request.revision,
+      );
     } else if (request.kind === "taskStatus") {
-      payload = { status, reason };
+      payload =
+        dirty || reason !== ""
+          ? {
+              version: 2,
+              ...(request.revision !== undefined ? { base_revision: request.revision } : {}),
+              status,
+              ...(reason !== "" ? { reason } : {}),
+            }
+          : null;
     } else if (request.kind === "taskProvider") {
-      payload = { provider, model, reason };
+      const initialProvider = asString(init.provider) ?? "";
+      const initialModel = asString(init.model) ?? "";
+      const providerChanged = provider !== initialProvider || model !== initialModel;
+      if (!providerChanged && reason === "") {
+        payload = null;
+      } else {
+        payload = {
+          version: 2,
+          ...(request.revision !== undefined ? { base_revision: request.revision } : {}),
+          edited_fields: providerChanged ? ["provider", "model"] : [],
+          ...(providerChanged ? { provider, model } : {}),
+          ...(reason !== "" ? { reason } : {}),
+        };
+      }
     } else if (request.kind === "taskStop" || request.kind === "taskArchive") {
-      payload = { reason };
+      payload = reason !== "" ? { reason } : null;
     } else {
       payload = { title, body, criteria, reason };
+    }
+    if (payload === null) {
+      await api.deleteDraft(draftKey);
+      return;
     }
     await api.saveDraft(draftKey, payload);
   };
@@ -718,7 +836,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         <div className="modal-body">
           {restoredDraft && (
             <div className="small" style={{ color: "var(--accent)" }}>
-              Restored unpublished private draft for this identity.
+              {restoredDraftNotice ?? "Restored unpublished private draft for this identity."}
             </div>
           )}
           {!modeAllowed && (

@@ -505,6 +505,35 @@ function installFixtureMocks(fixture: FixtureState): void {
             snapshot: makeSnapshot(fixture),
           });
         }
+        if (mutation.kind === "sharingReleaseInput") {
+          // Matches real fdn: clears input_requested_by/input_granted on parent and lease,
+          // leaving an active sharing-input lease in state "active" until target cleanup closes it.
+          const s = fixture.sessions.find((x) => x.id === mutation.target);
+          if (s) {
+            s.input_requested_by = "";
+            s.input_granted = false;
+            s.input_epoch = Number(s.input_epoch ?? 0) + 1;
+            s.revision = Number(s.revision) + 1;
+            const leaseId = String(s.input_lease_id ?? "");
+            if (leaseId) {
+              const lease = fixture.sessions.find((l) => l.id === leaseId);
+              if (lease) {
+                lease.input_requested_by = "";
+                lease.input_granted = false;
+                if (lease.state === "consented") {
+                  lease.state = "closed";
+                }
+                lease.revision = Number(lease.revision) + 1;
+              }
+            }
+          }
+          return jsonResponse({
+            ok: true,
+            response: { data: s ?? {}, warnings: [] },
+            proposal: { id: "op_release_input", state: "accepted", result: s ?? {} },
+            snapshot: makeSnapshot(fixture),
+          });
+        }
         if (mutation.kind === "sessionClose") {
           const s = fixture.sessions.find((x) => x.id === mutation.target);
           if (s) {
@@ -946,12 +975,12 @@ describe("AssistanceWorkspace sharing contract UI", () => {
     });
   });
 
-  it("automatically expires timed delegate viewer on local clock tick while keeping permanent Founder viewer", async () => {
+  it("expires timed delegate viewer and approval at the exact server-relative deadline while keeping permanent Founder viewer", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.setSystemTime(new Date("2026-12-20T00:00:00Z"));
     const serverNow = 1_700_000_000;
     const fixture = createDisposableFixture("founder", serverNow);
-    // Delegate viewer expires 20s after server_observed_at
+    // Delegate viewer and approval expire 20s after server_observed_at
     const delegateSession = fixture.sessions.find((s) => s.id === "session_delegate_02")!;
     delegateSession.expires_at = serverNow + 20;
     const delegateGrant = fixture.grants.find((g) => g.id === "assistance_share_delegate_01")!;
@@ -963,11 +992,19 @@ describe("AssistanceWorkspace sharing contract UI", () => {
     await waitFor(() => {
       expect(screen.getByTestId("viewer-row-session_delegate_02")).toBeInTheDocument();
       expect(screen.getByTestId("viewer-expiry-session_delegate_02")).toHaveTextContent("20s left");
+      expect(screen.getByTestId("sharing-approval-row-assistance_share_delegate_01")).toBeInTheDocument();
     });
 
-    // Advance clock past 20s -> 15s tick runs and removes expired delegate viewer & approval
+    // At 19s (just before the 20s deadline), delegate viewer and approval are still present
     await act(async () => {
-      vi.advanceTimersByTime(31_000);
+      vi.advanceTimersByTime(19_000);
+    });
+    expect(screen.getByTestId("viewer-row-session_delegate_02")).toBeInTheDocument();
+    expect(screen.getByTestId("sharing-approval-row-assistance_share_delegate_01")).toBeInTheDocument();
+
+    // Advance 2s more (21s total, well before the 30s 15-second tick) -> exact server-relative deadline fires
+    await act(async () => {
+      vi.advanceTimersByTime(2_000);
     });
 
     expect(screen.queryByTestId("viewer-row-session_delegate_02")).not.toBeInTheDocument();
@@ -977,5 +1014,114 @@ describe("AssistanceWorkspace sharing contract UI", () => {
     expect(screen.getByTestId("viewer-expiry-session_founder_01")).toHaveTextContent(
       "No timed expiry (permanent)",
     );
+    expect(fixture.terminalOpenCalls).toBe(0);
+  });
+
+  it("distinguishes released active input leases from pending target ack requests without pending controls", async () => {
+    const serverNow = 1_700_000_000;
+    const fixture = createDisposableFixture("founder", serverNow);
+    const founderViewer = fixture.sessions.find((s) => s.id === "session_founder_01")!;
+    founderViewer.input_requested_by = FOUNDER_ID;
+    founderViewer.input_granted = true;
+    founderViewer.input_lease_id = "handoff_input_01";
+
+    // Add a separate actual pending input request awaiting target ack alongside the granted lease
+    fixture.sessions.push({
+      id: "handoff_pending_02",
+      requester_id: FOUNDER_ID,
+      target_id: TARGET_A_ID,
+      project_id: "",
+      mode: "tmux",
+      purpose: "sharing-input",
+      provider: "",
+      reason: "Pending target input handoff",
+      state: "consented",
+      open_requested: true,
+      expires_at: 0,
+      revision: 1,
+      created_at: serverNow - 10,
+      grant_id: "",
+      screen_id: "",
+      application_id: "",
+      desktop_fallback: false,
+      terminal_id: "term_atlas_shell",
+      selection_revision: 2,
+      input_requested_by: FOUNDER_ID,
+      input_granted: false,
+      input_lease_id: "",
+      parent_session_id: "session_founder_01",
+      input_epoch: 1,
+      server_observed_at: serverNow,
+    });
+
+    installFixtureMocks(fixture);
+    renderAssistance();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("terminal-row-term_atlas_shell")).toBeInTheDocument();
+      expect(screen.getByTestId("release-viewer-input-session_founder_01")).toBeInTheDocument();
+      expect(screen.getByTestId("input-lease-row-handoff_input_01")).toBeInTheDocument();
+      expect(screen.getByTestId("input-lease-row-handoff_pending_02")).toBeInTheDocument();
+    });
+
+    // Granted lease shows "Input granted" with "Release lease"; pending request shows "Awaiting target ack" with "Cancel request"
+    const grantedRow = screen.getByTestId("input-lease-row-handoff_input_01");
+    expect(within(grantedRow).getByTestId("input-lease-status-handoff_input_01")).toHaveTextContent(
+      "Input granted",
+    );
+    expect(within(grantedRow).getByTestId("release-lease-handoff_input_01")).toHaveTextContent(
+      "Release lease",
+    );
+
+    const pendingRowBefore = screen.getByTestId("input-lease-row-handoff_pending_02");
+    expect(
+      within(pendingRowBefore).getByTestId("input-lease-status-handoff_pending_02"),
+    ).toHaveTextContent("Awaiting target ack");
+    expect(
+      within(pendingRowBefore).getByTestId("release-lease-handoff_pending_02"),
+    ).toHaveTextContent("Cancel request");
+
+    // Release input on the viewer via sharingReleaseInput:
+    // server clears input_requested_by & input_granted on the active lease while leaving state "active" until target cleanup
+    fireEvent.click(screen.getByTestId("release-viewer-input-session_founder_01"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("input-lease-status-handoff_input_01")).toHaveTextContent(
+        "Input released",
+      );
+    });
+
+    const releasedRow = screen.getByTestId("input-lease-row-handoff_input_01");
+    expect(releasedRow).not.toHaveTextContent("Awaiting target ack");
+    expect(within(releasedRow).queryByTestId("release-lease-handoff_input_01")).not.toBeInTheDocument();
+    expect(within(releasedRow).queryByRole("button")).not.toBeInTheDocument();
+    expect(within(releasedRow).getByTestId("lease-cleanup-handoff_input_01")).toHaveTextContent(
+      "Closing on target",
+    );
+
+    // Actual pending request retains "Awaiting target ack" and its pending control
+    const pendingRowAfter = screen.getByTestId("input-lease-row-handoff_pending_02");
+    expect(
+      within(pendingRowAfter).getByTestId("input-lease-status-handoff_pending_02"),
+    ).toHaveTextContent("Awaiting target ack");
+    expect(
+      within(pendingRowAfter).getByTestId("release-lease-handoff_pending_02"),
+    ).toBeEnabled();
+
+    // Parent viewer returns to View only and selection unlocks after input release
+    const viewerRow = screen.getByTestId("viewer-row-session_founder_01");
+    expect(viewerRow).toHaveTextContent("View only");
+    expect(within(viewerRow).queryByTestId("release-viewer-input-session_founder_01")).not.toBeInTheDocument();
+    expect(screen.getByTestId("select-terminal-execution")).toBeEnabled();
+
+    // Cancelling the pending request removes only the pending row; released handoff remains labeled released
+    fireEvent.click(within(pendingRowAfter).getByTestId("release-lease-handoff_pending_02"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("input-lease-row-handoff_pending_02")).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId("input-lease-status-handoff_input_01")).toHaveTextContent(
+      "Input released",
+    );
+    expect(fixture.terminalOpenCalls).toBe(0);
   });
 });

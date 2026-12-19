@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   canActorInspectTargetSharingSessions,
   canActorSelectTargetResources,
+  classifyInputLeaseStatus,
+  computeServerRelativeDeadlineMs,
   describeGrantExpiry,
   describeSessionExpiry,
   extractConfiguredScreens,
@@ -183,6 +185,7 @@ describe("sharing contract helpers", () => {
     const founderExpiry = describeSessionExpiry(founderSession, loadedAtMs, nowMs);
     expect(founderExpiry.permanent).toBe(true);
     expect(founderExpiry.expired).toBe(false);
+    expect(founderExpiry.expiresAtMs).toBeNull();
     expect(founderExpiry.label).toBe("No timed expiry (permanent)");
 
     const delegateSession = {
@@ -197,7 +200,11 @@ describe("sharing contract helpers", () => {
     expect(delegateExpiry.expired).toBe(false);
     // 1800s - 120s elapsed = 1680s (28m left), unaffected by 3h browser clock skew
     expect(delegateExpiry.remainingSeconds).toBe(1680);
+    expect(delegateExpiry.expiresAtMs).toBe(loadedAtMs + 1_800_000);
     expect(delegateExpiry.label).toBe("28m left");
+    expect(computeServerRelativeDeadlineMs(serverNow + 20, serverNow, loadedAtMs)).toBe(
+      loadedAtMs + 20_000,
+    );
 
     // Once elapsed local time passes 1800s, session expires
     const expiredCheck = describeSessionExpiry(delegateSession, loadedAtMs, loadedAtMs + 1_801_000);
@@ -411,5 +418,154 @@ describe("sharing contract helpers", () => {
     });
     expect(delegateDenied.activeViewers).toHaveLength(0);
     expect(delegateDenied.inputLeases).toHaveLength(0);
+  });
+
+  it("tracks earliest server-relative nextExpiryAtMs and classifies granted, pending, and released input leases", () => {
+    const serverNow = 1_700_000_000;
+    const loadedAtMs = 1_797_724_800_000; // Deliberately skewed from serverNow
+    const sharingRaw: JSONObject = {
+      agent_id: TARGET_ID,
+      terminals: [
+        { id: "term_shell_1", name: "Main shell", generation: "g1", kind: "shell", can_input: true, protected: false },
+      ],
+      terminal_id: "term_shell_1",
+      screen_id: "",
+      revision: 2,
+      selection_revision: 2,
+      server_observed_at: serverNow,
+    };
+    const sharing = parseTargetSharing(sharingRaw, TARGET_ID);
+
+    const founderViewer: JSONObject = {
+      id: "session_founder_1",
+      requester_id: FOUNDER_ID,
+      target_id: TARGET_ID,
+      mode: "tmux",
+      purpose: "sharing",
+      state: "active",
+      open_requested: true,
+      expires_at: 0,
+      grant_id: "",
+      terminal_id: "term_shell_1",
+      selection_revision: 2,
+      revision: 3,
+      input_requested_by: "",
+      input_granted: false,
+      input_lease_id: "handoff_released",
+      server_observed_at: serverNow,
+    };
+    const delegateViewer: JSONObject = {
+      id: "session_delegate_short",
+      requester_id: DELEGATE_ID,
+      target_id: TARGET_ID,
+      mode: "tmux",
+      purpose: "sharing",
+      state: "active",
+      open_requested: true,
+      expires_at: serverNow + 20,
+      grant_id: "assistance_share_short",
+      terminal_id: "term_shell_1",
+      selection_revision: 2,
+      revision: 2,
+      server_observed_at: serverNow,
+    };
+    const grantedLease: JSONObject = {
+      id: "handoff_granted",
+      requester_id: FOUNDER_ID,
+      target_id: TARGET_ID,
+      mode: "tmux",
+      purpose: "sharing-input",
+      state: "active",
+      open_requested: true,
+      expires_at: 0,
+      grant_id: "",
+      terminal_id: "term_shell_1",
+      parent_session_id: "session_founder_1",
+      input_requested_by: FOUNDER_ID,
+      input_granted: true,
+      revision: 2,
+      server_observed_at: serverNow,
+    };
+    const pendingLease: JSONObject = {
+      ...grantedLease,
+      id: "handoff_pending",
+      state: "consented",
+      input_requested_by: FOUNDER_ID,
+      input_granted: false,
+      revision: 1,
+    };
+    const releasedLease: JSONObject = {
+      ...grantedLease,
+      id: "handoff_released",
+      state: "active",
+      input_requested_by: "",
+      input_granted: false,
+      revision: 3,
+    };
+    const sharingGrant: JSONObject = {
+      id: "assistance_share_short",
+      requester_id: DELEGATE_ID,
+      target_id: TARGET_ID,
+      mode: "tmux",
+      purpose: "sharing",
+      active: true,
+      revision: 1,
+      expires_at: serverNow + 45,
+    };
+
+    const result = partitionTargetSharingRecords({
+      targetAgentId: TARGET_ID,
+      actor: FOUNDER_ACTOR,
+      sharing,
+      sharingState: okState(sharingRaw, loadedAtMs),
+      sharingSessionsState: okState({ items: [founderViewer, delegateViewer] }, loadedAtMs),
+      sessionsState: okState({ items: [founderViewer, grantedLease, pendingLease, releasedLease] }, loadedAtMs),
+      grantsState: okState({ items: [sharingGrant] }, loadedAtMs),
+      nowMs: loadedAtMs,
+    });
+
+    // Earliest server-relative deadline is the 20s delegate viewer (not the 45s grant)
+    expect(result.nextExpiryAtMs).toBe(loadedAtMs + 20_000);
+
+    // Input lease statuses cleanly distinguish granted, pending, and released
+    expect(result.inputLeases.map((l) => [l.session.id, l.status])).toEqual([
+      ["handoff_granted", "granted"],
+      ["handoff_pending", "pending"],
+      ["handoff_released", "released"],
+    ]);
+    expect(classifyInputLeaseStatus(result.inputLeases[0].session)).toBe("granted");
+    expect(classifyInputLeaseStatus(result.inputLeases[1].session)).toBe("pending");
+    expect(classifyInputLeaseStatus(result.inputLeases[2].session)).toBe("released");
+
+    // Once only released + pending leases remain, hasActiveInputGrant is false
+    const withoutGranted = partitionTargetSharingRecords({
+      targetAgentId: TARGET_ID,
+      actor: FOUNDER_ACTOR,
+      sharing,
+      sharingState: okState(sharingRaw, loadedAtMs),
+      sharingSessionsState: okState({ items: [founderViewer, delegateViewer] }, loadedAtMs),
+      sessionsState: okState({ items: [founderViewer, pendingLease, releasedLease] }, loadedAtMs),
+      grantsState: okState({ items: [sharingGrant] }, loadedAtMs),
+      nowMs: loadedAtMs + 20_000,
+    });
+    expect(withoutGranted.hasActiveInputGrant).toBe(false);
+    // At +20s, the 20s viewer is expired and nextExpiryAtMs advances to the 45s grant
+    expect(withoutGranted.activeViewers.map((v) => v.session.id)).toEqual(["session_founder_1"]);
+    expect(withoutGranted.nextExpiryAtMs).toBe(loadedAtMs + 45_000);
+
+    // At +45s, no timed items remain so nextExpiryAtMs becomes null while permanent Founder remains
+    const afterAllExpired = partitionTargetSharingRecords({
+      targetAgentId: TARGET_ID,
+      actor: FOUNDER_ACTOR,
+      sharing,
+      sharingState: okState(sharingRaw, loadedAtMs),
+      sharingSessionsState: okState({ items: [founderViewer, delegateViewer] }, loadedAtMs),
+      sessionsState: okState({ items: [founderViewer, pendingLease, releasedLease] }, loadedAtMs),
+      grantsState: okState({ items: [sharingGrant] }, loadedAtMs),
+      nowMs: loadedAtMs + 45_000,
+    });
+    expect(afterAllExpired.sharingApprovals).toHaveLength(0);
+    expect(afterAllExpired.activeViewers.map((v) => v.session.id)).toEqual(["session_founder_1"]);
+    expect(afterAllExpired.nextExpiryAtMs).toBeNull();
   });
 });

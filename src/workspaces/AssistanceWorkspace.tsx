@@ -50,12 +50,6 @@ export const AssistanceWorkspace: React.FC = () => {
   const [allowDesktopFallback, setAllowDesktopFallback] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Tick every 15s so time-limited delegate expiries stay accurate without polling the server
-  useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 15_000);
-    return () => window.clearInterval(timer);
-  }, []);
-
   // Pick a valid target agent (Founder -> first non-Founder worker; non-Founder -> self)
   useEffect(() => {
     if (agents.length === 0) {
@@ -192,7 +186,44 @@ export const AssistanceWorkspace: React.FC = () => {
     assistanceGrants,
     otherTargetGrantCount,
     hasActiveInputGrant,
+    nextExpiryAtMs,
   } = partitioned;
+
+  const hasTimedExpiry = nextExpiryAtMs !== null;
+
+  // Refresh countdown labels every 15s while any timed session or grant is active
+  useEffect(() => {
+    if (!hasTimedExpiry) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, [hasTimedExpiry]);
+
+  // Schedule an exact local refresh at the earliest upcoming server-relative expiry deadline
+  useEffect(() => {
+    if (nextExpiryAtMs === null) return;
+    let timer: number | undefined;
+    const schedule = () => {
+      const current = Date.now();
+      const delay = nextExpiryAtMs - current;
+      if (delay <= 0) {
+        setNowMs(current);
+        return;
+      }
+      const boundedDelay = Math.min(delay, 2_147_483_647);
+      timer = window.setTimeout(() => {
+        const firedAt = Date.now();
+        if (firedAt < nextExpiryAtMs) {
+          schedule();
+          return;
+        }
+        setNowMs(firedAt);
+      }, boundedDelay);
+    };
+    schedule();
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [nextExpiryAtMs]);
 
   const terminalNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -901,13 +932,21 @@ export const AssistanceWorkspace: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {inputLeases.map(({ session: lease, expiry }) => {
+                {inputLeases.map(({ session: lease, expiry, status }) => {
                   const resourceId =
                     lease.mode === "vnc" ? lease.screen_id : lease.terminal_id;
                   const resourceLabel =
                     lease.mode === "vnc"
                       ? screenNameById.get(resourceId) ?? resourceId
                       : terminalNameById.get(resourceId) ?? resourceId;
+                  const statusLabel =
+                    status === "granted"
+                      ? "Input granted"
+                      : status === "pending"
+                        ? "Awaiting target ack"
+                        : "Input released";
+                  const canManageLease =
+                    status !== "released" && canSelectResources && lease.revision > 0;
                   return (
                     <tr key={lease.id} data-testid={`input-lease-row-${lease.id}`}>
                       <td>
@@ -918,10 +957,8 @@ export const AssistanceWorkspace: React.FC = () => {
                         <span className="mono">{lease.mode}</span>
                         {resourceLabel ? ` · ${resourceLabel}` : ""}
                       </td>
-                      <td>
-                        <StateBadge
-                          text={lease.input_granted ? "Input granted" : "Awaiting target ack"}
-                        />
+                      <td data-testid={`input-lease-status-${lease.id}`}>
+                        <StateBadge text={statusLabel} />
                       </td>
                       <td data-testid={`lease-expiry-${lease.id}`}>
                         {expiry.permanent ? (
@@ -934,7 +971,14 @@ export const AssistanceWorkspace: React.FC = () => {
                         )}
                       </td>
                       <td>
-                        {canSelectResources && lease.revision > 0 && (
+                        {status === "released" ? (
+                          <span
+                            className="small muted"
+                            data-testid={`lease-cleanup-${lease.id}`}
+                          >
+                            Closing on target
+                          </span>
+                        ) : canManageLease ? (
                           <button
                             type="button"
                             className="btn btn-sm btn-danger"
@@ -952,9 +996,9 @@ export const AssistanceWorkspace: React.FC = () => {
                               )
                             }
                           >
-                            Release lease
+                            {status === "pending" ? "Cancel request" : "Release lease"}
                           </button>
-                        )}
+                        ) : null}
                       </td>
                     </tr>
                   );

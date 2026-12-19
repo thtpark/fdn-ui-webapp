@@ -89,10 +89,13 @@ export interface AssistanceGrantRecord {
   expires_at: number;
 }
 
+export type InputLeaseStatus = "granted" | "pending" | "released";
+
 export interface ExpirySummary {
   permanent: boolean;
   expired: boolean;
   expiresAt: number;
+  expiresAtMs: number | null;
   remainingSeconds: number | null;
   label: string;
 }
@@ -102,6 +105,10 @@ export interface SessionWithExpiry {
   expiry: ExpirySummary;
 }
 
+export interface InputLeaseWithExpiry extends SessionWithExpiry {
+  status: InputLeaseStatus;
+}
+
 export interface GrantWithExpiry {
   grant: AssistanceGrantRecord;
   expiry: ExpirySummary;
@@ -109,12 +116,13 @@ export interface GrantWithExpiry {
 
 export interface PartitionedTargetSharing {
   activeViewers: SessionWithExpiry[];
-  inputLeases: SessionWithExpiry[];
+  inputLeases: InputLeaseWithExpiry[];
   sharingApprovals: GrantWithExpiry[];
   assistanceGrants: GrantWithExpiry[];
   otherTargetGrantCount: number;
   hasActiveInputGrant: boolean;
   referenceNowSec: number;
+  nextExpiryAtMs: number | null;
 }
 
 const LIVE_VIEWER_STATES = new Set(["consented", "active"]);
@@ -305,6 +313,26 @@ export function effectiveServerNowSeconds(
   return Math.floor(nowMs / 1000);
 }
 
+export function computeServerRelativeDeadlineMs(
+  expiresAtSec: number,
+  serverObservedAtSec: number,
+  loadedAtMs: number | undefined,
+): number | null {
+  if (expiresAtSec <= 0) return null;
+  if (serverObservedAtSec > 0) {
+    if (loadedAtMs === undefined) return null;
+    const ttlSec = Math.max(0, Math.ceil(expiresAtSec - serverObservedAtSec));
+    return loadedAtMs + ttlSec * 1000;
+  }
+  return Math.ceil(expiresAtSec) * 1000;
+}
+
+export function classifyInputLeaseStatus(session: SharingSessionRecord): InputLeaseStatus {
+  if (session.input_granted) return "granted";
+  if (session.input_requested_by) return "pending";
+  return "released";
+}
+
 export function describeSessionExpiry(
   session: SharingSessionRecord,
   loadedAtMs: number | undefined,
@@ -317,6 +345,7 @@ export function describeSessionExpiry(
       permanent: true,
       expired: false,
       expiresAt: 0,
+      expiresAtMs: null,
       remainingSeconds: null,
       label: "No timed expiry (permanent)",
     };
@@ -326,10 +355,16 @@ export function describeSessionExpiry(
       permanent: false,
       expired: true,
       expiresAt: 0,
+      expiresAtMs: null,
       remainingSeconds: 0,
       label: "Expired",
     };
   }
+  const expiresAtMs = computeServerRelativeDeadlineMs(
+    session.expires_at,
+    session.server_observed_at,
+    loadedAtMs,
+  );
   const refNow = effectiveServerNowSeconds(session.server_observed_at, loadedAtMs, nowMs);
   const remaining = session.expires_at - refNow;
   if (remaining <= 0) {
@@ -337,6 +372,7 @@ export function describeSessionExpiry(
       permanent: false,
       expired: true,
       expiresAt: session.expires_at,
+      expiresAtMs,
       remainingSeconds: 0,
       label: "Expired",
     };
@@ -345,6 +381,7 @@ export function describeSessionExpiry(
     permanent: false,
     expired: false,
     expiresAt: session.expires_at,
+    expiresAtMs,
     remainingSeconds: remaining,
     label: `${formatDurationCompact(remaining)} left`,
   };
@@ -353,12 +390,15 @@ export function describeSessionExpiry(
 export function describeGrantExpiry(
   grant: AssistanceGrantRecord,
   referenceNowSec: number,
+  referenceServerObservedAtSec = 0,
+  referenceLoadedAtMs?: number,
 ): ExpirySummary {
   if (grant.purpose !== "sharing" && grant.expires_at === 0) {
     return {
       permanent: true,
       expired: false,
       expiresAt: 0,
+      expiresAtMs: null,
       remainingSeconds: null,
       label: "Until revoked (no timed expiry)",
     };
@@ -368,16 +408,23 @@ export function describeGrantExpiry(
       permanent: false,
       expired: true,
       expiresAt: 0,
+      expiresAtMs: null,
       remainingSeconds: 0,
       label: "Expired",
     };
   }
+  const expiresAtMs = computeServerRelativeDeadlineMs(
+    grant.expires_at,
+    referenceServerObservedAtSec,
+    referenceLoadedAtMs,
+  );
   const remaining = grant.expires_at - referenceNowSec;
   if (remaining <= 0) {
     return {
       permanent: false,
       expired: true,
       expiresAt: grant.expires_at,
+      expiresAtMs,
       remainingSeconds: 0,
       label: "Expired",
     };
@@ -386,6 +433,7 @@ export function describeGrantExpiry(
     permanent: false,
     expired: false,
     expiresAt: grant.expires_at,
+    expiresAtMs,
     remainingSeconds: remaining,
     label: `${formatDurationCompact(remaining)} left`,
   };
@@ -481,11 +529,15 @@ export function partitionTargetSharingRecords(params: {
     .map(parseSessionRecord)
     .filter((s): s is SharingSessionRecord => s !== null);
 
+  let referenceServerObservedAt = 0;
+  let referenceLoadedAtMs: number | undefined;
   let referenceNowSec = Math.floor(nowMs / 1000);
   if (sharing && sharing.server_observed_at > 0) {
+    referenceServerObservedAt = sharing.server_observed_at;
+    referenceLoadedAtMs = sharingState.loadedAt;
     referenceNowSec = effectiveServerNowSeconds(
-      sharing.server_observed_at,
-      sharingState.loadedAt,
+      referenceServerObservedAt,
+      referenceLoadedAtMs,
       nowMs,
     );
   } else {
@@ -493,16 +545,24 @@ export function partitionTargetSharingRecords(params: {
       parsedViewers.find((s) => s.server_observed_at > 0) ??
       parsedOwnSessions.find((s) => s.server_observed_at > 0);
     if (observedSession) {
-      const sourceLoadedAt = parsedViewers.includes(observedSession)
+      referenceServerObservedAt = observedSession.server_observed_at;
+      referenceLoadedAtMs = parsedViewers.includes(observedSession)
         ? viewerSourceState.loadedAt
         : sessionsState.loadedAt;
       referenceNowSec = effectiveServerNowSeconds(
-        observedSession.server_observed_at,
-        sourceLoadedAt,
+        referenceServerObservedAt,
+        referenceLoadedAtMs,
         nowMs,
       );
     }
   }
+
+  let nextExpiryAtMs: number | null = null;
+  const trackDeadline = (expiry: ExpirySummary) => {
+    if (expiry.permanent || expiry.expired || expiry.expiresAtMs === null) return;
+    nextExpiryAtMs =
+      nextExpiryAtMs === null ? expiry.expiresAtMs : Math.min(nextExpiryAtMs, expiry.expiresAtMs);
+  };
 
   const rawGrants =
     !grantsState.failure && grantsState.value !== undefined
@@ -523,10 +583,16 @@ export function partitionTargetSharingRecords(params: {
   let otherTargetGrantCount = 0;
 
   for (const grant of parsedGrants) {
-    const expiry = describeGrantExpiry(grant, referenceNowSec);
+    const expiry = describeGrantExpiry(
+      grant,
+      referenceNowSec,
+      referenceServerObservedAt,
+      referenceLoadedAtMs,
+    );
     const isCurrentlyActive = grant.active && !expiry.expired;
     if (isCurrentlyActive) {
       activeGrantIds.add(grant.id);
+      trackDeadline(expiry);
     }
     if (grant.target_id !== targetAgentId) {
       if (isCurrentlyActive) otherTargetGrantCount += 1;
@@ -554,11 +620,12 @@ export function partitionTargetSharingRecords(params: {
       continue;
     }
     seenViewerIds.add(session.id);
+    trackDeadline(expiry);
     activeViewers.push({ session, expiry });
   }
 
   const seenLeaseIds = new Set<string>();
-  const inputLeases: SessionWithExpiry[] = [];
+  const inputLeases: InputLeaseWithExpiry[] = [];
   for (const session of parsedOwnSessions) {
     if (seenLeaseIds.has(session.id)) continue;
     if (session.target_id !== targetAgentId) continue;
@@ -570,7 +637,12 @@ export function partitionTargetSharingRecords(params: {
       continue;
     }
     seenLeaseIds.add(session.id);
-    inputLeases.push({ session, expiry });
+    trackDeadline(expiry);
+    inputLeases.push({
+      session,
+      expiry,
+      status: classifyInputLeaseStatus(session),
+    });
   }
 
   const hasActiveInputGrant =
@@ -585,5 +657,6 @@ export function partitionTargetSharingRecords(params: {
     otherTargetGrantCount,
     hasActiveInputGrant,
     referenceNowSec,
+    nextExpiryAtMs,
   };
 }

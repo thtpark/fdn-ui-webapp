@@ -27,7 +27,7 @@ import {
 } from "@shared/navigation";
 import { parseEntityId, type EntityReference } from "@shared/entityReference";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
-import { api, connectEventSocket } from "../api/client";
+import { api, ApiError, connectEventSocket } from "../api/client";
 
 declare global {
   interface Window {
@@ -213,6 +213,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Resources & Proposals
   const [resources, setResources] = useState<Record<string, ResourceState>>({});
   const [proposals, setProposals] = useState<ProposalRecord[]>([]);
+  const connectionGenRef = useRef(0);
+  const resourceReqSeqRef = useRef<Record<string, number>>({});
 
   // Founder Chat
   const [chatProviders, setChatProviders] = useState<ChatProviderOption[]>([]);
@@ -283,9 +285,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loadResource = useCallback(async (q: ReadQuery): Promise<ResourceState> => {
     const key = queryKey(q);
+    const connGen = connectionGenRef.current;
+    const seq = (resourceReqSeqRef.current[key] ?? 0) + 1;
+    resourceReqSeqRef.current[key] = seq;
     setResources((prev) => ({
       ...prev,
-      [key]: { ...(prev[key] ?? EMPTY_RESOURCE), loading: true, failure: undefined },
+      [key]: {
+        ...(prev[key] ?? EMPTY_RESOURCE),
+        loading: true,
+        failure: undefined,
+        failureCode: undefined,
+      },
     }));
     try {
       const { response } = await api.query(q);
@@ -295,17 +305,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         value: response.data,
         warnings: response.warnings ?? [],
       };
+      if (connectionGenRef.current !== connGen || resourceReqSeqRef.current[key] !== seq) {
+        return next;
+      }
       setResources((prev) => ({ ...prev, [key]: next }));
       return next;
     } catch (err) {
       const failure = err instanceof Error ? err.message : String(err);
-      let nextState: ResourceState = { loading: false, failure, warnings: [] };
+      const failureCode = err instanceof ApiError ? err.code : undefined;
+      const fallbackState: ResourceState = {
+        loading: false,
+        failure,
+        failureCode,
+        warnings: [],
+      };
+      if (connectionGenRef.current !== connGen || resourceReqSeqRef.current[key] !== seq) {
+        return fallbackState;
+      }
+      let nextState: ResourceState = fallbackState;
       setResources((prev) => {
         nextState = {
           loading: false,
           value: prev[key]?.value,
           loadedAt: prev[key]?.loadedAt,
           failure,
+          failureCode,
           warnings: [],
         };
         return { ...prev, [key]: nextState };
@@ -420,6 +444,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setConnectionError(null);
       try {
         const res = await api.connect(opts);
+        connectionGenRef.current += 1;
+        resourceReqSeqRef.current = {};
         setSnapshot(res.snapshot);
         setResources({});
         setSection("tasks");
@@ -444,6 +470,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const disconnect = useCallback(async () => {
     if (writing) return;
     const res = await api.disconnect();
+    connectionGenRef.current += 1;
+    resourceReqSeqRef.current = {};
     setSnapshot(res.snapshot);
     setResources({});
     setProposals([]);
@@ -624,6 +652,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } else if (msg.type === "observation") {
           if (msg.event.type === "snapshot") {
             const { queryKey: qk, response } = msg.event;
+            resourceReqSeqRef.current[qk] = (resourceReqSeqRef.current[qk] ?? 0) + 1;
             setResources((prev) => ({
               ...prev,
               [qk]: {

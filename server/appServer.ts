@@ -445,9 +445,11 @@ export class FoundationLocalServer {
             ? 403
             : failure?.code === "conflict"
               ? 409
-              : failure?.code === "invalid"
-                ? 400
-                : 500;
+              : failure?.code === "prerequisite"
+                ? 412
+                : failure?.code === "invalid"
+                  ? 400
+                  : 500;
       sendJson(res, status, {
         ok: false,
         error: {

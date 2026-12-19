@@ -273,6 +273,7 @@ export interface ResourceState {
   loadedAt?: number;
   value?: JSONValue;
   failure?: string;
+  failureCode?: string;
   warnings: string[];
 }
 

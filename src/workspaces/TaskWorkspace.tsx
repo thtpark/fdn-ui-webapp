@@ -20,6 +20,7 @@ import { useApp } from "../state/AppContext";
 import { EntityTimestamp, formatRelative, JSONInspector, StateBadge } from "../components/Common";
 import { EntityLinkButton } from "../components/EntityLink";
 import { MarkdownContent } from "../components/MarkdownContent";
+import { RecurringScheduleCard } from "../components/RecurringScheduleCard";
 
 const BOARD_LANES: Array<{ id: string; label: string; statuses: string[] }> = [
   { id: "backlog", label: "Backlog", statuses: ["backlog", "backlogged", "draft"] },
@@ -170,12 +171,12 @@ export const TaskWorkspace: React.FC = () => {
         : [],
     [selectedTaskId, getResource],
   );
-  const recurrenceObj = selectedTaskId
-    ? asObject(getResource({ kind: "taskRecurrence", id: selectedTaskId }).value)
+  const recurrenceState = selectedTaskId
+    ? getResource({ kind: "taskRecurrence", id: selectedTaskId })
     : undefined;
-  const occurrences = selectedTaskId
-    ? extractItems(getResource({ kind: "taskOccurrences", id: selectedTaskId }).value)
-    : [];
+  const occurrencesState = selectedTaskId
+    ? getResource({ kind: "taskOccurrences", id: selectedTaskId })
+    : undefined;
 
   const combinedActivity = useMemo(() => {
     const items: Array<{ kind: "comment" | "worklog" | "run"; ts: number; data: JSONObject }> = [];
@@ -424,46 +425,13 @@ export const TaskWorkspace: React.FC = () => {
                 </div>
               )}
 
-              {asBool(recurrenceObj?.configured) && (
-                <div className="card">
-                  <div className="card-title">
-                    <span>Recurring schedule</span>
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      disabled={!manualAvailable}
-                      onClick={() => openEditor({ kind: "taskRecurrence", target: tid, revision: rev })}
-                    >
-                      Configure schedule
-                    </button>
-                  </div>
-                  <div className="row wrap small muted">
-                    <span>Cadence: <strong>{asString(recurrenceObj?.cadence)}</strong></span>
-                    <span>Local time: <strong>{asString(recurrenceObj?.local_time)} ({asString(recurrenceObj?.timezone)})</strong></span>
-                    <span>Generated: <strong>{asNumber(recurrenceObj?.generated_count) ?? 0}</strong></span>
-                  </div>
-                  {occurrences.length > 0 && (
-                    <table className="data-table" style={{ marginTop: 10 }}>
-                      <thead>
-                        <tr>
-                          <th>Period</th>
-                          <th>Status</th>
-                          <th>Lag</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {occurrences.map((occ) => (
-                          <tr key={asString(occ.id)}>
-                            <td className="mono">{asString(occ.period)}</td>
-                            <td><StateBadge text={asString(occ.status) ?? "scheduled"} /></td>
-                            <td className="small muted">{asNumber(occ.lag_seconds) ?? 0}s</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  )}
-                </div>
-              )}
+              <RecurringScheduleCard
+                task={selectedTask}
+                recurrenceState={recurrenceState}
+                occurrencesState={occurrencesState}
+                manualAvailable={manualAvailable}
+                onConfigure={() => openEditor({ kind: "taskRecurrence", target: tid, revision: rev })}
+              />
 
               {/* Activity Timeline */}
               <div className="card">

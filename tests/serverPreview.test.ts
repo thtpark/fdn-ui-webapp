@@ -85,4 +85,45 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(conflict.data.ok).toBe(false);
     expect(conflict.data.error.code).toBe("conflict");
   });
+
+  it("returns nested recurrence rules, total_generated, period_key, and scheduling_lag_seconds in preview mode", async () => {
+    const rec = await post<{
+      ok: boolean;
+      response: {
+        data: {
+          configured: boolean;
+          total_generated: number;
+          rule?: { cadence: string; timezone: string; hour: number; minute: number };
+        };
+      };
+    }>("/api/query", { kind: "taskRecurrence", id: PREVIEW_IDS.taskChecklist });
+    expect(rec.status).toBe(200);
+    expect(rec.data.response.data.configured).toBe(true);
+    expect(rec.data.response.data.total_generated).toBe(4);
+    expect(rec.data.response.data.rule?.cadence).toBe("weekly");
+    expect(rec.data.response.data.rule?.timezone).toBe("America/Los_Angeles");
+
+    const occ = await post<{
+      ok: boolean;
+      response: {
+        data: {
+          items: Array<{ period_key: string; scheduling_lag_seconds: number; status: string }>;
+        };
+      };
+    }>("/api/query", { kind: "taskOccurrences", id: PREVIEW_IDS.taskChecklist });
+    expect(occ.status).toBe(200);
+    expect(occ.data.response.data.items).toHaveLength(2);
+    expect(occ.data.response.data.items[0].period_key).toBe("weekly:2026-12-14");
+    expect(occ.data.response.data.items[0].scheduling_lag_seconds).toBe(12);
+    expect(occ.data.response.data.items[1].scheduling_lag_seconds).toBe(0);
+
+    const nonRec = await post<{
+      ok: boolean;
+      response: { data: { configured: boolean; rule?: unknown; total_generated: number } };
+    }>("/api/query", { kind: "taskRecurrence", id: PREVIEW_IDS.taskBrief });
+    expect(nonRec.status).toBe(200);
+    expect(nonRec.data.response.data.configured).toBe(false);
+    expect(nonRec.data.response.data.rule).toBeUndefined();
+    expect(nonRec.data.response.data.total_generated).toBe(0);
+  });
 });

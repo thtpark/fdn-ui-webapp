@@ -1,5 +1,10 @@
-import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
+import type { ConnectionSettings, JSONValue, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
 import { asArray, asBool, asNumber, asString } from "./types.js";
+import {
+  assistanceGrantPayloadToJSON,
+  validateAssistanceGrantBody,
+  validateAssistanceRevokeBody,
+} from "./assistanceGrant.js";
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
@@ -489,6 +494,11 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
   if (!spec) {
     throw new Error(`Unsupported mutation kind: ${mutation.kind}`);
   }
+  if (mutation.kind === "assistanceGrant") {
+    validateAssistanceGrantBody(body);
+  } else if (mutation.kind === "assistanceRevoke") {
+    validateAssistanceRevokeBody(body);
+  }
   const args = [...spec.prefix];
   if (spec.needsTarget) {
     args.push(assertEntityId(target, "target ID"));
@@ -498,6 +508,20 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
   }
   args.push("--input", "-");
   return { args, usesStdin: true };
+}
+
+export function normalizeMutationStdinBody(mutation: Mutation): JSONValue {
+  if (mutation.kind === "cliCommand") {
+    return mutation.body?.input ?? {};
+  }
+  const body = mutation.body ?? {};
+  if (mutation.kind === "assistanceGrant") {
+    return assistanceGrantPayloadToJSON(validateAssistanceGrantBody(body));
+  }
+  if (mutation.kind === "assistanceRevoke") {
+    return validateAssistanceRevokeBody(body);
+  }
+  return body;
 }
 
 export function buildGlobalArgs(

@@ -1,9 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
+import {
+  buildGlobalArgs,
+  buildMutationArguments,
+  buildReadArguments,
+  InvalidRequestError,
+  isPagedQuery,
+  isSubscribableQuery,
+  isSupportedReadQueryKind,
+  PAGED_QUERY_KINDS,
+  queryKey,
+  validateReadQuery,
+} from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
 import { checkWritePolicy } from "../shared/writePolicy";
-import type { AgentSnapshot } from "../shared/types";
+import { READ_QUERY_KINDS, type AgentSnapshot, type ReadQuery, type ReadQueryKind } from "../shared/types";
 
 describe("CLI commands, policies, and entity references", () => {
   it("builds exact read and mutation CLI arguments", () => {
@@ -198,5 +209,146 @@ describe("CLI commands, policies, and entity references", () => {
     expect(entities).toHaveLength(2);
     expect(entities[0].ref.kind).toBe("agent");
     expect(entities[1].ref.kind).toBe("task");
+  });
+
+  it("rejects missing, malformed, and unsupported read query kinds including repositories and products", () => {
+    const invalidCases: Array<{ input: unknown; messageMatch: RegExp }> = [
+      { input: null, messageMatch: /JSON object/i },
+      { input: [], messageMatch: /JSON object/i },
+      { input: "tasks", messageMatch: /JSON object/i },
+      { input: {}, messageMatch: /requires a 'kind'/i },
+      { input: { kind: null }, messageMatch: /requires a 'kind'/i },
+      { input: { kind: "" }, messageMatch: /non-empty string/i },
+      { input: { kind: "   " }, messageMatch: /non-empty string/i },
+      { input: { kind: 42 }, messageMatch: /non-empty string/i },
+      { input: { kind: "unknownKind" }, messageMatch: /Unsupported read query kind 'unknownKind'/i },
+      { input: { kind: "repositories" }, messageMatch: /Unsupported read query kind 'repositories'/i },
+      { input: { kind: "products" }, messageMatch: /Unsupported read query kind 'products'/i },
+      { input: { kind: "builds" }, messageMatch: /Unsupported read query kind 'builds'/i },
+      { input: { kind: "build", id: "build_1" }, messageMatch: /Unsupported read query kind 'build'/i },
+      { input: { kind: "releases" }, messageMatch: /Unsupported read query kind 'releases'/i },
+      { input: { kind: "toString" }, messageMatch: /Unsupported read query kind 'toString'/i },
+      { input: { kind: "constructor" }, messageMatch: /Unsupported read query kind 'constructor'/i },
+      { input: { kind: "task" }, messageMatch: /Choose a valid task ID/i },
+      { input: { kind: "task", id: 123 }, messageMatch: /must be a string/i },
+      { input: { kind: "task", id: "-bad" }, messageMatch: /cannot start with '-'/i },
+      { input: { kind: "tasks", limit: 0 }, messageMatch: /Page size must be 1-200/i },
+      { input: { kind: "tasks", limit: 201 }, messageMatch: /Page size must be 1-200/i },
+      { input: { kind: "tasks", limit: 1.5 }, messageMatch: /Page size must be 1-200/i },
+      { input: { kind: "tasks", limit: "50" }, messageMatch: /Page size must be 1-200/i },
+      { input: { kind: "tasks", archived: "yes" }, messageMatch: /must be a boolean/i },
+      { input: { kind: "note", scope: "invalid" }, messageMatch: /note scope/i },
+      { input: { kind: "note", scope: "company", id: "proj_1" }, messageMatch: /no target ID/i },
+      { input: { kind: "provider", id: "invalid" }, messageMatch: /supported provider/i },
+      { input: { kind: "fileChunk", id: "file_1", offset: -1 }, messageMatch: /file chunk offset/i },
+    ];
+
+    for (const { input, messageMatch } of invalidCases) {
+      let caughtValidate: unknown;
+      try {
+        validateReadQuery(input);
+      } catch (err) {
+        caughtValidate = err;
+      }
+      expect(caughtValidate).toBeInstanceOf(InvalidRequestError);
+      const err = caughtValidate as InvalidRequestError;
+      expect(err.code).toBe("invalid");
+      expect(err.retryable).toBe(false);
+      expect(err.message).toMatch(messageMatch);
+      expect(err.message).not.toMatch(/cannot read properties|typeerror|undefined/i);
+
+      expect(() => buildReadArguments(input as ReadQuery)).toThrow(InvalidRequestError);
+    }
+
+    expect(isSupportedReadQueryKind("tasks")).toBe(true);
+    expect(isSupportedReadQueryKind("repositories")).toBe(false);
+    expect(isSupportedReadQueryKind("products")).toBe(false);
+    expect(isSupportedReadQueryKind("toString")).toBe(false);
+    expect(isSubscribableQuery("tasks")).toBe(true);
+    expect(isSubscribableQuery("repositories" as ReadQueryKind)).toBe(false);
+    expect(isSubscribableQuery("products" as ReadQueryKind)).toBe(false);
+    expect(isPagedQuery("tasks")).toBe(true);
+    expect(isPagedQuery("repositories" as ReadQueryKind)).toBe(false);
+  });
+
+  it("validates and builds CLI arguments for every supported read query kind and all paginated reads", () => {
+    const sampleQueryForKind = (kind: ReadQueryKind): ReadQuery => {
+      switch (kind) {
+        case "usageQuery":
+          return { kind, start: "2026-12-01", end: "2026-12-31", id: "agent_1" };
+        case "note":
+        case "noteHistory":
+          return { kind, scope: "project", id: "project_1" };
+        case "provider":
+          return { kind, id: "codex" };
+        case "fileChunk":
+          return { kind, id: "file_1", offset: 0 };
+        case "announcementAudience":
+          return { kind, scope: "project", project: "project_1" };
+        case "tasks":
+          return { kind, project: "project_1", limit: 25, cursor: "cur_1" };
+        case "events":
+          return { kind, project: "project_1", limit: 25, cursor: "seq_10" };
+        case "inbox":
+        case "mentions":
+        case "files":
+        case "publications":
+        case "messageHistory":
+          return { kind, limit: 25, cursor: "cur_1" };
+        case "taskOccurrences":
+        case "discussion":
+        case "threadPage":
+        case "roomMessages":
+        case "publicationVersions":
+          return { kind, id: "entity_1", limit: 25, cursor: "cur_1" };
+        case "agent":
+        case "environment":
+        case "modelOptions":
+        case "usage":
+        case "project":
+        case "task":
+        case "taskRecurrence":
+        case "taskHistory":
+        case "runs":
+        case "run":
+        case "entry":
+        case "message":
+        case "thread":
+        case "messageDiagnostics":
+        case "room":
+        case "roomMessage":
+        case "knowledgeItem":
+        case "knowledgeHistory":
+        case "session":
+        case "grant":
+        case "diagnostics":
+        case "operation":
+        case "guide":
+        case "file":
+        case "publication":
+        case "publicationVersion":
+        case "additionStatus":
+        case "assistanceStatus":
+        case "sharing":
+        case "sharingSessions":
+        case "sharingStatus":
+          return { kind, id: "entity_1" };
+        default:
+          return { kind };
+      }
+    };
+
+    for (const kind of READ_QUERY_KINDS) {
+      const sample = sampleQueryForKind(kind);
+      const validated = validateReadQuery(sample);
+      expect(validated.kind).toBe(kind);
+      const args = buildReadArguments(validated);
+      expect(args.length).toBeGreaterThan(0);
+      if (PAGED_QUERY_KINDS.has(kind)) {
+        expect(args).toContain("--limit");
+        expect(args).toContain("25");
+        expect(args).toContain(kind === "events" ? "--since" : "--cursor");
+      }
+    }
   });
 });

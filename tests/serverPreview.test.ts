@@ -85,4 +85,40 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(conflict.data.ok).toBe(false);
     expect(conflict.data.error.code).toBe("conflict");
   });
+
+  it("resolves publicationVersion, project_adhoc, and scoped notes in preview mode", async () => {
+    const pubVer = await post<{
+      ok: boolean;
+      response: { data: { id: string; publication_id: string; publication: { title: string } } };
+    }>("/api/query", { kind: "publicationVersion", id: PREVIEW_IDS.pubVer1 });
+    expect(pubVer.status).toBe(200);
+    expect(pubVer.data.ok).toBe(true);
+    expect(pubVer.data.response.data.id).toBe(PREVIEW_IDS.pubVer1);
+    expect(pubVer.data.response.data.publication_id).toBe(PREVIEW_IDS.pub1);
+    expect(pubVer.data.response.data.publication.title).toBe("Fieldwork Onboarding Diary");
+
+    const missingPubVer = await post<{ ok: boolean; error: { code: string } }>("/api/query", {
+      kind: "publicationVersion",
+      id: "publication_version_ffffffffffffffffffffffffffffffff",
+    });
+    expect(missingPubVer.data.ok).toBe(false);
+    expect(missingPubVer.data.error.code).toBe("not-found");
+
+    const adhoc = await post<{ ok: boolean; response: { data: { id: string; name: string } } }>(
+      "/api/query",
+      { kind: "project", id: PREVIEW_IDS.adhocProject },
+    );
+    expect(adhoc.status).toBe(200);
+    expect(adhoc.data.response.data.id).toBe("project_adhoc");
+    expect(adhoc.data.response.data.name).toBe("Adhoc");
+
+    const adhocNote = await post<{
+      ok: boolean;
+      response: { data: { id: string; scope: string; target_id: string } };
+    }>("/api/query", { kind: "note", scope: "project", id: PREVIEW_IDS.adhocProject });
+    expect(adhocNote.status).toBe(200);
+    expect(adhocNote.data.response.data.id).toBe("note_project_adhoc");
+    expect(adhocNote.data.response.data.scope).toBe("project");
+    expect(adhocNote.data.response.data.target_id).toBe("project_adhoc");
+  });
 });

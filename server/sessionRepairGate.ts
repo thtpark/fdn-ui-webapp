@@ -8,7 +8,7 @@ import type { AgentCLIAdapter } from "./cliClient.js";
 
 export type SessionRepairGateResult =
   | { ok: true; sanitizedMutation: Mutation }
-  | { ok: false; code: "invalid" | "prerequisite"; message: string };
+  | { ok: false; code: "invalid" | "prerequisite"; reason: string; message: string };
 
 const NO_CLEANUP_SUFFIX = "No repair request was sent and no fence cleanup occurred.";
 
@@ -22,16 +22,19 @@ export async function verifySessionRepairBeforeMutate(
     return {
       ok: false,
       code: "invalid",
+      reason: payload.reason,
       message: `${payload.reason} ${NO_CLEANUP_SUFFIX}`,
     };
   }
 
   const inspectionID = mutation.inspectionID;
   if (!isValidOperationId(inspectionID)) {
+    const reason = "Session repair requires a fresh matching diagnostic inspection ID.";
     return {
       ok: false,
       code: "prerequisite",
-      message: `Session repair requires a fresh matching diagnostic inspection ID. ${NO_CLEANUP_SUFFIX}`,
+      reason,
+      message: `${reason} ${NO_CLEANUP_SUFFIX}`,
     };
   }
 
@@ -42,10 +45,12 @@ export async function verifySessionRepairBeforeMutate(
   } catch (err) {
     const detail =
       (err as Partial<CLIFailure>)?.message ?? (err instanceof Error ? err.message : String(err));
+    const reason = `Could not verify fresh diagnostic inspection '${inspectionID}': ${detail}`;
     return {
       ok: false,
       code: "prerequisite",
-      message: `Could not verify fresh diagnostic inspection '${inspectionID}': ${detail} ${NO_CLEANUP_SUFFIX}`,
+      reason,
+      message: `${reason} ${NO_CLEANUP_SUFFIX}`,
     };
   }
 
@@ -60,6 +65,7 @@ export async function verifySessionRepairBeforeMutate(
     return {
       ok: false,
       code: check.code,
+      reason: check.reason,
       message: `${check.reason} ${NO_CLEANUP_SUFFIX}`,
     };
   }

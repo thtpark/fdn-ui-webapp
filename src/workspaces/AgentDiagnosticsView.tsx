@@ -6,6 +6,7 @@ import {
   describeRepairDispatchFailure,
   describeRepairOperationOutcome,
   evaluateFenceRepairEvidence,
+  evaluateFenceRepairReconciliation,
   isValidOperationId,
   type EligibleFenceRepairEvidence,
 } from "@shared/fenceRepair";
@@ -77,6 +78,9 @@ export const AgentDiagnosticsView: React.FC = () => {
   >({});
   const [uncertainRepairByTarget, setUncertainRepairByTarget] = useState<
     Record<string, UncertainRepairState | null>
+  >({});
+  const [reconcileNoticeByTarget, setReconcileNoticeByTarget] = useState<
+    Record<string, string | null>
   >({});
   const [lookupInputByTarget, setLookupInputByTarget] = useState<Record<string, string>>({});
   const [refreshBusyByTarget, setRefreshBusyByTarget] = useState<Record<string, boolean>>({});
@@ -157,8 +161,41 @@ export const AgentDiagnosticsView: React.FC = () => {
     return best;
   }, [proposals, diagnosticsAgentId]);
 
+  const uncertainRepairFromProposals = useMemo(() => {
+    if (!diagnosticsAgentId) return undefined;
+    let latest: (typeof proposals)[number] | undefined;
+    for (const p of proposals) {
+      if (
+        (p.state !== "uncertain" && p.state !== "sending") ||
+        p.mutation.kind !== "sessionRepair" ||
+        p.mutation.target !== diagnosticsAgentId
+      ) {
+        continue;
+      }
+      if (!latest || p.updatedAt >= latest.updatedAt) {
+        latest = p;
+      }
+    }
+    if (!latest) return undefined;
+    const failure = describeRepairDispatchFailure({
+      error: latest.failure?.message,
+      errorCode: latest.failure?.code,
+      uncertain: true,
+      proposalState: latest.state,
+      operationId: latest.id,
+    });
+    return {
+      operationId: latest.id,
+      inspectionId: latest.mutation.inspectionID,
+      mutation: latest.mutation,
+      message: failure.message,
+    } satisfies UncertainRepairState;
+  }, [proposals, diagnosticsAgentId]);
+
   const activeDiagnosticOpId = diagnosticsAgentId
-    ? diagnosticOpIdByTarget[diagnosticsAgentId] ?? latestDiagnosticFromProposals
+    ? diagnosticOpIdByTarget[diagnosticsAgentId] ??
+      latestDiagnosticFromProposals ??
+      uncertainRepairFromProposals?.inspectionId
     : undefined;
   const activeRepairOpId = diagnosticsAgentId
     ? repairOpIdByTarget[diagnosticsAgentId] ?? latestRepairFromProposals?.id
@@ -271,37 +308,6 @@ export const AgentDiagnosticsView: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [hasActiveExpiryWindow]);
 
-  const uncertainRepairFromProposals = useMemo(() => {
-    if (!diagnosticsAgentId) return undefined;
-    let latest: (typeof proposals)[number] | undefined;
-    for (const p of proposals) {
-      if (
-        (p.state !== "uncertain" && p.state !== "sending") ||
-        p.mutation.kind !== "sessionRepair" ||
-        p.mutation.target !== diagnosticsAgentId
-      ) {
-        continue;
-      }
-      if (!latest || p.updatedAt >= latest.updatedAt) {
-        latest = p;
-      }
-    }
-    if (!latest) return undefined;
-    const failure = describeRepairDispatchFailure({
-      error: latest.failure?.message,
-      errorCode: latest.failure?.code,
-      uncertain: true,
-      proposalState: latest.state,
-      operationId: latest.id,
-    });
-    return {
-      operationId: latest.id,
-      inspectionId: latest.mutation.inspectionID,
-      mutation: latest.mutation,
-      message: failure.message,
-    } satisfies UncertainRepairState;
-  }, [proposals, diagnosticsAgentId]);
-
   const localUncertainRepair = diagnosticsAgentId
     ? uncertainRepairByTarget[diagnosticsAgentId] ?? null
     : null;
@@ -319,6 +325,24 @@ export const AgentDiagnosticsView: React.FC = () => {
       (localUncertainResolvedInProposals ? null : localUncertainRepair)
     : null;
 
+  const reconcileCheck = useMemo(() => {
+    if (!activeUncertainRepair) return null;
+    return evaluateFenceRepairReconciliation({
+      pendingMutation: activeUncertainRepair.mutation,
+      evaluation,
+    });
+  }, [activeUncertainRepair, evaluation]);
+
+  const activeReconcileNotice = diagnosticsAgentId
+    ? reconcileNoticeByTarget[diagnosticsAgentId] ?? null
+    : null;
+
+  const reconcileGateReason = activeUncertainRepair?.operationId
+    ? reconcileCheck && !reconcileCheck.ok
+      ? `Reconciliation redispatch requires fresh matching diagnostics: ${reconcileCheck.reason} Original operation ${activeUncertainRepair.operationId} remains uncertain. Request a fresh inspection to verify current state.`
+      : activeReconcileNotice
+    : activeReconcileNotice;
+
   const repairInFlight =
     repairOutcome !== null &&
     repairOutcome.targetId === diagnosticsAgentId &&
@@ -333,7 +357,7 @@ export const AgentDiagnosticsView: React.FC = () => {
     !writing;
 
   const repairBlockedReason = activeUncertainRepair
-    ? `Previous fence repair dispatch${activeUncertainRepair.operationId ? ` (${activeUncertainRepair.operationId})` : ""} has an uncertain outcome; reconcile the preserved proposal or check fresh diagnostics before starting another repair.`
+    ? `Previous fence repair dispatch${activeUncertainRepair.operationId ? ` (${activeUncertainRepair.operationId})` : ""} has an uncertain outcome; reconcile the preserved proposal with fresh matching diagnostics before starting another repair.`
     : repairInFlight
       ? `Repair operation ${repairOutcome?.operationId ?? ""} is currently ${repairOutcome?.state ?? "pending"}; wait for its outcome before starting another repair.`
       : evaluation.eligible
@@ -374,6 +398,7 @@ export const AgentDiagnosticsView: React.FC = () => {
     if (!target || !isFounder || !snapshot.connected || refreshBusyByTarget[target]) return;
     setRefreshBusyByTarget((prev) => ({ ...prev, [target]: true }));
     setControlErrorByTarget((prev) => ({ ...prev, [target]: null }));
+    setReconcileNoticeByTarget((prev) => ({ ...prev, [target]: null }));
     setNotice(null);
     try {
       const res = await executeMutation(
@@ -434,6 +459,7 @@ export const AgentDiagnosticsView: React.FC = () => {
       return;
     }
     setControlErrorByTarget((prev) => ({ ...prev, [target]: null }));
+    setReconcileNoticeByTarget((prev) => ({ ...prev, [target]: null }));
     setNotice(null);
     setDiagnosticOpIdByTarget((prev) => ({ ...prev, [target]: candidate }));
     observeOperationId(candidate);
@@ -459,33 +485,52 @@ export const AgentDiagnosticsView: React.FC = () => {
       await refreshProposals();
       return;
     }
+
+    const nowMs = Date.now();
+    setClockMs(nowMs);
+    const liveEval = evaluateFenceRepairEvidence({
+      targetAgentId: target,
+      actorId: snapshot.actor?.id,
+      diagnosticOperation: diagOpState?.value,
+      fetchedAtMs: diagOpState?.loadedAt,
+      nowMs,
+      passiveDiagnostics: state.value,
+      supersededOperationIds,
+    });
+    const liveReconcile = evaluateFenceRepairReconciliation({
+      pendingMutation: pending.mutation,
+      evaluation: liveEval,
+    });
+    if (!liveReconcile.ok) {
+      setNotice(null);
+      setReconcileNoticeByTarget((prev) => ({
+        ...prev,
+        [target]: `Reconciliation redispatch blocked: ${liveReconcile.reason} No new repair request was sent; original operation ${pending.operationId} remains uncertain.`,
+      }));
+      return;
+    }
+
     setControlErrorByTarget((prev) => ({ ...prev, [target]: null }));
+    setReconcileNoticeByTarget((prev) => ({ ...prev, [target]: null }));
     setNotice(null);
-    const res = await executeMutation(pending.mutation, {
+    const res = await executeMutation(liveReconcile.mutationToDispatch, {
       operationId: pending.operationId,
       refreshQueries: [{ kind: "diagnostics", id: target }],
     });
     if (!res.ok) {
       setNotice(null);
-      const failure = describeRepairDispatchFailure({
-        error: res.error,
-        errorCode: res.errorCode,
-        uncertain: res.uncertain,
-        proposalState: res.proposalState,
-        operationId: res.operationId ?? pending.operationId,
-      });
-      if (failure.outcome === "uncertain") {
-        setUncertainRepairByTarget((prev) => ({
-          ...prev,
-          [target]: {
-            operationId: failure.operationId ?? pending.operationId,
-            inspectionId: pending.inspectionId,
-            mutation: pending.mutation,
-            message: failure.message,
-          },
-        }));
-      } else {
+      // Only a confirmed Foundation rejection resolves the uncertain state; stale/missing
+      // diagnostics or repeat transport/timeout errors preserve the original op ID and state.
+      if (res.proposalState === "rejected") {
+        const failure = describeRepairDispatchFailure({
+          error: res.error,
+          errorCode: res.errorCode,
+          uncertain: false,
+          proposalState: res.proposalState,
+          operationId: res.operationId ?? pending.operationId,
+        });
         setUncertainRepairByTarget((prev) => ({ ...prev, [target]: null }));
+        setReconcileNoticeByTarget((prev) => ({ ...prev, [target]: null }));
         setControlErrorByTarget((prev) => ({
           ...prev,
           [target]: {
@@ -493,6 +538,39 @@ export const AgentDiagnosticsView: React.FC = () => {
             message: failure.message,
             outcome: "rejected",
             operationId: failure.operationId,
+          },
+        }));
+        return;
+      }
+
+      if (diagOpQuery) {
+        void loadResource(diagOpQuery);
+      }
+      const preservedOpId = res.operationId ?? pending.operationId;
+      const isFreshnessGateBlock =
+        res.errorCode === "prerequisite" ||
+        res.errorCode === "invalid" ||
+        res.errorCode === "conflict";
+      if (isFreshnessGateBlock && res.error) {
+        setReconcileNoticeByTarget((prev) => ({
+          ...prev,
+          [target]: res.error!,
+        }));
+      } else {
+        const failure = describeRepairDispatchFailure({
+          error: res.error,
+          errorCode: res.errorCode,
+          uncertain: true,
+          proposalState: res.proposalState ?? "uncertain",
+          operationId: preservedOpId,
+        });
+        setUncertainRepairByTarget((prev) => ({
+          ...prev,
+          [target]: {
+            operationId: preservedOpId,
+            inspectionId: pending.inspectionId,
+            mutation: pending.mutation,
+            message: failure.message,
           },
         }));
       }
@@ -503,12 +581,14 @@ export const AgentDiagnosticsView: React.FC = () => {
     const repairOpId = asString(repairObj?.id);
     setNotice(null);
     setUncertainRepairByTarget((prev) => ({ ...prev, [target]: null }));
+    setReconcileNoticeByTarget((prev) => ({ ...prev, [target]: null }));
     setControlErrorByTarget((prev) => ({ ...prev, [target]: null }));
     if (isValidOperationId(repairOpId)) {
       setRepairOpIdByTarget((prev) => ({ ...prev, [target]: repairOpId }));
-      if (pending.inspectionId) {
-        setRepairInspectionLink((prev) => ({ ...prev, [repairOpId]: pending.inspectionId! }));
-      }
+      setRepairInspectionLink((prev) => ({
+        ...prev,
+        [repairOpId]: liveReconcile.evidence.operationId,
+      }));
       observeOperationId(repairOpId);
       void loadResource({ kind: "operation", id: repairOpId });
     }
@@ -516,6 +596,7 @@ export const AgentDiagnosticsView: React.FC = () => {
 
   const handleReloadAll = () => {
     if (!diagnosticsAgentId || !snapshot.connected) return;
+    setReconcileNoticeByTarget((prev) => ({ ...prev, [diagnosticsAgentId]: null }));
     void loadResource(query);
     if (diagOpQuery) void loadResource(diagOpQuery);
     if (repairOpQuery) void loadResource(repairOpQuery);
@@ -807,7 +888,16 @@ export const AgentDiagnosticsView: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={writing}
+                disabled={
+                  writing || Boolean(activeUncertainRepair.operationId && !reconcileCheck?.ok)
+                }
+                title={
+                  activeUncertainRepair.operationId
+                    ? reconcileCheck?.ok
+                      ? `Reconcile exact operation ${activeUncertainRepair.operationId} using fresh diagnostic ${reconcileCheck.evidence.operationId}`
+                      : reconcileGateReason ?? "Fresh matching diagnostics required before redispatching"
+                    : "Refresh retained proposals"
+                }
                 onClick={() => void handleReconcileUncertainRepair()}
               >
                 <RefreshCw size={12} />{" "}
@@ -816,6 +906,11 @@ export const AgentDiagnosticsView: React.FC = () => {
             )}
           </div>
           <div className="small">{activeUncertainRepair.message}</div>
+          {reconcileGateReason && (
+            <div className="small muted" data-testid="repair-reconcile-gate-reason">
+              {reconcileGateReason}
+            </div>
+          )}
         </div>
       )}
 
@@ -951,6 +1046,10 @@ export const AgentDiagnosticsView: React.FC = () => {
                   className="btn btn-sm"
                   disabled={!snapshot.connected || diagOpState?.loading}
                   onClick={() => {
+                    setReconcileNoticeByTarget((prev) => ({
+                      ...prev,
+                      [diagnosticsAgentId]: null,
+                    }));
                     void loadResource(diagOpQuery);
                     setClockMs(Date.now());
                   }}

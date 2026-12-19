@@ -697,6 +697,82 @@ export function validateSessionRepairAgainstDiagnostics(params: {
   };
 }
 
+export function matchesExactSessionRepairRequest(existing: Mutation, candidate: Mutation): boolean {
+  const existingPayload = validateSessionRepairPayload(existing);
+  const candidatePayload = validateSessionRepairPayload(candidate);
+  if (!existingPayload.ok || !candidatePayload.ok) {
+    return false;
+  }
+  return (
+    existingPayload.target === candidatePayload.target &&
+    existingPayload.body.session_id === candidatePayload.body.session_id &&
+    existingPayload.body.expected_fence === candidatePayload.body.expected_fence &&
+    existingPayload.body.reason === candidatePayload.body.reason
+  );
+}
+
+export type FenceRepairReconciliationCheck =
+  | { ok: true; evidence: EligibleFenceRepairEvidence; mutationToDispatch: Mutation }
+  | { ok: false; code: FenceRepairIneligibleCode | "invalid" | "mismatched"; reason: string };
+
+export function evaluateFenceRepairReconciliation(params: {
+  pendingMutation: Mutation;
+  evaluation: FenceRepairEvaluation;
+}): FenceRepairReconciliationCheck {
+  const payload = validateSessionRepairPayload(params.pendingMutation);
+  if (!payload.ok) {
+    return { ok: false, code: "invalid", reason: payload.reason };
+  }
+
+  if (!params.evaluation.eligible) {
+    return {
+      ok: false,
+      code: params.evaluation.code,
+      reason: params.evaluation.reason,
+    };
+  }
+
+  const { evidence } = params.evaluation;
+  if (evidence.targetId !== payload.target) {
+    return {
+      ok: false,
+      code: "mismatched",
+      reason: `Fresh diagnostic result ${evidence.operationId} belongs to target '${evidence.targetId}', not preserved repair target '${payload.target}'.`,
+    };
+  }
+
+  if (evidence.sessionId !== payload.body.session_id) {
+    return {
+      ok: false,
+      code: "mismatched",
+      reason: `Fresh diagnostic session '${evidence.sessionId}' does not match preserved repair session '${payload.body.session_id}'.`,
+    };
+  }
+
+  if (evidence.expectedFence !== payload.body.expected_fence) {
+    return {
+      ok: false,
+      code: "mismatched",
+      reason: "Fresh diagnostic expected_fence does not match the preserved repair fence fingerprint.",
+    };
+  }
+
+  return {
+    ok: true,
+    evidence,
+    mutationToDispatch: {
+      ...params.pendingMutation,
+      target: payload.target,
+      inspectionID: evidence.operationId,
+      body: {
+        session_id: payload.body.session_id,
+        expected_fence: payload.body.expected_fence,
+        reason: payload.body.reason,
+      },
+    },
+  };
+}
+
 export interface RepairOutcomePresentation {
   operationId: string;
   targetId?: string;

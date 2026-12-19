@@ -4,6 +4,8 @@ import {
   describeRepairDispatchFailure,
   describeRepairOperationOutcome,
   evaluateFenceRepairEvidence,
+  evaluateFenceRepairReconciliation,
+  matchesExactSessionRepairRequest,
   validateSessionRepairAgainstDiagnostics,
   validateSessionRepairPayload,
 } from "../shared/fenceRepair";
@@ -682,6 +684,142 @@ describe("fenceRepair validation & fresh-diagnostic binding", () => {
       expect(res.outcome).toBe("rejected");
       expect(res.message).toMatch(/Fence repair rejected/i);
       expect(res.message).toMatch(/No session fence cleanup or clearance occurred/i);
+    }
+  });
+
+  it("gates reconciliation on fresh matching diagnostics while preserving exact repair payload", () => {
+    const baseNow = 1797600000;
+    const pendingMutation = {
+      kind: "sessionRepair" as const,
+      target: TARGET_A,
+      inspectionID: DIAG_OP_ID,
+      body: {
+        session_id: SESSION_CLOSED,
+        expected_fence: FENCE_SHA,
+        reason: "Recover closed inert session",
+      },
+    };
+
+    // Exact request matching allows a fresh replacement inspectionID while rejecting payload drift
+    expect(
+      matchesExactSessionRepairRequest(pendingMutation, {
+        ...pendingMutation,
+        inspectionID: "agent_operation_22222222222222222222222222222222",
+      }),
+    ).toBe(true);
+    expect(
+      matchesExactSessionRepairRequest(pendingMutation, {
+        ...pendingMutation,
+        body: { ...pendingMutation.body, reason: "Different reason" },
+      }),
+    ).toBe(false);
+    expect(
+      matchesExactSessionRepairRequest(pendingMutation, {
+        ...pendingMutation,
+        target: TARGET_B,
+      }),
+    ).toBe(false);
+
+    // Expired diagnostic blocks reconciliation
+    const expiredEval = evaluateFenceRepairEvidence({
+      targetAgentId: TARGET_A,
+      actorId: FOUNDER_ID,
+      diagnosticOperation: makeRefreshedDiagnostic({
+        op: { state: "expired", server_observed_at: baseNow + 901 },
+      }),
+      fetchedAtMs: (baseNow + 901) * 1000,
+      nowMs: (baseNow + 901) * 1000,
+    });
+    const expiredRec = evaluateFenceRepairReconciliation({
+      pendingMutation,
+      evaluation: expiredEval,
+    });
+    expect(expiredRec.ok).toBe(false);
+    if (!expiredRec.ok) {
+      expect(expiredRec.code).toBe("stale");
+    }
+
+    // Missing server_observed_at blocks reconciliation
+    const missingClockOp = makeRefreshedDiagnostic();
+    delete missingClockOp.server_observed_at;
+    const missingClockEval = evaluateFenceRepairEvidence({
+      targetAgentId: TARGET_A,
+      actorId: FOUNDER_ID,
+      diagnosticOperation: missingClockOp,
+    });
+    expect(
+      evaluateFenceRepairReconciliation({
+        pendingMutation,
+        evaluation: missingClockEval,
+      }),
+    ).toMatchObject({ ok: false, code: "invalid" });
+
+    // No-fence fresh inspection blocks reconciliation
+    const noFenceEval = evaluateFenceRepairEvidence({
+      targetAgentId: TARGET_A,
+      actorId: FOUNDER_ID,
+      diagnosticOperation: makeRefreshedDiagnostic({
+        op: { id: "agent_operation_33333333333333333333333333333333" },
+        fence: null,
+      }),
+      fetchedAtMs: (baseNow + 10) * 1000,
+      nowMs: (baseNow + 10) * 1000,
+    });
+    expect(
+      evaluateFenceRepairReconciliation({
+        pendingMutation,
+        evaluation: noFenceEval,
+      }),
+    ).toMatchObject({ ok: false, code: "no-fence" });
+
+    // Fresh inspection with changed fence fingerprint blocks reconciliation
+    const changedFenceEval = evaluateFenceRepairEvidence({
+      targetAgentId: TARGET_A,
+      actorId: FOUNDER_ID,
+      diagnosticOperation: makeRefreshedDiagnostic({
+        op: { id: "agent_operation_44444444444444444444444444444444" },
+        fence: {
+          fingerprint: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+        },
+      }),
+      fetchedAtMs: (baseNow + 10) * 1000,
+      nowMs: (baseNow + 10) * 1000,
+    });
+    expect(
+      evaluateFenceRepairReconciliation({
+        pendingMutation,
+        evaluation: changedFenceEval,
+      }),
+    ).toMatchObject({ ok: false, code: "mismatched" });
+
+    // Fresh matching replacement diagnostic re-enables reconciliation with the exact same payload
+    const replacementDiagId = "agent_operation_55555555555555555555555555555555";
+    const freshReplacementEval = evaluateFenceRepairEvidence({
+      targetAgentId: TARGET_A,
+      actorId: FOUNDER_ID,
+      diagnosticOperation: makeRefreshedDiagnostic({
+        op: { id: replacementDiagId },
+      }),
+      fetchedAtMs: (baseNow + 10) * 1000,
+      nowMs: (baseNow + 10) * 1000,
+    });
+    const okRec = evaluateFenceRepairReconciliation({
+      pendingMutation,
+      evaluation: freshReplacementEval,
+    });
+    expect(okRec.ok).toBe(true);
+    if (okRec.ok) {
+      expect(okRec.evidence.operationId).toBe(replacementDiagId);
+      expect(okRec.mutationToDispatch).toEqual({
+        kind: "sessionRepair",
+        target: TARGET_A,
+        inspectionID: replacementDiagId,
+        body: {
+          session_id: SESSION_CLOSED,
+          expected_fence: FENCE_SHA,
+          reason: "Recover closed inert session",
+        },
+      });
     }
   });
 });

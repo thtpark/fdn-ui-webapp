@@ -19,7 +19,10 @@ import type {
 } from "../shared/types.js";
 import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "../shared/types.js";
 import { checkWritePolicy } from "../shared/writePolicy.js";
-import { validateSessionRepairPayload } from "../shared/fenceRepair.js";
+import {
+  matchesExactSessionRepairRequest,
+  validateSessionRepairPayload,
+} from "../shared/fenceRepair.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
 import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "./cliClient.js";
@@ -572,9 +575,43 @@ export class FoundationLocalServer {
       }
 
       let mutationToSend = body.mutation;
+      const existingProposal = body.operationId
+        ? this.store.listProposals(this.binding).find((p) => p.id === body.operationId)
+        : undefined;
+      const isExistingUncertainRepair = Boolean(
+        existingProposal &&
+          (existingProposal.state === "uncertain" || existingProposal.state === "sending") &&
+          existingProposal.mutation.kind === "sessionRepair",
+      );
+
+      if (isExistingUncertainRepair && existingProposal && body.mutation.kind !== "sessionRepair") {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "conflict",
+            message: `Operation ID '${existingProposal.id}' belongs to an uncertain session repair proposal and cannot be reused for '${body.mutation.kind}'. Original operation '${existingProposal.id}' remains uncertain.`,
+            retryable: false,
+          },
+          proposal: existingProposal,
+          snapshot: this.getConnectionSnapshot(),
+        });
+      }
+
       if (body.mutation.kind === "sessionRepair") {
         const payloadCheck = validateSessionRepairPayload(body.mutation);
         if (!payloadCheck.ok) {
+          if (isExistingUncertainRepair && existingProposal) {
+            return sendJson(res, 400, {
+              ok: false,
+              error: {
+                code: "invalid",
+                message: `Reconciliation redispatch blocked: ${payloadCheck.reason} No new repair request was sent; original operation '${existingProposal.id}' remains uncertain.`,
+                retryable: false,
+              },
+              proposal: existingProposal,
+              snapshot: this.getConnectionSnapshot(),
+            });
+          }
           return sendJson(res, 400, {
             ok: false,
             error: {
@@ -593,37 +630,54 @@ export class FoundationLocalServer {
             reason: payloadCheck.body.reason,
           },
         };
-        const existingProposal = body.operationId
-          ? this.store.listProposals(this.binding).find((p) => p.id === body.operationId)
-          : undefined;
-        const isExactUncertainReplay = Boolean(
+        if (
+          isExistingUncertainRepair &&
           existingProposal &&
-            (existingProposal.state === "uncertain" || existingProposal.state === "sending") &&
-            existingProposal.mutation.kind === "sessionRepair" &&
-            existingProposal.mutation.target === canonicalCandidate.target &&
-            existingProposal.mutation.inspectionID === canonicalCandidate.inspectionID &&
-            JSON.stringify(existingProposal.mutation.body) === JSON.stringify(canonicalCandidate.body),
+          !matchesExactSessionRepairRequest(existingProposal.mutation, canonicalCandidate)
+        ) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: {
+              code: "conflict",
+              message: `Cannot reconcile uncertain operation '${existingProposal.id}' with a different repair target, session_id, expected_fence, or reason. No new repair request was sent; original operation '${existingProposal.id}' remains uncertain.`,
+              retryable: false,
+            },
+            proposal: existingProposal,
+            snapshot: this.getConnectionSnapshot(),
+          });
+        }
+
+        // Always require fresh matching diagnostics before dispatching or redispatching repair.
+        // If an earlier uncertain attempt never reached Foundation, redispatching on expired or
+        // mismatched diagnostics would initiate a new repair from stale evidence.
+        const gate = await verifySessionRepairBeforeMutate(
+          this.cli,
+          this.actor,
+          canonicalCandidate,
         );
-        if (isExactUncertainReplay) {
-          mutationToSend = canonicalCandidate;
-        } else {
-          const gate = await verifySessionRepairBeforeMutate(
-            this.cli,
-            this.actor,
-            canonicalCandidate,
-          );
-          if (!gate.ok) {
+        if (!gate.ok) {
+          if (isExistingUncertainRepair && existingProposal) {
             return sendJson(res, 400, {
               ok: false,
               error: {
                 code: gate.code,
-                message: gate.message,
+                message: `Reconciliation redispatch blocked: ${gate.reason} No new repair request was sent; original operation '${existingProposal.id}' remains uncertain. Request a fresh matching diagnostic inspection before reconciling.`,
                 retryable: false,
               },
+              proposal: existingProposal,
+              snapshot: this.getConnectionSnapshot(),
             });
           }
-          mutationToSend = gate.sanitizedMutation;
+          return sendJson(res, 400, {
+            ok: false,
+            error: {
+              code: gate.code,
+              message: gate.message,
+              retryable: false,
+            },
+          });
         }
+        mutationToSend = gate.sanitizedMutation;
       }
 
       const opId = body.operationId || `ui_${crypto.randomUUID()}`;
@@ -634,7 +688,7 @@ export class FoundationLocalServer {
         settings: this.settings,
         mutation: mutationToSend,
         draftKey: body.draftKey,
-        createdAt: now,
+        createdAt: existingProposal?.createdAt ?? now,
         updatedAt: now,
         state: "sending",
         warnings: [],

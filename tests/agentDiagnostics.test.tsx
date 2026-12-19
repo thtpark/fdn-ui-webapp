@@ -819,4 +819,283 @@ describe("AgentDiagnosticsView fence repair binding", () => {
     });
     expect(screen.getByRole("button", { name: /Recover fence/i })).toBeDisabled();
   });
+
+  it("blocks reconciliation after diagnostics expire on timeout-before-acceptance, preserves uncertain op ID, and re-enables only after fresh matching diagnostics", async () => {
+    const preservedOpId = "ui_timeout_before_accept_01";
+    let diagRefreshCount = 0;
+    let repairAttempts = 0;
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const harness = setupMockApi({
+      onDiagnosticRefresh: (target) => {
+        diagRefreshCount += 1;
+        if (diagRefreshCount === 1) {
+          return makeDiagOperation({
+            id: "agent_operation_diag_initial_01",
+            targetId: target,
+            state: "refreshed",
+            nowSec,
+          });
+        }
+        if (diagRefreshCount === 2) {
+          // Fresh inspection shows no fence — must keep reconcile disabled
+          return makeDiagOperation({
+            id: "agent_operation_diag_nofence_02",
+            targetId: target,
+            state: "refreshed",
+            nowSec: nowSec + 5,
+            fence: null,
+          });
+        }
+        // Fresh inspection confirms the exact same closed-session fence
+        return makeDiagOperation({
+          id: "agent_operation_diag_rematch_03",
+          targetId: target,
+          state: "refreshed",
+          nowSec: nowSec + 10,
+        });
+      },
+      onSessionRepair: (mutation, operationId) => {
+        repairAttempts += 1;
+        if (repairAttempts === 1) {
+          // Simulate timeout before acceptance on Foundation
+          const proposal: ProposalRecord = {
+            id: preservedOpId,
+            binding: makeSnapshot(true).binding,
+            settings: makeSnapshot(true).settings,
+            mutation,
+            createdAt: nowSec,
+            updatedAt: nowSec,
+            state: "uncertain",
+            failure: {
+              code: "unavailable",
+              message: "CLI command timed out before acceptance. Preserve proposal for reconciliation.",
+              retryable: true,
+            },
+            warnings: [],
+          };
+          return {
+            ok: false,
+            status: 400,
+            code: "unavailable",
+            message: "CLI command timed out before acceptance. Preserve proposal for reconciliation.",
+            retryable: true,
+            proposal,
+          };
+        }
+        expect(operationId).toBe(preservedOpId);
+        expect(mutation.inspectionID).toBe("agent_operation_diag_rematch_03");
+        return {
+          ok: true,
+          operationId: preservedOpId,
+          data: {
+            version: 1,
+            id: "agent_operation_repair_after_fresh_recheck",
+            revision: 3,
+            kind: "session-recovery",
+            requester_id: FOUNDER_ID,
+            target_id: mutation.target ?? WORKER_A,
+            state: "recovered",
+            session_id: String(mutation.body?.session_id ?? ""),
+            expected_fence: String(mutation.body?.expected_fence ?? ""),
+            reason: String(mutation.body?.reason ?? ""),
+            created_at: nowSec + 10,
+            expires_at: nowSec + 910,
+            finished_at: nowSec + 11,
+            server_observed_at: nowSec + 11,
+            result: {
+              code: "session-recovered",
+              captured_at: nowSec + 11,
+              mode_at_check: "manual",
+              automation_may_resume: false,
+            },
+          },
+        };
+      },
+    });
+
+    render(
+      <AppProvider>
+        <AgentDiagnosticsView />
+      </AppProvider>,
+    );
+
+    const refreshBtn = await screen.findByRole("button", { name: /Request fresh inspection/i });
+    await waitFor(() => expect(refreshBtn).toBeEnabled());
+    fireEvent.click(refreshBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Recover fence/i })).toBeEnabled();
+    });
+
+    // Dispatch repair -> timeout before acceptance -> uncertain
+    fireEvent.click(screen.getByRole("button", { name: /Recover fence/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Explain why this recovery/i), {
+      target: { value: "Recover inert closed fence (timeout before accept)" },
+    });
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & dispatch/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("repair-dispatch-uncertain")).toHaveTextContent(preservedOpId);
+    });
+
+    // Expire initial diagnostic on server clock and refresh it
+    harness.operations["agent_operation_diag_initial_01"] = makeDiagOperation({
+      id: "agent_operation_diag_initial_01",
+      targetId: WORKER_A,
+      state: "expired",
+      nowSec,
+      serverObservedAt: nowSec + 905,
+      resultCode: "operation-expired",
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Check inspection/i }));
+
+    // Reconcile button must disable while preserving original op ID and uncertain state
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Reconcile exact repair op/i })).toBeDisabled();
+      expect(screen.getByTestId("repair-reconcile-gate-reason")).toHaveTextContent(
+        /fresh matching diagnostics/i,
+      );
+      expect(screen.getByTestId("repair-reconcile-gate-reason")).toHaveTextContent(preservedOpId);
+      expect(screen.getByTestId("repair-reconcile-gate-reason")).toHaveTextContent(/remains uncertain/i);
+    });
+    const uncertainAlert = screen.getByTestId("repair-dispatch-uncertain");
+    expect(uncertainAlert).toHaveTextContent(preservedOpId);
+    expect(uncertainAlert).not.toHaveTextContent(/rejected/i);
+    expect(uncertainAlert).not.toHaveTextContent(/no (?:session )?fence cleanup|no cleanup occurred/i);
+    expect(screen.getByRole("button", { name: /Recover fence/i })).toBeDisabled();
+    expect(harness.mutateCalls.filter((c) => c.mutation.kind === "sessionRepair")).toHaveLength(1);
+
+    // Fresh inspection with no fence keeps reconcile disabled and uncertain op preserved
+    fireEvent.click(screen.getByRole("button", { name: /Request fresh inspection/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("repair-reconcile-gate-reason")).toHaveTextContent(/no active session fence/i);
+    });
+    expect(screen.getByRole("button", { name: /Reconcile exact repair op/i })).toBeDisabled();
+    expect(screen.getByTestId("repair-dispatch-uncertain")).toHaveTextContent(preservedOpId);
+    expect(harness.mutateCalls.filter((c) => c.mutation.kind === "sessionRepair")).toHaveLength(1);
+
+    // Fresh matching inspection re-enables reconcile with exact preserved operation ID
+    fireEvent.click(screen.getByRole("button", { name: /Request fresh inspection/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Reconcile exact repair op/i })).toBeEnabled();
+    });
+    expect(screen.getByRole("button", { name: /Recover fence/i })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: /Reconcile exact repair op/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("repair-dispatch-uncertain")).not.toBeInTheDocument();
+      expect(screen.getByTestId("repair-operation-status")).toHaveTextContent(
+        /Closed-session fence retired/i,
+      );
+    });
+
+    const repairCalls = harness.mutateCalls.filter((c) => c.mutation.kind === "sessionRepair");
+    expect(repairCalls).toHaveLength(2);
+    expect(repairCalls[0].operationId).toBeUndefined();
+    expect(repairCalls[0].mutation.inspectionID).toBe("agent_operation_diag_initial_01");
+    expect(repairCalls[1].operationId).toBe(preservedOpId);
+    expect(repairCalls[1].mutation.inspectionID).toBe("agent_operation_diag_rematch_03");
+  });
+
+  it("preserves original operation ID and uncertain state when server blocks reconciliation on newly expired diagnostics", async () => {
+    const preservedOpId = "ui_timeout_server_race_01";
+    const nowSec = Math.floor(Date.now() / 1000);
+    let repairAttempts = 0;
+
+    const harness = setupMockApi({
+      onDiagnosticRefresh: (target) =>
+        makeDiagOperation({
+          id: "agent_operation_diag_race_01",
+          targetId: target,
+          state: "refreshed",
+          nowSec,
+        }),
+      onSessionRepair: (mutation, operationId) => {
+        repairAttempts += 1;
+        const proposal: ProposalRecord = {
+          id: preservedOpId,
+          binding: makeSnapshot(true).binding,
+          settings: makeSnapshot(true).settings,
+          mutation,
+          createdAt: nowSec,
+          updatedAt: nowSec,
+          state: "uncertain",
+          failure: {
+            code: "unavailable",
+            message: "CLI command timed out. Preserve any operation proposal for reconciliation.",
+            retryable: true,
+          },
+          warnings: [],
+        };
+        if (repairAttempts === 1) {
+          return {
+            ok: false,
+            status: 400,
+            code: "unavailable",
+            message: "CLI command timed out. Preserve any operation proposal for reconciliation.",
+            retryable: true,
+            proposal,
+          };
+        }
+        expect(operationId).toBe(preservedOpId);
+        // Simulate diagnostic having expired on Foundation right before server checked it
+        harness.operations["agent_operation_diag_race_01"] = makeDiagOperation({
+          id: "agent_operation_diag_race_01",
+          targetId: WORKER_A,
+          state: "expired",
+          nowSec,
+          serverObservedAt: nowSec + 905,
+          resultCode: "operation-expired",
+        });
+        return {
+          ok: false,
+          status: 400,
+          code: "prerequisite",
+          message: `Reconciliation redispatch blocked: Diagnostic inspection expired; request a fresh inspection before repairing a fence. No new repair request was sent; original operation '${preservedOpId}' remains uncertain.`,
+          retryable: false,
+          proposal,
+        };
+      },
+    });
+
+    render(
+      <AppProvider>
+        <AgentDiagnosticsView />
+      </AppProvider>,
+    );
+
+    const refreshBtn = await screen.findByRole("button", { name: /Request fresh inspection/i });
+    await waitFor(() => expect(refreshBtn).toBeEnabled());
+    fireEvent.click(refreshBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Recover fence/i })).toBeEnabled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Recover fence/i }));
+    fireEvent.change(screen.getByPlaceholderText(/Explain why this recovery/i), {
+      target: { value: "Recover inert closed fence (server race)" },
+    });
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: /Confirm & dispatch/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Reconcile exact repair op/i })).toBeEnabled();
+    });
+
+    // Click Reconcile while UI still thinks diag is fresh; server blocks on newly expired diag
+    fireEvent.click(screen.getByRole("button", { name: /Reconcile exact repair op/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Reconcile exact repair op/i })).toBeDisabled();
+      expect(screen.getByTestId("repair-reconcile-gate-reason")).toHaveTextContent(/expired/i);
+    });
+
+    // Original operation ID and uncertain state MUST stay preserved; never downgraded to rejected
+    const uncertainAlert = screen.getByTestId("repair-dispatch-uncertain");
+    expect(uncertainAlert).toHaveTextContent(preservedOpId);
+    expect(uncertainAlert).toHaveTextContent(/uncertain/i);
+    expect(uncertainAlert).not.toHaveTextContent(/Fence repair rejected/i);
+    expect(uncertainAlert).not.toHaveTextContent(/no (?:session )?fence cleanup|no cleanup occurred/i);
+  });
 });

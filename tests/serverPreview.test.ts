@@ -209,7 +209,7 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(validRepair.data.response.data.reason).toBe("Recover exact inert closed session");
   });
 
-  it("blocks sessionRepair when server_observed_at is missing and preserves uncertain proposals across timeout and exact replay", async () => {
+  it("blocks sessionRepair on missing server_observed_at, blocks expired-diagnostic reconciliation on timeout-before-acceptance while preserving uncertain state, and allows reconciliation with fresh matching diagnostics", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-ui-repair-stub-"));
     const storeRoot = path.join(tmpDir, "store");
     const logPath = path.join(tmpDir, "repair-calls.log");
@@ -220,15 +220,29 @@ describe("PreviewCLI & Localhost REST API", () => {
     const targetId = "agent_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const sessionId = "session_11111111111111111111111111111111";
     const fenceSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const otherFenceSha = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
     const opMissingClock = "agent_operation_missing_clock_01";
-    const opFresh = "agent_operation_fresh_clock_01";
+    const opFreshExpiring = "agent_operation_fresh_expiring_01";
+    const opFreshNoFence = "agent_operation_fresh_no_fence_01";
+    const opFreshMismatchedFence = "agent_operation_fresh_mismatched_01";
+    const opFreshReplacement = "agent_operation_fresh_replacement_01";
+    const opFreshStillValid = "agent_operation_fresh_valid_01";
 
     const futureBase = Math.floor(Date.now() / 1000) + 7200;
     const nowSec = Math.floor(Date.now() / 1000);
 
+    const timeoutBeforeAcceptOpId = "ui_repair_timeout_before_accept_01";
+    const timeoutAfterAcceptOpId = "ui_repair_timeout_after_accept_01";
+
     fs.writeFileSync(
       statePath,
-      JSON.stringify({ repairAttempts: 0, expireFreshOp: false }),
+      JSON.stringify({
+        expireFirstOp: false,
+        timedOutBeforeAcceptOnce: false,
+        timedOutAfterAcceptOnce: false,
+        acceptedOps: {},
+        createdRepairCount: 0,
+      }),
       "utf8",
     );
 
@@ -267,118 +281,149 @@ if (cmd === "status") {
 if (cmd.startsWith("agent operation ")) {
   const id = stripped[2];
   const st = JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}, "utf8"));
+  const makeFreshDiag = (diagId, opts = {}) => ({
+    version: 1,
+    id: diagId,
+    revision: 3,
+    kind: "diagnostics",
+    requester_id: ${JSON.stringify(founderId)},
+    target_id: ${JSON.stringify(targetId)},
+    state: opts.expired ? "expired" : "refreshed",
+    reason: opts.reason || "Fresh server clock fixture",
+    created_at: opts.createdAt ?? ${nowSec - 10},
+    expires_at: opts.expiresAt ?? ${nowSec + 890},
+    started_at: (opts.createdAt ?? ${nowSec - 10}) + 1,
+    finished_at: (opts.createdAt ?? ${nowSec - 10}) + 2,
+    ...(opts.omitServerObservedAt
+      ? {}
+      : { server_observed_at: opts.expired ? ${nowSec + 900} : ${nowSec} }),
+    result: {
+      code: opts.expired ? "operation-expired" : "observations-collected",
+      captured_at: (opts.createdAt ?? ${nowSec - 10}) + 2,
+      mode_at_check: "manual",
+      automation_may_resume: false,
+      observation: {
+        observed_at: (opts.createdAt ?? ${nowSec - 10}) + 2,
+        work_slot: "free",
+        session_fence: opts.fence === undefined
+          ? {
+              session_id: ${JSON.stringify(sessionId)},
+              fingerprint: ${JSON.stringify(fenceSha)},
+              cleanup_proven: true,
+              session_state: "closed",
+              recovery_state: "recoverable",
+            }
+          : opts.fence,
+      },
+    },
+  });
+
   if (id === ${JSON.stringify(opMissingClock)}) {
     writeOut({
       ok: true,
-      data: {
-        version: 1,
-        id,
-        revision: 3,
-        kind: "diagnostics",
-        requester_id: ${JSON.stringify(founderId)},
-        target_id: ${JSON.stringify(targetId)},
-        state: "refreshed",
+      data: makeFreshDiag(id, {
+        createdAt: ${futureBase},
+        expiresAt: ${futureBase + 900},
+        omitServerObservedAt: true,
         reason: "Missing server_observed_at fixture",
-        created_at: ${futureBase},
-        expires_at: ${futureBase + 900},
-        started_at: ${futureBase + 1},
-        finished_at: ${futureBase + 2},
-        result: {
-          code: "observations-collected",
-          captured_at: ${futureBase + 2},
-          mode_at_check: "manual",
-          automation_may_resume: false,
-          observation: {
-            observed_at: ${futureBase + 2},
-            work_slot: "free",
-            session_fence: {
-              session_id: ${JSON.stringify(sessionId)},
-              fingerprint: ${JSON.stringify(fenceSha)},
-              cleanup_proven: true,
-              session_state: "closed",
-              recovery_state: "recoverable",
-            },
-          },
-        },
-      },
+      }),
       warnings: [],
     });
   }
-  if (id === ${JSON.stringify(opFresh)}) {
+  if (id === ${JSON.stringify(opFreshExpiring)}) {
+    writeOut({ ok: true, data: makeFreshDiag(id, { expired: st.expireFirstOp }), warnings: [] });
+  }
+  if (id === ${JSON.stringify(opFreshNoFence)}) {
+    writeOut({ ok: true, data: makeFreshDiag(id, { fence: null }), warnings: [] });
+  }
+  if (id === ${JSON.stringify(opFreshMismatchedFence)}) {
     writeOut({
       ok: true,
-      data: {
-        version: 1,
-        id,
-        revision: 3,
-        kind: "diagnostics",
-        requester_id: ${JSON.stringify(founderId)},
-        target_id: ${JSON.stringify(targetId)},
-        state: st.expireFreshOp ? "expired" : "refreshed",
-        reason: "Fresh server clock fixture",
-        created_at: ${nowSec - 10},
-        expires_at: ${nowSec + 890},
-        started_at: ${nowSec - 9},
-        finished_at: ${nowSec - 8},
-        server_observed_at: st.expireFreshOp ? ${nowSec + 900} : ${nowSec},
-        result: {
-          code: st.expireFreshOp ? "operation-expired" : "observations-collected",
-          captured_at: ${nowSec - 8},
-          mode_at_check: "manual",
-          automation_may_resume: false,
-          observation: {
-            observed_at: ${nowSec - 8},
-            work_slot: "free",
-            session_fence: {
-              session_id: ${JSON.stringify(sessionId)},
-              fingerprint: ${JSON.stringify(fenceSha)},
-              cleanup_proven: true,
-              session_state: "closed",
-              recovery_state: "recoverable",
-            },
-          },
+      data: makeFreshDiag(id, {
+        fence: {
+          session_id: ${JSON.stringify(sessionId)},
+          fingerprint: ${JSON.stringify(otherFenceSha)},
+          cleanup_proven: true,
+          session_state: "closed",
+          recovery_state: "recoverable",
         },
-      },
+      }),
       warnings: [],
     });
+  }
+  if (id === ${JSON.stringify(opFreshReplacement)} || id === ${JSON.stringify(opFreshStillValid)}) {
+    writeOut({ ok: true, data: makeFreshDiag(id), warnings: [] });
   }
 }
 if (stripped[0] === "agent" && stripped[1] === "repair") {
   const stdinText = fs.readFileSync(0, "utf8");
-  fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ opId, target: stripped[2], body: JSON.parse(stdinText) }) + "\\n");
+  const parsedBody = JSON.parse(stdinText);
+  fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ opId, target: stripped[2], body: parsedBody }) + "\\n");
   const st = JSON.parse(fs.readFileSync(${JSON.stringify(statePath)}, "utf8"));
-  st.repairAttempts += 1;
-  if (st.repairAttempts === 1) {
-    st.expireFreshOp = true;
+
+  // Scenario 1: Timeout BEFORE acceptance on Foundation (never written to acceptedOps), then diag expires
+  if (opId === ${JSON.stringify(timeoutBeforeAcceptOpId)} && !st.timedOutBeforeAcceptOnce) {
+    st.timedOutBeforeAcceptOnce = true;
+    st.expireFirstOp = true;
     fs.writeFileSync(${JSON.stringify(statePath)}, JSON.stringify(st), "utf8");
     writeOut({
       ok: false,
       error: {
         code: "unavailable",
-        message: "CLI command timed out. Preserve any operation proposal for reconciliation.",
+        message: "CLI command timed out before Foundation acceptance. Preserve any operation proposal for reconciliation.",
         retryable: true,
       },
     }, 1);
   }
+
+  // Idempotent replay when Foundation already accepted this opId
+  if (st.acceptedOps[opId]) {
+    writeOut({
+      ok: true,
+      operation_id: opId,
+      data: st.acceptedOps[opId],
+      warnings: ["Replayed accepted operation"],
+    });
+  }
+
+  // Otherwise Foundation creates a new session-recovery operation
+  st.createdRepairCount += 1;
+  const createdOp = {
+    version: 1,
+    id: "agent_operation_repair_created_" + st.createdRepairCount,
+    revision: 1,
+    kind: "session-recovery",
+    requester_id: ${JSON.stringify(founderId)},
+    target_id: stripped[2],
+    state: "queued",
+    session_id: parsedBody.session_id,
+    expected_fence: parsedBody.expected_fence,
+    reason: parsedBody.reason,
+    created_at: ${nowSec},
+    expires_at: ${nowSec + 900},
+    server_observed_at: ${nowSec},
+  };
+  st.acceptedOps[opId] = createdOp;
+
+  // Scenario 2: Timeout AFTER acceptance on Foundation (written to acceptedOps, response lost)
+  if (opId === ${JSON.stringify(timeoutAfterAcceptOpId)} && !st.timedOutAfterAcceptOnce) {
+    st.timedOutAfterAcceptOnce = true;
+    fs.writeFileSync(${JSON.stringify(statePath)}, JSON.stringify(st), "utf8");
+    writeOut({
+      ok: false,
+      error: {
+        code: "unavailable",
+        message: "CLI command timed out after dispatch. Preserve any operation proposal for reconciliation.",
+        retryable: true,
+      },
+    }, 1);
+  }
+
   fs.writeFileSync(${JSON.stringify(statePath)}, JSON.stringify(st), "utf8");
   writeOut({
     ok: true,
     operation_id: opId,
-    data: {
-      version: 1,
-      id: "agent_operation_repair_replayed_01",
-      revision: 1,
-      kind: "session-recovery",
-      requester_id: ${JSON.stringify(founderId)},
-      target_id: stripped[2],
-      state: "queued",
-      session_id: ${JSON.stringify(sessionId)},
-      expected_fence: ${JSON.stringify(fenceSha)},
-      reason: "Recover inert closed fence",
-      created_at: ${nowSec},
-      expires_at: ${nowSec + 900},
-      server_observed_at: ${nowSec},
-    },
+    data: createdOp,
     warnings: [],
   });
 }
@@ -402,6 +447,24 @@ writeOut({ ok: false, error: { code: "not-found", message: "unhandled stub comma
         });
         return { status: res.status, data: (await res.json()) as T };
       };
+      const localGet = async <T>(p: string) => {
+        const res = await fetch(`${bound.url}${p}`);
+        return { status: res.status, data: (await res.json()) as T };
+      };
+      const readRepairCalls = () =>
+        fs.existsSync(logPath)
+          ? fs
+              .readFileSync(logPath, "utf8")
+              .trim()
+              .split("\n")
+              .filter(Boolean)
+              .map((line) => JSON.parse(line) as { opId: string })
+          : [];
+      const readStubState = () =>
+        JSON.parse(fs.readFileSync(statePath, "utf8")) as {
+          createdRepairCount: number;
+          acceptedOps: Record<string, unknown>;
+        };
 
       // 1. Missing server_observed_at must be rejected before invoking agent repair
       const missingClockRes = await localPost<{
@@ -423,14 +486,13 @@ writeOut({ ok: false, error: { code: "not-found", message: "unhandled stub comma
       expect(missingClockRes.data.ok).toBe(false);
       expect(missingClockRes.data.error.code).toBe("invalid");
       expect(missingClockRes.data.error.message).toMatch(/server-clock|server_observed_at/i);
-      expect(fs.existsSync(logPath)).toBe(false);
+      expect(readRepairCalls()).toHaveLength(0);
 
-      // 2. Timeout during agent repair records an uncertain proposal (NOT rejected)
-      const uncertainOpId = "ui_repair_timeout_srv_01";
+      // 2. Timeout BEFORE Foundation acceptance records an uncertain proposal and expires opFreshExpiring
       const repairMutation = {
         kind: "sessionRepair",
         target: targetId,
-        inspectionID: opFresh,
+        inspectionID: opFreshExpiring,
         body: {
           session_id: sessionId,
           expected_fence: fenceSha,
@@ -444,38 +506,152 @@ writeOut({ ok: false, error: { code: "not-found", message: "unhandled stub comma
         snapshot: { unresolvedCount: number };
       }>("/api/mutate", {
         mutation: repairMutation,
-        operationId: uncertainOpId,
+        operationId: timeoutBeforeAcceptOpId,
       });
       expect(timedOutRes.status).toBe(400);
       expect(timedOutRes.data.ok).toBe(false);
       expect(timedOutRes.data.error.code).toBe("unavailable");
-      expect(timedOutRes.data.proposal.id).toBe(uncertainOpId);
+      expect(timedOutRes.data.proposal.id).toBe(timeoutBeforeAcceptOpId);
       expect(timedOutRes.data.proposal.state).toBe("uncertain");
       expect(timedOutRes.data.snapshot.unresolvedCount).toBe(1);
+      expect(readRepairCalls().map((c) => c.opId)).toEqual([timeoutBeforeAcceptOpId]);
+      expect(readStubState().createdRepairCount).toBe(0);
 
-      // 3. Replaying the exact uncertain proposal ID reconciles cleanly even after diagnostic expires
-      const replayRes = await localPost<{
+      // 3. Reconciling after opFreshExpiring expired MUST NOT redispatch agent repair
+      //    and MUST preserve original operation ID and uncertain state without claiming no cleanup occurred.
+      const expiredReplayRes = await localPost<{
+        ok: boolean;
+        error: { code: string; message: string };
+        proposal: { id: string; state: string };
+        snapshot: { unresolvedCount: number };
+      }>("/api/mutate", {
+        mutation: repairMutation,
+        operationId: timeoutBeforeAcceptOpId,
+      });
+      expect(expiredReplayRes.status).toBe(400);
+      expect(expiredReplayRes.data.ok).toBe(false);
+      expect(expiredReplayRes.data.error.code).toBe("prerequisite");
+      expect(expiredReplayRes.data.error.message).toMatch(/Reconciliation redispatch blocked/i);
+      expect(expiredReplayRes.data.error.message).toMatch(/expired/i);
+      expect(expiredReplayRes.data.error.message).toContain(timeoutBeforeAcceptOpId);
+      expect(expiredReplayRes.data.error.message).toMatch(/remains uncertain/i);
+      expect(expiredReplayRes.data.error.message).not.toMatch(/no (?:session )?fence cleanup|no cleanup occurred/i);
+      expect(expiredReplayRes.data.proposal.id).toBe(timeoutBeforeAcceptOpId);
+      expect(expiredReplayRes.data.proposal.state).toBe("uncertain");
+      expect(expiredReplayRes.data.snapshot.unresolvedCount).toBe(1);
+      // Zero additional agent repair calls — Foundation still has 0 created repairs!
+      expect(readRepairCalls().map((c) => c.opId)).toEqual([timeoutBeforeAcceptOpId]);
+      expect(readStubState().createdRepairCount).toBe(0);
+
+      // 4. Reconciling with no-fence, mismatched-fence, missing-clock diagnostics or altered reason
+      //    also blocks without sending repair and preserves the uncertain proposal.
+      for (const badCheck of [
+        { inspectionID: opFreshNoFence, code: "prerequisite" },
+        { inspectionID: opFreshMismatchedFence, code: "invalid" },
+        { inspectionID: opMissingClock, code: "invalid" },
+      ]) {
+        const res = await localPost<{
+          ok: boolean;
+          error: { code: string };
+          proposal: { id: string; state: string };
+        }>("/api/mutate", {
+          mutation: { ...repairMutation, inspectionID: badCheck.inspectionID },
+          operationId: timeoutBeforeAcceptOpId,
+        });
+        expect(res.status).toBe(400);
+        expect(res.data.error.code).toBe(badCheck.code);
+        expect(res.data.proposal.id).toBe(timeoutBeforeAcceptOpId);
+        expect(res.data.proposal.state).toBe("uncertain");
+      }
+
+      const alteredReasonRes = await localPost<{
+        ok: boolean;
+        error: { code: string };
+        proposal: { id: string; state: string };
+      }>("/api/mutate", {
+        mutation: {
+          ...repairMutation,
+          inspectionID: opFreshReplacement,
+          body: { ...repairMutation.body, reason: "Changed reason" },
+        },
+        operationId: timeoutBeforeAcceptOpId,
+      });
+      expect(alteredReasonRes.status).toBe(400);
+      expect(alteredReasonRes.data.error.code).toBe("conflict");
+      expect(alteredReasonRes.data.proposal.id).toBe(timeoutBeforeAcceptOpId);
+      expect(alteredReasonRes.data.proposal.state).toBe("uncertain");
+
+      // Confirm stored proposal list still preserves original ID and uncertain state, and 0 new repair calls ran
+      const proposalsRes = await localGet<{
+        ok: boolean;
+        items: Array<{ id: string; state: string }>;
+      }>("/api/proposals");
+      expect(proposalsRes.data.items).toContainEqual(
+        expect.objectContaining({ id: timeoutBeforeAcceptOpId, state: "uncertain" }),
+      );
+      expect(readRepairCalls().map((c) => c.opId)).toEqual([timeoutBeforeAcceptOpId]);
+      expect(readStubState().createdRepairCount).toBe(0);
+
+      // 5. Once a fresh matching diagnostic (opFreshReplacement) is verified, reconciling with the
+      //    exact preserved operationId dispatches safely backed by fresh evidence.
+      const freshReconcileRes = await localPost<{
         ok: boolean;
         proposal: { id: string; state: string };
         response: { data: { id: string; state: string } };
         snapshot: { unresolvedCount: number };
       }>("/api/mutate", {
-        mutation: repairMutation,
-        operationId: uncertainOpId,
+        mutation: { ...repairMutation, inspectionID: opFreshReplacement },
+        operationId: timeoutBeforeAcceptOpId,
       });
-      expect(replayRes.status).toBe(200);
-      expect(replayRes.data.ok).toBe(true);
-      expect(replayRes.data.proposal.id).toBe(uncertainOpId);
-      expect(replayRes.data.proposal.state).toBe("accepted");
-      expect(replayRes.data.response.data.id).toBe("agent_operation_repair_replayed_01");
-      expect(replayRes.data.snapshot.unresolvedCount).toBe(0);
+      expect(freshReconcileRes.status).toBe(200);
+      expect(freshReconcileRes.data.ok).toBe(true);
+      expect(freshReconcileRes.data.proposal.id).toBe(timeoutBeforeAcceptOpId);
+      expect(freshReconcileRes.data.proposal.state).toBe("accepted");
+      expect(freshReconcileRes.data.response.data.id).toBe("agent_operation_repair_created_1");
+      expect(freshReconcileRes.data.snapshot.unresolvedCount).toBe(0);
+      expect(readRepairCalls().map((c) => c.opId)).toEqual([
+        timeoutBeforeAcceptOpId,
+        timeoutBeforeAcceptOpId,
+      ]);
+      expect(readStubState().createdRepairCount).toBe(1);
 
-      const repairCalls = fs
-        .readFileSync(logPath, "utf8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as { opId: string });
-      expect(repairCalls.map((c) => c.opId)).toEqual([uncertainOpId, uncertainOpId]);
+      // 6. Timeout AFTER Foundation acceptance while diagnostics are still fresh reconciles
+      //    idempotently via exact operationId replay without creating a duplicate repair.
+      const stillFreshMutation = {
+        ...repairMutation,
+        inspectionID: opFreshStillValid,
+        body: { ...repairMutation.body, reason: "Recover inert fence (timeout after accept)" },
+      };
+      const timedOutAfterAccept = await localPost<{
+        ok: boolean;
+        error: { code: string };
+        proposal: { id: string; state: string };
+      }>("/api/mutate", {
+        mutation: stillFreshMutation,
+        operationId: timeoutAfterAcceptOpId,
+      });
+      expect(timedOutAfterAccept.status).toBe(400);
+      expect(timedOutAfterAccept.data.error.code).toBe("unavailable");
+      expect(timedOutAfterAccept.data.proposal.id).toBe(timeoutAfterAcceptOpId);
+      expect(timedOutAfterAccept.data.proposal.state).toBe("uncertain");
+      expect(readStubState().createdRepairCount).toBe(2);
+
+      const replayedAfterAccept = await localPost<{
+        ok: boolean;
+        proposal: { id: string; state: string };
+        response: { data: { id: string }; warnings: string[] };
+        snapshot: { unresolvedCount: number };
+      }>("/api/mutate", {
+        mutation: stillFreshMutation,
+        operationId: timeoutAfterAcceptOpId,
+      });
+      expect(replayedAfterAccept.status).toBe(200);
+      expect(replayedAfterAccept.data.proposal.id).toBe(timeoutAfterAcceptOpId);
+      expect(replayedAfterAccept.data.proposal.state).toBe("accepted");
+      expect(replayedAfterAccept.data.response.data.id).toBe("agent_operation_repair_created_2");
+      expect(replayedAfterAccept.data.snapshot.unresolvedCount).toBe(0);
+      // Foundation replayed accepted op #2 rather than creating a #3!
+      expect(readStubState().createdRepairCount).toBe(2);
     } finally {
       await localServer.stop();
       fs.rmSync(tmpDir, { recursive: true, force: true });

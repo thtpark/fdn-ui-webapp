@@ -2,6 +2,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { FoundationLocalServer } from "../server/appServer";
 import { PREVIEW_IDS } from "../shared/previewData";
+import { resolveEligibleModelOptions } from "../shared/modelCatalog";
+import type { JSONValue } from "../shared/types";
 
 describe("PreviewCLI & Localhost REST API", () => {
   let server: FoundationLocalServer;
@@ -84,5 +86,40 @@ describe("PreviewCLI & Localhost REST API", () => {
     });
     expect(conflict.data.ok).toBe(false);
     expect(conflict.data.error.code).toBe("conflict");
+  });
+
+  it("returns fdn-schema modelOptions with computers[].observation.providers for Founder and worker agents", async () => {
+    const miraRes = await post<{ ok: boolean; response: { data: JSONValue } }>("/api/query", {
+      kind: "modelOptions",
+      id: PREVIEW_IDS.mira,
+    });
+    expect(miraRes.status).toBe(200);
+    const miraCopilot = resolveEligibleModelOptions(
+      miraRes.data.response.data,
+      { agentId: PREVIEW_IDS.mira, bindingId: "device_preview_linux_01", generation: 1 },
+      "copilot",
+    );
+    expect(miraCopilot.status).toBe("eligible");
+    expect(miraCopilot.models).toContain("claude-sonnet-4.5");
+
+    const miraSignedOut = resolveEligibleModelOptions(
+      miraRes.data.response.data,
+      { agentId: PREVIEW_IDS.mira, bindingId: "device_preview_linux_01", generation: 1 },
+      "antigravity",
+    );
+    expect(miraSignedOut).toEqual({ models: [], status: "unauthenticated" });
+
+    const atlasRes = await post<{ ok: boolean; response: { data: JSONValue } }>("/api/query", {
+      kind: "modelOptions",
+      id: PREVIEW_IDS.atlas,
+    });
+    expect(atlasRes.status).toBe(200);
+    const atlasCodex = resolveEligibleModelOptions(
+      atlasRes.data.response.data,
+      { agentId: PREVIEW_IDS.atlas, bindingId: PREVIEW_IDS.atlas, generation: 1 },
+      "codex",
+    );
+    expect(atlasCodex.status).toBe("eligible");
+    expect(atlasCodex.models).toEqual(["gpt-5.3-codex", "gpt-5.4"]);
   });
 });

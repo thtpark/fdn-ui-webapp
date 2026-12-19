@@ -301,7 +301,7 @@ export class PreviewCLIEngine {
     ];
     let entryNum = 1000;
     for (const t of [PREVIEW_IDS.taskOnboarding, PREVIEW_IDS.taskChecklist, PREVIEW_IDS.taskBrief]) {
-      let prevId: string | null = null;
+      let prevCommentId: string | null = null;
       for (let i = 0; i < 60; i++) {
         const id = makeHexId("entry", entryNum++);
         const isWorklog = i % 2 === 1;
@@ -314,13 +314,13 @@ export class PreviewCLIEngine {
           kind: isWorklog ? "worklog" : "comment",
           author_id: author,
           body: `${isWorklog ? "Worklog" : "Comment"} #${i + 1}: ${topic}`,
-          reply_to_id: i > 0 && i % 5 === 0 ? prevId : null,
+          parent_id: !isWorklog && i > 0 && i % 5 === 0 ? prevCommentId : null,
           revision: 1,
           created_at: ts,
           edited_at: i % 9 === 0 ? ts + 90 : null,
           attachments: i === 59 && t === PREVIEW_IDS.taskOnboarding ? [PREVIEW_IDS.fileChart] : [],
         });
-        prevId = id;
+        if (!isWorklog) prevCommentId = id;
       }
     }
 
@@ -1579,13 +1579,15 @@ function encodeUtf8Base64(text: string): string {
       }
       case "commentAdd":
       case "worklog": {
+        const parentId =
+          mutation.kind === "commentAdd" ? (asString(body.parent_id)?.trim() || null) : null;
         const entry: JSONObject = {
           id: makeHexId("entry", 50000 + this.seq++),
           task_id: mutation.target ?? "",
           kind: mutation.kind === "worklog" ? "worklog" : "comment",
           author_id: PREVIEW_IDS.mira,
           body: asString(body.body) || "",
-          reply_to_id: asString(body.reply_to_id) ?? null,
+          parent_id: parentId,
           revision: 1,
           created_at: now,
           edited_at: null,

@@ -127,11 +127,15 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [error, setError] = useState<string | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
   const userEditedRef = useRef(false);
+  const draftLoadedRef = useRef(false);
+  const pendingDraftSaveRef = useRef<Promise<void>>(Promise.resolve());
 
   // Restore saved private draft
   useEffect(() => {
     let active = true;
+    draftLoadedRef.current = false;
     void api.getDraft(draftKey).then((res) => {
+      draftLoadedRef.current = true;
       if (!active || userEditedRef.current || !res.draft) return;
       const d = asObject(res.draft);
       if (!d) return;
@@ -156,8 +160,16 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           setKnowledgeSelected((draftArchived ?? initialArchived) ? false : draftSelected);
         }
         const savedRev = asNumber(d.expected_revision);
-        if (savedRev !== undefined && savedRev !== initialKnowledgeRevision) {
-          setRestoredDraftRevision(savedRev);
+        if (
+          isEditingExistingKnowledge &&
+          savedRev !== undefined &&
+          Number.isSafeInteger(savedRev) &&
+          savedRev >= 0
+        ) {
+          setKnowledgeExpectedRevision(savedRev);
+          if (savedRev !== initialKnowledgeRevision) {
+            setRestoredDraftRevision(savedRev);
+          }
         }
       } else {
         if (asString(d.title) !== undefined) setTitle(asString(d.title) ?? "");
@@ -167,7 +179,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       }
       setRestoredDraft(true);
       setDirty(true);
-    }).catch(() => {});
+    }).catch(() => {
+      draftLoadedRef.current = true;
+    });
     return () => {
       active = false;
     };
@@ -211,15 +225,31 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     setDirty(true);
   };
 
-  const saveDraftNow = async () => {
+  const saveDraftNow = (expectedRevisionOverride?: number): Promise<void> => {
     const draft: JSONObject = { title, body, criteria, reason };
     if (isKnowledgeEdit) {
       draft.kind = knowledgeKind;
       draft.archived = archived;
       draft.selected = knowledgeSelected;
-      draft.expected_revision = knowledgeExpectedRevision;
+      draft.expected_revision = expectedRevisionOverride ?? knowledgeExpectedRevision;
     }
-    await api.saveDraft(draftKey, draft);
+    const next = pendingDraftSaveRef.current
+      .catch(() => {})
+      .then(async () => {
+        await api.saveDraft(draftKey, draft);
+      });
+    pendingDraftSaveRef.current = next;
+    return next;
+  };
+
+  const deleteDraftNow = (): Promise<void> => {
+    const next = pendingDraftSaveRef.current
+      .catch(() => {})
+      .then(async () => {
+        await api.deleteDraft(draftKey);
+      });
+    pendingDraftSaveRef.current = next;
+    return next;
   };
 
   const handleCancel = () => {
@@ -231,11 +261,15 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   };
 
   const handleDiscardAndClose = async () => {
-    await api.deleteDraft(draftKey).catch(() => {});
+    await deleteDraftNow().catch(() => {});
     closeEditor();
   };
 
   const handleKeepDraftAndClose = async () => {
+    if (!draftLoadedRef.current && !userEditedRef.current) {
+      closeEditor();
+      return;
+    }
     await saveDraftNow().catch(() => {});
     closeEditor();
   };
@@ -607,6 +641,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       setError(err instanceof Error ? err.message : String(err));
       return;
     }
+    await pendingDraftSaveRef.current.catch(() => {});
     const res = await executeMutation(built.mutation, { draftKey, refreshQueries: built.refresh });
     if (res.ok) {
       closeEditor();
@@ -639,12 +674,21 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
   const displayRevision = isKnowledgeEdit ? knowledgeExpectedRevision : request.revision;
   const conflictLatestRevision = asNumber(knowledgeConflictLatest?.revision);
+  const latestKnownKnowledgeRevision = conflictLatestRevision ?? initialKnowledgeRevision;
+
+  const handleAdoptKnowledgeRevision = async (targetRevision: number) => {
+    userEditedRef.current = true;
+    setKnowledgeExpectedRevision(targetRevision);
+    setRestoredDraftRevision(null);
+    setKnowledgeConflictLatest(null);
+    setError(null);
+    setDirty(true);
+    await saveDraftNow(targetRevision).catch(() => {});
+  };
 
   const handleUseLatestKnowledgeRevision = () => {
     if (conflictLatestRevision === undefined) return;
-    setKnowledgeExpectedRevision(conflictLatestRevision);
-    setKnowledgeConflictLatest(null);
-    setError(null);
+    void handleAdoptKnowledgeRevision(conflictLatestRevision);
   };
 
   const handleLoadLatestKnowledgeCopy = async () => {
@@ -662,7 +706,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     setRestoredDraftRevision(null);
     setDirty(false);
     setError(null);
-    await api.deleteDraft(draftKey).catch(() => {});
+    await deleteDraftNow().catch(() => {});
   };
 
   const handleDiscardRestoredKnowledgeDraft = async () => {
@@ -676,7 +720,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     setRestoredDraftRevision(null);
     setDirty(false);
     setError(null);
-    await api.deleteDraft(draftKey).catch(() => {});
+    await deleteDraftNow().catch(() => {});
   };
 
   return (
@@ -696,21 +740,43 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
         <div className="modal-body">
           {restoredDraft && (
-            <div className="row-between small" style={{ color: "var(--accent)", gap: 8, flexWrap: "wrap" }}>
+            <div
+              className="row-between small"
+              data-testid={
+                restoredDraftRevision !== null ? "knowledge-draft-revision-warning" : undefined
+              }
+              style={{
+                color: restoredDraftRevision !== null ? "var(--orange)" : "var(--accent)",
+                gap: 8,
+                flexWrap: "wrap",
+              }}
+            >
               <span>
                 {restoredDraftRevision !== null
-                  ? `Restored unpublished private draft (saved from revision ${restoredDraftRevision}; current entry is revision ${knowledgeExpectedRevision}). Review before saving.`
+                  ? `Restored unpublished private draft (saved from revision ${restoredDraftRevision}; current entry is revision ${latestKnownKnowledgeRevision}). Review before saving.`
                   : "Restored unpublished private draft for this identity."}
               </span>
-              {isKnowledgeEdit && restoredDraftRevision !== null && isEditingExistingKnowledge && (
-                <button
-                  type="button"
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => void handleDiscardRestoredKnowledgeDraft()}
-                >
-                  Discard draft &amp; load rev {knowledgeExpectedRevision}
-                </button>
-              )}
+              {isKnowledgeEdit &&
+                restoredDraftRevision !== null &&
+                isEditingExistingKnowledge &&
+                !knowledgeConflictLatest && (
+                  <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() => void handleAdoptKnowledgeRevision(latestKnownKnowledgeRevision)}
+                    >
+                      Use revision {latestKnownKnowledgeRevision} &amp; keep draft
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => void handleDiscardRestoredKnowledgeDraft()}
+                    >
+                      Discard draft &amp; load rev {latestKnownKnowledgeRevision}
+                    </button>
+                  </div>
+                )}
             </div>
           )}
           {!modeAllowed && (

@@ -1005,44 +1005,65 @@ function encodeUtf8Base64(text: string): string {
           problems: [],
         });
       }
-      case "modelOptions":
+      case "modelOptions": {
+        const targetId = q.id ?? PREVIEW_IDS.mira;
+        const targetAgent = this.agents.find((a) => a.id === targetId);
+        const isMira = targetId === PREVIEW_IDS.mira;
+        const observedAt = now - 25;
         return ok({
-          agent_id: q.id ?? PREVIEW_IDS.mira,
+          agent_id: targetId,
+          server_observed_at: now,
           computers: [
             {
-              device_id: "device_preview_linux_01",
+              binding_id: isMira ? "device_preview_linux_01" : targetId,
+              device_name: isMira
+                ? "Mira's Ubuntu Desktop (Preview)"
+                : asString(targetAgent?.name) ?? targetId,
               generation: 1,
-              fresh: true,
-              reported_at: now - 25,
-              providers: [
-                {
-                  id: "copilot",
-                  authenticated: true,
-                  fresh: true,
-                  models: ["claude-sonnet-4.5", "claude-opus-4.5", "gpt-5.3-codex", "gemini-2.5-pro"],
-                },
-                {
-                  id: "codex",
-                  authenticated: true,
-                  fresh: true,
-                  models: ["gpt-5.3-codex", "gpt-5.4"],
-                },
-                {
-                  id: "antigravity",
-                  authenticated: false,
-                  fresh: true,
-                  models: [],
-                },
-                {
-                  id: "local",
-                  authenticated: true,
-                  fresh: true,
-                  models: ["qwen3.8:27b-q8_0"],
-                },
-              ],
+              received_at: observedAt,
+              stale: false,
+              observation: {
+                version: 1,
+                observed_at: observedAt,
+                providers: [
+                  {
+                    provider: "copilot",
+                    version: "1.14.0",
+                    authentication: "authenticated",
+                    observed_at: observedAt,
+                    models: [
+                      "claude-sonnet-4.5",
+                      "claude-opus-4.5",
+                      "gpt-5.3-codex",
+                      "gemini-2.5-pro",
+                    ],
+                  },
+                  {
+                    provider: "codex",
+                    version: "0.18.0",
+                    authentication: "authenticated",
+                    observed_at: observedAt,
+                    models: ["gpt-5.3-codex", "gpt-5.4"],
+                  },
+                  {
+                    provider: "antigravity",
+                    authentication: "login-required",
+                    observed_at: observedAt,
+                    models: [],
+                  },
+                  {
+                    provider: "local",
+                    version: "ollama 0.6.1",
+                    authentication: "authenticated",
+                    observed_at: observedAt,
+                    models: ["qwen3.8:27b-q8_0"],
+                  },
+                ],
+              },
             },
           ],
         });
+      }
       case "usage":
         return ok(this.buildAgentUsage(q.id ?? PREVIEW_IDS.mira));
       case "usageQuery": {

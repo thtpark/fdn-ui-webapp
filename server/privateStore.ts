@@ -121,6 +121,24 @@ export class PrivateStore {
     this.writeAtomicJson(path.join(this.root, "proposals", `proposal_${safeId}.json`), proposal);
   }
 
+  public getProposal(id: string, binding?: IdentityBinding): ProposalRecord | null {
+    const safeId = id.replace(/[^A-Za-z0-9._-]/g, "_");
+    const rec = this.readJson<ProposalRecord>(
+      path.join(this.root, "proposals", `proposal_${safeId}.json`),
+    );
+    if (!rec) return null;
+    if (
+      binding &&
+      (rec.binding.instance_id !== binding.instance_id ||
+        rec.binding.agent_id !== binding.agent_id ||
+        rec.binding.device_id !== binding.device_id ||
+        rec.binding.generation !== binding.generation)
+    ) {
+      return null;
+    }
+    return rec;
+  }
+
   public listProposals(binding?: IdentityBinding): ProposalRecord[] {
     const dir = path.join(this.root, "proposals");
     let entries: string[] = [];

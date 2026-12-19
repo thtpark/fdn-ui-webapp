@@ -571,23 +571,42 @@ export class FoundationLocalServer {
 
       const opId = body.operationId || `ui_${crypto.randomUUID()}`;
       const now = Math.floor(Date.now() / 1000);
-      const proposal: ProposalRecord = {
-        id: opId,
-        binding: this.binding,
-        settings: this.settings,
-        mutation: body.mutation,
-        draftKey: body.draftKey,
-        createdAt: now,
-        updatedAt: now,
-        state: "sending",
-        warnings: [],
-      };
-      this.store.saveProposal(proposal);
+      const existing = body.operationId ? this.store.getProposal(opId, this.binding) : null;
+      const sameExistingMutation =
+        existing !== null &&
+        JSON.stringify(existing.mutation) === JSON.stringify(body.mutation);
+      const preserveExisting =
+        existing !== null &&
+        (existing.state === "accepted" ||
+          (existing.state === "uncertain" && !sameExistingMutation));
+
+      const proposal: ProposalRecord =
+        existing && sameExistingMutation
+          ? {
+              ...existing,
+              updatedAt: now,
+              state: existing.state === "accepted" ? "accepted" : "sending",
+            }
+          : {
+              id: opId,
+              binding: this.binding,
+              settings: this.settings,
+              mutation: body.mutation,
+              draftKey: body.draftKey,
+              createdAt: now,
+              updatedAt: now,
+              state: "sending",
+              warnings: [],
+            };
+      if (!preserveExisting) {
+        this.store.saveProposal(proposal);
+      }
 
       try {
         const result = await this.cli.mutate(body.mutation, opId);
         proposal.state = "accepted";
         proposal.result = result.data;
+        proposal.failure = undefined;
         proposal.warnings = result.warnings;
         proposal.updatedAt = Math.floor(Date.now() / 1000);
         this.store.saveProposal(proposal);
@@ -608,6 +627,11 @@ export class FoundationLocalServer {
           message: (err as CLIFailure)?.message ?? (err instanceof Error ? err.message : String(err)),
           retryable: (err as CLIFailure)?.retryable ?? false,
         };
+        if (preserveExisting && existing) {
+          const snapshot = this.getConnectionSnapshot();
+          this.broadcastWs({ type: "connection_snapshot", snapshot });
+          return sendJson(res, 400, { ok: false, error: failure, proposal: existing, snapshot });
+        }
         proposal.state = isOutcomeUnknown(failure) ? "uncertain" : "rejected";
         proposal.failure = failure;
         proposal.updatedAt = Math.floor(Date.now() / 1000);

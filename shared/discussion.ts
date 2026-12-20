@@ -1,6 +1,19 @@
 import { parseEntityId, type EntityReference } from "./entityReference.js";
 import type { JSONObject } from "./types.js";
-import { asString } from "./types.js";
+import { asNumber, asString } from "./types.js";
+
+export function getEditedCommentRevision(entry: JSONObject): number | undefined {
+  if (asString(entry.kind) !== "comment") return undefined;
+  const revision = asNumber(entry.revision);
+  if (revision === undefined || !Number.isInteger(revision) || revision <= 1) {
+    return undefined;
+  }
+  return revision;
+}
+
+export function isEditedComment(entry: JSONObject): boolean {
+  return getEditedCommentRevision(entry) !== undefined;
+}
 
 export interface DiscussionParentContext {
   parentId: string;

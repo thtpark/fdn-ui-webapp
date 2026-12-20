@@ -16,6 +16,7 @@ import {
 import type { JSONObject, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import {
+  getEditedCommentRevision,
   indexDiscussionEntriesById,
   resolveDiscussionParent,
   type DiscussionParentContext,
@@ -201,9 +202,10 @@ export const TaskWorkspace: React.FC = () => {
     : [];
 
   const combinedActivity = useMemo(() => {
-    const items: Array<{ kind: "comment" | "worklog" | "run"; ts: number; data: JSONObject }> = [];
+    const items: Array<{ kind: "comment" | "worklog" | "run" | "other"; ts: number; data: JSONObject }> = [];
     for (const d of discussionItems) {
-      const k = asString(d.kind) === "worklog" ? "worklog" : "comment";
+      const rawKind = asString(d.kind);
+      const k = rawKind === "worklog" ? "worklog" : rawKind === "comment" ? "comment" : "other";
       if (activityFilter === "all" || activityFilter === k) {
         items.push({ kind: k, ts: asNumber(d.created_at) ?? 0, data: d });
       }
@@ -583,6 +585,13 @@ export const TaskWorkspace: React.FC = () => {
                     }
                     const authorId = asString(item.data.author_id) ?? "";
                     const isMine = authorId === snapshot.actor?.id;
+                    const isCommentEntry =
+                      item.kind === "comment" && asString(item.data.kind) === "comment";
+                    const editedRevision = isCommentEntry
+                      ? getEditedCommentRevision(item.data)
+                      : undefined;
+                    const entryBadgeLabel =
+                      item.kind === "other" ? (asString(item.data.kind) || "activity") : item.kind;
                     const parentContext = resolveDiscussionParent(
                       item.data,
                       loadedDiscussionById,
@@ -610,9 +619,18 @@ export const TaskWorkspace: React.FC = () => {
                         <div className="row-between">
                           <div className="row">
                             <strong>{resolveEntityLabel(authorId)}</strong>
-                            <StateBadge text={item.kind} />
+                            <StateBadge text={entryBadgeLabel} />
                             <EntityTimestamp seconds={item.ts} />
-                            {asNumber(item.data.edited_at) && <span className="small muted">(edited)</span>}
+                            {editedRevision !== undefined && (
+                              <span
+                                className="small muted"
+                                data-edited-comment="true"
+                                data-comment-revision={editedRevision}
+                                title={`Edited · Rev ${editedRevision}`}
+                              >
+                                (edited) · Rev {editedRevision}
+                              </span>
+                            )}
                           </div>
                           <div className="row">
                             <button
@@ -630,7 +648,7 @@ export const TaskWorkspace: React.FC = () => {
                             >
                               Reply
                             </button>
-                            {isMine && item.kind === "comment" && (
+                            {isMine && isCommentEntry && (
                               <button
                                 type="button"
                                 className="btn btn-sm btn-ghost"

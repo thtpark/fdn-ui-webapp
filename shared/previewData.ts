@@ -8,6 +8,7 @@ import type {
 } from "./types.js";
 import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
 import { queryKey } from "./commands.js";
+import { encodeBase64, FILE_CHUNK_SIZE, sha256HexSync } from "./fileIntegrity.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -48,6 +49,8 @@ export class PreviewCLIEngine {
   private entries: JSONObject[] = [];
   private mentions: JSONObject[] = [];
   private files: JSONObject[] = [];
+  private fileContents = new Map<string, Uint8Array>();
+  private fileDownloadReceipts = new Map<string, JSONObject>();
   private publications: JSONObject[] = [];
   private notes: Record<string, JSONObject> = {};
   private noteHistories: Record<string, JSONObject[]> = {};
@@ -497,33 +500,49 @@ export class PreviewCLIEngine {
       },
     ];
 
-function encodeUtf8Base64(text: string): string {
-  if (typeof globalThis.Buffer !== "undefined") {
-    return globalThis.Buffer.from(text, "utf8").toString("base64");
-  }
-  const bytes = new TextEncoder().encode(text);
-  let binary = "";
-  for (const b of bytes) binary += String.fromCharCode(b);
-  return btoa(binary);
-}
-
-    // Files (with crisp SVG preview image for latency chart)
+    // Files (with real content bytes, SHA-256 digests, and a multi-chunk fixture)
+    const encoder = new TextEncoder();
     const chartSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320" viewBox="0 0 640 320"><rect width="640" height="320" rx="14" fill="#181526"/><text x="28" y="42" fill="#e8e2fa" font-family="system-ui,sans-serif" font-size="18" font-weight="600">Fieldwork Localhost API Latency (ms)</text><g stroke="#2e2748" stroke-width="1"><line x1="48" y1="80" x2="600" y2="80"/><line x1="48" y1="140" x2="600" y2="140"/><line x1="48" y1="200" x2="600" y2="200"/><line x1="48" y1="260" x2="600" y2="260"/></g><polyline fill="none" stroke="#9b87e8" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" points="48,220 120,198 192,204 264,172 336,160 408,150 480,126 552,118 600,110"/><circle cx="600" cy="110" r="6" fill="#d8cefa"/><text x="48" y="294" fill="#9a91b8" font-family="system-ui,sans-serif" font-size="13">P50: 14ms · P95: 36ms · P99: 49ms · Verified local preview</text></svg>`;
-    const chartDataUrl = `data:image/svg+xml;base64,${encodeUtf8Base64(chartSvg)}`;
+    const chartBytes = encoder.encode(chartSvg);
+    const chartDataUrl = `data:image/svg+xml;base64,${encodeBase64(chartBytes)}`;
+
+    const specText =
+      "# Foundation Linux Architecture\n\n- Localhost-only server bound strictly to 127.0.0.1\n- Electron .deb and AppImage packaging for Ubuntu\n- Verified multi-chunk file download and digest checks\n";
+    const specBytes = encoder.encode(specText);
+
+    // Build a deterministic 3-chunk (~540 KiB) JSON payload for multi-chunk export verification
+    const reportEntries: string[] = [];
+    for (let i = 0; i < 6500; i++) {
+      reportEntries.push(
+        `{"sample":${i},"agent":"${PREVIEW_IDS.ember}","latency_ms":${12 + (i % 37)},"ok":true}`,
+      );
+    }
+    const reportJson = `{"fixture":"multi-chunk-preview","samples":[${reportEntries.join(",")}]}\n`;
+    const reportBytes = encoder.encode(reportJson);
+
+    this.fileContents.set(PREVIEW_IDS.fileChart, chartBytes);
+    this.fileContents.set(PREVIEW_IDS.fileSpec, specBytes);
+    this.fileContents.set(PREVIEW_IDS.fileReport, reportBytes);
 
     this.files = [
       {
         id: PREVIEW_IDS.fileChart,
         name: "latency-benchmark-p95.svg",
+        media_type: "image/svg+xml",
         mime_type: "image/svg+xml",
-        size: 18420,
+        size: chartBytes.byteLength,
+        uploaded_bytes: chartBytes.byteLength,
         owner_id: PREVIEW_IDS.atlas,
         recipient_id: null,
+        state: "ready",
+        team_readable: true,
         published: true,
         shared_with: [PREVIEW_IDS.mira, PREVIEW_IDS.ember],
         deleted: false,
+        delete_after_download: false,
         auto_delete_after_download: false,
-        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        sha256: sha256HexSync(chartBytes),
+        revision: 2,
         created_at: now - 600,
         published_at: now - 580,
         preview_url: chartDataUrl,
@@ -531,31 +550,44 @@ function encodeUtf8Base64(text: string): string {
       {
         id: PREVIEW_IDS.fileSpec,
         name: "linux-electron-architecture.md",
+        media_type: "text/markdown",
         mime_type: "text/markdown",
-        size: 9420,
+        size: specBytes.byteLength,
+        uploaded_bytes: specBytes.byteLength,
         owner_id: PREVIEW_IDS.mira,
         recipient_id: null,
+        state: "ready",
+        team_readable: true,
         published: true,
         shared_with: [PREVIEW_IDS.atlas, PREVIEW_IDS.ember],
         deleted: false,
+        delete_after_download: false,
         auto_delete_after_download: false,
-        sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        sha256: sha256HexSync(specBytes),
+        revision: 2,
         created_at: now - 5200,
         published_at: now - 5100,
-        text_preview: "# Foundation Linux Architecture\n\n- Localhost-only server bound strictly to 127.0.0.1\n- Electron .deb and AppImage packaging for Ubuntu",
+        text_preview: specText,
       },
       {
         id: PREVIEW_IDS.fileReport,
         name: "worker-health-transfer.json",
+        media_type: "application/json",
         mime_type: "application/json",
-        size: 4210,
+        size: reportBytes.byteLength,
+        uploaded_bytes: reportBytes.byteLength,
         owner_id: PREVIEW_IDS.ember,
+        transfer_to: PREVIEW_IDS.mira,
         recipient_id: PREVIEW_IDS.mira,
+        state: "ready",
+        team_readable: false,
         published: false,
         shared_with: [PREVIEW_IDS.mira],
         deleted: false,
+        delete_after_download: true,
         auto_delete_after_download: true,
-        sha256: "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+        sha256: sha256HexSync(reportBytes),
+        revision: 2,
         created_at: now - 2400,
         published_at: null,
       },
@@ -1350,6 +1382,32 @@ function encodeUtf8Base64(text: string): string {
         if (!found) throw { code: "not-found", message: `File ${q.id} not found.`, retryable: false };
         return ok(found);
       }
+      case "fileChunk": {
+        const found = this.files.find((f) => f.id === q.id);
+        if (!found) throw { code: "not-found", message: `File ${q.id} not found.`, retryable: false };
+        if (asBool(found.deleted) || asString(found.state) !== "ready") {
+          throw { code: "prerequisite", message: "File content is not available.", retryable: false };
+        }
+        const content = this.fileContents.get(q.id ?? "");
+        if (!content) {
+          throw { code: "prerequisite", message: "File content is not available.", retryable: false };
+        }
+        const offset = q.offset ?? 0;
+        if (offset < 0 || offset % FILE_CHUNK_SIZE !== 0 || offset >= content.byteLength) {
+          throw {
+            code: "invalid",
+            message: "Download offset must select an existing aligned chunk.",
+            retryable: false,
+          };
+        }
+        const slice = content.subarray(offset, Math.min(offset + FILE_CHUNK_SIZE, content.byteLength));
+        return ok({
+          file_id: q.id ?? "",
+          offset,
+          data: encodeBase64(slice),
+          sha256: sha256HexSync(slice),
+        });
+      }
       case "publications": {
         let list = this.publications.filter((p) => (q.archived ? true : !asBool(p.archived)));
         if (q.publication_kind) list = list.filter((p) => p.kind === q.publication_kind);
@@ -1906,7 +1964,55 @@ function encodeUtf8Base64(text: string): string {
         const f = this.files.find((x) => x.id === mutation.target);
         if (!f) throw { code: "not-found", message: "File not found.", retryable: false };
         f.deleted = true;
+        f.state = "deleted";
+        this.fileContents.delete(mutation.target ?? "");
         result = f;
+        break;
+      }
+      case "fileDownloaded": {
+        const f = this.files.find((x) => x.id === mutation.target);
+        if (!f) throw { code: "not-found", message: "File not found.", retryable: false };
+        const reqSize = asNumber(body.size);
+        const reqSha = asString(body.sha256);
+        if (reqSize !== asNumber(f.size) || reqSha !== asString(f.sha256)) {
+          throw {
+            code: "invalid",
+            message: "Download receipt must attest the exact verified size and SHA-256.",
+            retryable: false,
+          };
+        }
+        const prior = this.fileDownloadReceipts.get(mutation.target ?? "");
+        if (prior) {
+          result = prior;
+          break;
+        }
+        if (asBool(f.deleted) || asString(f.state) !== "ready") {
+          throw {
+            code: "prerequisite",
+            message: "Unavailable content cannot acquire a new download receipt.",
+            retryable: false,
+          };
+        }
+        const autoDelete =
+          (asBool(f.delete_after_download) ?? asBool(f.auto_delete_after_download) ?? false) &&
+          (asString(f.transfer_to) ?? asString(f.recipient_id)) === PREVIEW_IDS.mira;
+        if (autoDelete) {
+          f.deleted = true;
+          f.state = "deleted";
+          this.fileContents.delete(mutation.target ?? "");
+        }
+        const receipt: JSONObject = {
+          file_id: asString(f.id) ?? "",
+          reader_id: PREVIEW_IDS.mira,
+          size: reqSize ?? 0,
+          sha256: reqSha ?? "",
+          received_at: now,
+          notification_id:
+            asString(f.owner_id) !== PREVIEW_IDS.mira ? makeHexId("message", 95000 + this.seq++) : "",
+          content_deleted: autoDelete,
+        };
+        this.fileDownloadReceipts.set(mutation.target ?? "", receipt);
+        result = receipt;
         break;
       }
       case "publicationCreate": {

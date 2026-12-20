@@ -19,6 +19,14 @@ import type {
 import { asNumber, asString, extractItems } from "@shared/types";
 import { queryKey } from "@shared/commands";
 import {
+  uploadFileWithContract,
+  type FileSliceSource,
+  type FileUploadOutcome,
+  type FileUploadProgress,
+  type FileUploadResumeState,
+  type FileUploadVisibility,
+} from "@shared/fileUpload";
+import {
   DEFAULT_TASK_FILTERS,
   type SavedTaskFilter,
   type TaskFilters,
@@ -103,6 +111,15 @@ export interface AppContextValue {
     mutation: Mutation,
     opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
   ) => Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }>;
+  executeFileUpload: (params: {
+    file: File;
+    visibility: FileUploadVisibility;
+    recipientId?: string;
+    autoDelete?: boolean;
+    resumeState?: FileUploadResumeState | null;
+    signal?: AbortSignal;
+    onProgress?: (progress: FileUploadProgress) => void;
+  }) => Promise<FileUploadOutcome>;
   acknowledgeRoomRead: (roomId: string, upToMessageId?: string) => Promise<void>;
   proposals: ProposalRecord[];
   refreshProposals: () => Promise<void>;
@@ -151,6 +168,33 @@ export interface AppContextValue {
 }
 
 const EMPTY_RESOURCE: ResourceState = { loading: false, warnings: [] };
+
+async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === "function") {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  return new Promise<Uint8Array>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(new Uint8Array(reader.result));
+      } else {
+        reject(new Error("Could not read selected file bytes."));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("Could not read selected file bytes."));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+function fileToSliceSource(file: File): FileSliceSource {
+  return {
+    name: file.name,
+    type: file.type,
+    size: file.size,
+    sliceBytes: (start, end) => readBlobBytes(file.slice(start, end)),
+  };
+}
 
 const AppContext = createContext<AppContextValue | null>(null);
 
@@ -485,6 +529,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     },
     [loadResource, refreshProposals],
+  );
+
+  const executeFileUpload = useCallback(
+    async (params: {
+      file: File;
+      visibility: FileUploadVisibility;
+      recipientId?: string;
+      autoDelete?: boolean;
+      resumeState?: FileUploadResumeState | null;
+      signal?: AbortSignal;
+      onProgress?: (progress: FileUploadProgress) => void;
+    }): Promise<FileUploadOutcome> => {
+      setWriting(true);
+      try {
+        return await uploadFileWithContract({
+          source: fileToSliceSource(params.file),
+          visibility: params.visibility,
+          recipientId: params.recipientId,
+          autoDelete: params.autoDelete,
+          actorId: snapshot.actor?.id,
+          resumeState: params.resumeState,
+          signal: params.signal,
+          onProgress: params.onProgress,
+          mutate: async (mutation, operationId) => {
+            const res = await api.mutate(
+              { mutation, operationId },
+              { signal: params.signal },
+            );
+            setSnapshot(res.snapshot);
+            return { data: res.response.data };
+          },
+        });
+      } finally {
+        await Promise.all([
+          loadResource({ kind: "files", archived: false }).catch(() => {}),
+          refreshProposals().catch(() => {}),
+        ]);
+        setWriting(false);
+      }
+    },
+    [loadResource, refreshProposals, snapshot.actor?.id],
   );
 
   const saveTaskFilter = useCallback(
@@ -848,6 +933,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     loadResource,
     refreshCore,
     executeMutation,
+    executeFileUpload,
     acknowledgeRoomRead,
     proposals,
     refreshProposals,

@@ -330,6 +330,7 @@ export function supportsExactReplay(mutation: Mutation): boolean {
     "agentAdd",
     "assistanceOpen",
     "sharingOpen",
+    "filePutChunk",
   ].includes(mutation.kind);
 }
 

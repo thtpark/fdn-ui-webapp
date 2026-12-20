@@ -8,6 +8,15 @@ import type {
 } from "./types.js";
 import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
 import { queryKey } from "./commands.js";
+import {
+  base64ToBytes,
+  bytesToBase64,
+  FILE_CHUNK_SIZE,
+  isValidSha256Hex,
+  sha256Hex,
+  StreamingSha256,
+  validateFileBeginBody,
+} from "./fileUpload.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -48,6 +57,7 @@ export class PreviewCLIEngine {
   private entries: JSONObject[] = [];
   private mentions: JSONObject[] = [];
   private files: JSONObject[] = [];
+  private fileChunks = new Map<string, Map<number, { data: Uint8Array; sha256: string }>>();
   private publications: JSONObject[] = [];
   private notes: Record<string, JSONObject> = {};
   private noteHistories: Record<string, JSONObject[]> = {};
@@ -515,48 +525,72 @@ function encodeUtf8Base64(text: string): string {
       {
         id: PREVIEW_IDS.fileChart,
         name: "latency-benchmark-p95.svg",
+        media_type: "image/svg+xml",
         mime_type: "image/svg+xml",
         size: 18420,
+        uploaded_bytes: 18420,
+        state: "ready",
+        revision: 2,
         owner_id: PREVIEW_IDS.atlas,
+        transfer_to: "",
         recipient_id: null,
+        team_readable: true,
         published: true,
         shared_with: [PREVIEW_IDS.mira, PREVIEW_IDS.ember],
         deleted: false,
+        delete_after_download: false,
         auto_delete_after_download: false,
         sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         created_at: now - 600,
+        finalized_at: now - 590,
         published_at: now - 580,
         preview_url: chartDataUrl,
       },
       {
         id: PREVIEW_IDS.fileSpec,
         name: "linux-electron-architecture.md",
+        media_type: "text/markdown",
         mime_type: "text/markdown",
         size: 9420,
+        uploaded_bytes: 9420,
+        state: "ready",
+        revision: 2,
         owner_id: PREVIEW_IDS.mira,
+        transfer_to: "",
         recipient_id: null,
+        team_readable: true,
         published: true,
         shared_with: [PREVIEW_IDS.atlas, PREVIEW_IDS.ember],
         deleted: false,
+        delete_after_download: false,
         auto_delete_after_download: false,
         sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
         created_at: now - 5200,
+        finalized_at: now - 5150,
         published_at: now - 5100,
         text_preview: "# Foundation Linux Architecture\n\n- Localhost-only server bound strictly to 127.0.0.1\n- Electron .deb and AppImage packaging for Ubuntu",
       },
       {
         id: PREVIEW_IDS.fileReport,
         name: "worker-health-transfer.json",
+        media_type: "application/json",
         mime_type: "application/json",
         size: 4210,
+        uploaded_bytes: 4210,
+        state: "ready",
+        revision: 2,
         owner_id: PREVIEW_IDS.ember,
+        transfer_to: PREVIEW_IDS.mira,
         recipient_id: PREVIEW_IDS.mira,
+        team_readable: false,
         published: false,
         shared_with: [PREVIEW_IDS.mira],
         deleted: false,
+        delete_after_download: true,
         auto_delete_after_download: true,
         sha256: "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
         created_at: now - 2400,
+        finalized_at: now - 2380,
         published_at: null,
       },
     ];
@@ -1342,13 +1376,45 @@ function encodeUtf8Base64(text: string): string {
       case "knowledgeHistory":
         return ok({ items: [] });
       case "files": {
-        const list = this.files.filter((f) => (q.archived ? true : !asBool(f.deleted)));
+        const list = this.files.filter((f) =>
+          q.archived ? true : !asBool(f.deleted) && asString(f.state) !== "deleted",
+        );
         return ok({ items: list, next_cursor: null });
       }
       case "file": {
         const found = this.files.find((f) => f.id === q.id);
         if (!found) throw { code: "not-found", message: `File ${q.id} not found.`, retryable: false };
         return ok(found);
+      }
+      case "fileChunk": {
+        const found = this.files.find((f) => f.id === q.id);
+        if (!found) throw { code: "not-found", message: `File ${q.id} not found.`, retryable: false };
+        if (asString(found.state) !== "ready") {
+          throw { code: "prerequisite", message: "File content is not available.", retryable: false };
+        }
+        const offset = q.offset ?? 0;
+        const size = asNumber(found.size) ?? 0;
+        if (offset < 0 || offset % FILE_CHUNK_SIZE !== 0 || offset >= size) {
+          throw {
+            code: "invalid",
+            message: "Download offset must select an existing aligned chunk.",
+            retryable: false,
+          };
+        }
+        const chunk = this.fileChunks.get(asString(found.id) ?? "")?.get(offset);
+        if (!chunk) {
+          throw {
+            code: "not-found",
+            message: `Preview chunk at offset ${offset} is not available.`,
+            retryable: false,
+          };
+        }
+        return ok({
+          file_id: asString(found.id) ?? "",
+          offset,
+          data: bytesToBase64(chunk.data),
+          sha256: chunk.sha256,
+        });
       }
       case "publications": {
         let list = this.publications.filter((p) => (q.archived ? true : !asBool(p.archived)));
@@ -1525,8 +1591,20 @@ function encodeUtf8Base64(text: string): string {
           retryable: false,
         };
       }
+      let replayed = existing.result;
+      if (
+        ["fileBegin", "fileFinalize", "filePublish", "fileGrant", "fileDelete"].includes(
+          mutation.kind,
+        )
+      ) {
+        const fileId = entityIdOf(existing.result);
+        const liveFile = fileId ? this.files.find((f) => f.id === fileId) : undefined;
+        if (liveFile) {
+          replayed = { ...liveFile };
+        }
+      }
       return {
-        data: existing.result,
+        data: replayed,
         operation_id: operationId,
         warnings: ["Replayed exact preview receipt."],
       };
@@ -1860,34 +1938,231 @@ function encodeUtf8Base64(text: string): string {
         break;
       }
       case "fileBegin": {
+        const decl = validateFileBeginBody(body);
+        if (decl.transfer_to) {
+          if (decl.transfer_to === PREVIEW_IDS.mira) {
+            throw {
+              code: "invalid",
+              message: "transfer recipient must be a different agent",
+              retryable: false,
+            };
+          }
+          const recipient = this.agents.find(
+            (a) => asString(a.id) === decl.transfer_to && asBool(a.active) !== false,
+          );
+          if (!recipient) {
+            throw {
+              code: "not-found",
+              message: `transfer recipient ${decl.transfer_to} is not an active agent`,
+              retryable: false,
+            };
+          }
+        }
         const id = makeHexId("file", 80000 + this.seq++);
         const f: JSONObject = {
           id,
-          name: asString(body.name) || "upload.bin",
-          mime_type: asString(body.mime_type) || "application/octet-stream",
-          size: asNumber(body.size) ?? 0,
+          name: decl.name,
+          media_type: decl.media_type,
+          size: decl.size,
+          sha256: decl.sha256,
           owner_id: PREVIEW_IDS.mira,
-          recipient_id: asString(body.recipient_id) ?? null,
-          published: asBool(body.published) ?? false,
-          shared_with: asArray(body.shared_with) ?? [],
-          deleted: false,
-          auto_delete_after_download: asBool(body.auto_delete_after_download) ?? false,
-          sha256: "preview-sha256-" + id.slice(-12),
+          state: "uploading",
+          uploaded_bytes: 0,
+          team_readable: false,
+          delete_after_download: decl.delete_after_download,
+          revision: 1,
           created_at: now,
-          published_at: asBool(body.published) ? now : null,
-          preview_url: asString(body.preview_url) ?? null,
-          text_preview: asString(body.text_preview) ?? null,
+          ...(decl.transfer_to ? { transfer_to: decl.transfer_to } : {}),
         };
         this.files.unshift(f);
-        result = f;
+        this.fileChunks.set(id, new Map());
+        result = { ...f };
+        break;
+      }
+      case "filePutChunk": {
+        const f = this.files.find((x) => x.id === mutation.target);
+        if (!f) throw { code: "not-found", message: "File not found.", retryable: false };
+        if (asString(f.owner_id) !== PREVIEW_IDS.mira) {
+          throw {
+            code: "permission-denied",
+            message: "only the file's owner may upload chunks",
+            retryable: false,
+          };
+        }
+        if (asString(f.state) !== "uploading") {
+          throw {
+            code: "prerequisite",
+            message: "file is not an active staged upload",
+            retryable: false,
+          };
+        }
+        for (const key of Object.keys(body)) {
+          if (!["offset", "data", "sha256", "operation_id", "expected_revision"].includes(key)) {
+            throw {
+              code: "invalid",
+              message: `Unsupported file chunk field "${key}".`,
+              retryable: false,
+            };
+          }
+        }
+        const offset = asNumber(body.offset);
+        const encoded = asString(body.data);
+        const digest = asString(body.sha256) ?? "";
+        if (
+          offset === undefined ||
+          !Number.isInteger(offset) ||
+          offset < 0 ||
+          offset % FILE_CHUNK_SIZE !== 0 ||
+          !encoded ||
+          !isValidSha256Hex(digest)
+        ) {
+          throw {
+            code: "invalid",
+            message: "chunk requires an aligned offset, bounded bytes and their exact SHA-256",
+            retryable: false,
+          };
+        }
+        let decoded: Uint8Array;
+        try {
+          decoded = base64ToBytes(encoded);
+        } catch {
+          throw {
+            code: "invalid",
+            message: "chunk data must be valid base64",
+            retryable: false,
+          };
+        }
+        if (
+          decoded.length === 0 ||
+          decoded.length > FILE_CHUNK_SIZE ||
+          sha256Hex(decoded) !== digest
+        ) {
+          throw {
+            code: "invalid",
+            message: "chunk requires an aligned offset, bounded bytes and their exact SHA-256",
+            retryable: false,
+          };
+        }
+        const fileSize = asNumber(f.size) ?? 0;
+        const uploadedBytes = asNumber(f.uploaded_bytes) ?? 0;
+        if (
+          offset + decoded.length > fileSize ||
+          (decoded.length !== FILE_CHUNK_SIZE && offset + decoded.length !== fileSize)
+        ) {
+          throw {
+            code: "invalid",
+            message: "chunk must fit the declared file and only the last chunk may be short",
+            retryable: false,
+          };
+        }
+        const fileId = asString(f.id) ?? "";
+        const chunks = this.fileChunks.get(fileId) ?? new Map();
+        this.fileChunks.set(fileId, chunks);
+        if (offset < uploadedBytes) {
+          const prev = chunks.get(offset);
+          if (!prev || prev.sha256 !== digest || prev.data.length !== decoded.length) {
+            throw { code: "conflict", message: "committed chunk bytes are immutable", retryable: false };
+          }
+          result = { file_id: fileId, uploaded_bytes: uploadedBytes };
+          break;
+        }
+        if (offset !== uploadedBytes) {
+          throw {
+            code: "conflict",
+            message: "upload offset changed; inspect the staged file before resuming",
+            retryable: false,
+          };
+        }
+        chunks.set(offset, { data: decoded, sha256: digest });
+        const nextUploaded = offset + decoded.length;
+        f.uploaded_bytes = nextUploaded;
+        result = { file_id: fileId, uploaded_bytes: nextUploaded };
+        break;
+      }
+      case "fileFinalize": {
+        const f = this.files.find((x) => x.id === mutation.target);
+        if (!f) throw { code: "not-found", message: "File not found.", retryable: false };
+        if (asString(f.owner_id) !== PREVIEW_IDS.mira) {
+          throw {
+            code: "permission-denied",
+            message: "only the file's owner may finalize, publish, grant, revoke or delete it",
+            retryable: false,
+          };
+        }
+        const reason = (asString(body.reason) ?? "").trim();
+        if (!reason) {
+          throw { code: "invalid", message: "finalization reason is required", retryable: false };
+        }
+        if (asString(f.state) !== "uploading") {
+          throw {
+            code: "prerequisite",
+            message: "only an active staged upload can be finalized",
+            retryable: false,
+          };
+        }
+        const fileSize = asNumber(f.size) ?? 0;
+        const uploadedBytes = asNumber(f.uploaded_bytes) ?? 0;
+        if (uploadedBytes !== fileSize) {
+          throw { code: "prerequisite", message: "upload is incomplete", retryable: false };
+        }
+        const fileId = asString(f.id) ?? "";
+        const chunks = this.fileChunks.get(fileId) ?? new Map();
+        const hasher = new StreamingSha256();
+        let verifiedSize = 0;
+        for (let off = 0; off < fileSize; off += FILE_CHUNK_SIZE) {
+          const entry = chunks.get(off);
+          if (!entry) {
+            throw { code: "internal", message: "staged chunk integrity failed", retryable: false };
+          }
+          hasher.update(entry.data);
+          verifiedSize += entry.data.length;
+        }
+        if (verifiedSize !== fileSize || hasher.digestHex() !== asString(f.sha256)) {
+          throw {
+            code: "invalid",
+            message: "uploaded file size or SHA-256 does not match its immutable declaration",
+            retryable: false,
+          };
+        }
+        f.state = "ready";
+        f.finalized_at = now;
+        f.revision = (asNumber(f.revision) ?? 1) + 1;
+        const recipient = asString(f.transfer_to);
+        if (recipient) {
+          const current = (asArray(f.shared_with) ?? []).map((x) => asString(x) ?? "");
+          f.shared_with = Array.from(new Set([...current, recipient]));
+        }
+        result = { ...f };
         break;
       }
       case "filePublish": {
         const f = this.files.find((x) => x.id === mutation.target);
         if (!f) throw { code: "not-found", message: "File not found.", retryable: false };
-        f.published = true;
-        f.published_at = now;
-        result = f;
+        if (asString(f.state) && asString(f.state) !== "ready") {
+          throw {
+            code: "prerequisite",
+            message: "only a ready retained file, not a designated private transfer, may be published to the team",
+            retryable: false,
+          };
+        }
+        if (asString(f.transfer_to)) {
+          throw {
+            code: "prerequisite",
+            message: "only a ready retained file, not a designated private transfer, may be published to the team",
+            retryable: false,
+          };
+        }
+        if (mutation.revision && mutation.revision !== (asNumber(f.revision) ?? 1)) {
+          throw { code: "conflict", message: "file revision changed", retryable: false };
+        }
+        if (!asBool(f.team_readable)) {
+          f.team_readable = true;
+          f.published = true;
+          f.published_at = now;
+          f.published_by = PREVIEW_IDS.mira;
+          f.revision = (asNumber(f.revision) ?? 1) + 1;
+        }
+        result = { ...f };
         break;
       }
       case "fileGrant": {
@@ -1906,7 +2181,11 @@ function encodeUtf8Base64(text: string): string {
         const f = this.files.find((x) => x.id === mutation.target);
         if (!f) throw { code: "not-found", message: "File not found.", retryable: false };
         f.deleted = true;
-        result = f;
+        f.state = "deleted";
+        f.deleted_at = now;
+        f.revision = (asNumber(f.revision) ?? 1) + 1;
+        this.fileChunks.delete(asString(f.id) ?? "");
+        result = { ...f };
         break;
       }
       case "publicationCreate": {

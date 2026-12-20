@@ -308,6 +308,8 @@ export class PreviewCLIEngine {
         const author = entryAuthors[i % entryAuthors.length];
         const ts = now - (60 - i) * 320;
         const topic = sampleTopics[i % sampleTopics.length];
+        const editedComment = !isWorklog && i % 9 === 0;
+        const revision = editedComment ? (i % 36 === 0 ? 2 : 3) : 1;
         this.entries.push({
           id,
           task_id: t,
@@ -315,9 +317,9 @@ export class PreviewCLIEngine {
           author_id: author,
           body: `${isWorklog ? "Worklog" : "Comment"} #${i + 1}: ${topic}`,
           parent_id: !isWorklog && i > 0 && i % 5 === 0 ? prevCommentId : null,
-          revision: 1,
+          revision,
           created_at: ts,
-          edited_at: i % 9 === 0 ? ts + 90 : null,
+          updated_at: editedComment ? ts + 90 : ts,
           attachments: i === 59 && t === PREVIEW_IDS.taskOnboarding ? [PREVIEW_IDS.fileChart] : [],
         });
         if (!isWorklog) prevCommentId = id;
@@ -1590,7 +1592,7 @@ function encodeUtf8Base64(text: string): string {
           parent_id: parentId,
           revision: 1,
           created_at: now,
-          edited_at: null,
+          updated_at: now,
           attachments: asArray(body.attachments) ?? [],
         };
         this.entries.push(entry);
@@ -1600,11 +1602,23 @@ function encodeUtf8Base64(text: string): string {
       case "commentEdit": {
         const idx = this.entries.findIndex((e) => e.id === mutation.target);
         if (idx === -1) throw { code: "not-found", message: "Comment not found.", retryable: false };
+        const current = this.entries[idx];
+        if (asString(current.kind) !== "comment") {
+          throw { code: "invalid", message: "Only comments can be edited.", retryable: false };
+        }
+        const currentRev = asNumber(current.revision) ?? 1;
+        if (mutation.revision === undefined || mutation.revision !== currentRev) {
+          throw {
+            code: "conflict",
+            message: "revision changed; read current state before deciding again",
+            retryable: false,
+          };
+        }
         this.entries[idx] = {
-          ...this.entries[idx],
-          body: asString(body.body) ?? this.entries[idx].body,
-          revision: (asNumber(this.entries[idx].revision) ?? 1) + 1,
-          edited_at: now,
+          ...current,
+          body: asString(body.body) ?? current.body,
+          revision: currentRev + 1,
+          updated_at: now,
         };
         result = this.entries[idx];
         break;

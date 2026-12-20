@@ -48,6 +48,7 @@ export class PreviewCLIEngine {
   private entries: JSONObject[] = [];
   private mentions: JSONObject[] = [];
   private files: JSONObject[] = [];
+  private fileChunks = new Map<string, { dataBase64: string; size: number; sha256: string }>();
   private publications: JSONObject[] = [];
   private notes: Record<string, JSONObject> = {};
   private noteHistories: Record<string, JSONObject[]> = {};
@@ -497,49 +498,58 @@ export class PreviewCLIEngine {
       },
     ];
 
-function encodeUtf8Base64(text: string): string {
-  if (typeof globalThis.Buffer !== "undefined") {
-    return globalThis.Buffer.from(text, "utf8").toString("base64");
-  }
-  const bytes = new TextEncoder().encode(text);
-  let binary = "";
-  for (const b of bytes) binary += String.fromCharCode(b);
-  return btoa(binary);
-}
+    // Deterministic 160x80 PNG latency chart for authorized file-chunk preview
+    const chartPngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAKAAAABQCAYAAACeXX40AAABnElEQVR4nO3b3UkDQRSG4TQhWIHeWYedWYQN2kUEYSEORjKb2Xzz81w8l7vMwstwWDin56eXM6Sc0gdgbQIkSoBECZAoARIlQKIESJQAiRIgUQIkSoBECZAoARIlQKIESJQAiRIgUQIkSoBEnd5e38+Q4gYkSoA08/nx9aPmGQGy2xZcqeYdAqTKtegEyCFuCW5PeBsB8svRwZUEuLia4FpFd0mAi0kHVxLgAnoKriTACfUcXEmAExgpuJIAB9TbHHcPAQ5gpuBKAuzQzMGVBNiJVYIrCTBk1eBKAnwQwf1NgAdZaY67hwAbEdw+dkLuUBNc+qy9cgNWcMO1J8B/CO54Arxgjnu8pQMUXN5yAQquL9MHKLi+TReg4MYyfIDmuLENF6Dg5jJEgIKbV5cBCm4dXQQouHVFAjTHsXlIgILjmkMCFBy3ahag4Nhjd4CCo4XqAAVHS80CTH8IY6reCdmCS+8SMIcufkSzLgESJUCiBEiUAIkSIFECJEqARAmQKAESJUCiBEiUAIkSIFECJEqARAmQKAESJUCivgHkdE/XfcbzWwAAAABJRU5ErkJggg==";
+    const chartPngSize = 469;
+    const chartPngSha256 = "a83cbce17dcbe8476c968babe625e293d767019e4447d51f83badbba98721b46";
 
-    // Files (with crisp SVG preview image for latency chart)
-    const chartSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320" viewBox="0 0 640 320"><rect width="640" height="320" rx="14" fill="#181526"/><text x="28" y="42" fill="#e8e2fa" font-family="system-ui,sans-serif" font-size="18" font-weight="600">Fieldwork Localhost API Latency (ms)</text><g stroke="#2e2748" stroke-width="1"><line x1="48" y1="80" x2="600" y2="80"/><line x1="48" y1="140" x2="600" y2="140"/><line x1="48" y1="200" x2="600" y2="200"/><line x1="48" y1="260" x2="600" y2="260"/></g><polyline fill="none" stroke="#9b87e8" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" points="48,220 120,198 192,204 264,172 336,160 408,150 480,126 552,118 600,110"/><circle cx="600" cy="110" r="6" fill="#d8cefa"/><text x="48" y="294" fill="#9a91b8" font-family="system-ui,sans-serif" font-size="13">P50: 14ms · P95: 36ms · P99: 49ms · Verified local preview</text></svg>`;
-    const chartDataUrl = `data:image/svg+xml;base64,${encodeUtf8Base64(chartSvg)}`;
+    this.fileChunks.set(PREVIEW_IDS.fileChart, {
+      dataBase64: chartPngBase64,
+      size: chartPngSize,
+      sha256: chartPngSha256,
+    });
 
     this.files = [
       {
         id: PREVIEW_IDS.fileChart,
-        name: "latency-benchmark-p95.svg",
-        mime_type: "image/svg+xml",
-        size: 18420,
+        name: "latency-benchmark-p95.png",
+        media_type: "image/png",
+        mime_type: "image/png",
+        size: chartPngSize,
+        uploaded_bytes: chartPngSize,
         owner_id: PREVIEW_IDS.atlas,
         recipient_id: null,
+        state: "ready",
+        team_readable: true,
         published: true,
         shared_with: [PREVIEW_IDS.mira, PREVIEW_IDS.ember],
         deleted: false,
+        delete_after_download: false,
         auto_delete_after_download: false,
-        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        sha256: chartPngSha256,
+        revision: 1,
         created_at: now - 600,
         published_at: now - 580,
-        preview_url: chartDataUrl,
       },
       {
         id: PREVIEW_IDS.fileSpec,
         name: "linux-electron-architecture.md",
+        media_type: "text/markdown",
         mime_type: "text/markdown",
         size: 9420,
+        uploaded_bytes: 9420,
         owner_id: PREVIEW_IDS.mira,
         recipient_id: null,
+        state: "ready",
+        team_readable: true,
         published: true,
         shared_with: [PREVIEW_IDS.atlas, PREVIEW_IDS.ember],
         deleted: false,
+        delete_after_download: false,
         auto_delete_after_download: false,
         sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        revision: 1,
         created_at: now - 5200,
         published_at: now - 5100,
         text_preview: "# Foundation Linux Architecture\n\n- Localhost-only server bound strictly to 127.0.0.1\n- Electron .deb and AppImage packaging for Ubuntu",
@@ -547,15 +557,21 @@ function encodeUtf8Base64(text: string): string {
       {
         id: PREVIEW_IDS.fileReport,
         name: "worker-health-transfer.json",
+        media_type: "application/json",
         mime_type: "application/json",
         size: 4210,
+        uploaded_bytes: 4210,
         owner_id: PREVIEW_IDS.ember,
         recipient_id: PREVIEW_IDS.mira,
+        state: "ready",
+        team_readable: false,
         published: false,
         shared_with: [PREVIEW_IDS.mira],
         deleted: false,
+        delete_after_download: true,
         auto_delete_after_download: true,
         sha256: "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+        revision: 1,
         created_at: now - 2400,
         published_at: null,
       },
@@ -818,7 +834,7 @@ function encodeUtf8Base64(text: string): string {
         id: "evt_002",
         sequence: 2,
         kind: "room.message",
-        summary: "Atlas shared latency-benchmark-p95.svg in Fieldwork project room.",
+        summary: "Atlas shared latency-benchmark-p95.png in Fieldwork project room.",
         room_id: PREVIEW_IDS.projectRoom,
         project_id: PREVIEW_IDS.project,
         actor_id: PREVIEW_IDS.atlas,
@@ -1349,6 +1365,29 @@ function encodeUtf8Base64(text: string): string {
         const found = this.files.find((f) => f.id === q.id);
         if (!found) throw { code: "not-found", message: `File ${q.id} not found.`, retryable: false };
         return ok(found);
+      }
+      case "fileChunk": {
+        const fileId = q.id ?? "";
+        const found = this.files.find((f) => f.id === fileId);
+        if (!found) throw { code: "not-found", message: `File ${fileId} not found.`, retryable: false };
+        if (asBool(found.deleted) || asString(found.state) !== "ready") {
+          throw { code: "prerequisite", message: "File content is not available.", retryable: false };
+        }
+        const chunk = this.fileChunks.get(fileId);
+        const offset = q.offset ?? 0;
+        if (!chunk || offset !== 0) {
+          throw {
+            code: "invalid",
+            message: "Download offset must select an existing aligned chunk.",
+            retryable: false,
+          };
+        }
+        return ok({
+          file_id: fileId,
+          offset: 0,
+          data: chunk.dataBase64,
+          sha256: chunk.sha256,
+        });
       }
       case "publications": {
         let list = this.publications.filter((p) => (q.archived ? true : !asBool(p.archived)));
@@ -1906,6 +1945,10 @@ function encodeUtf8Base64(text: string): string {
         const f = this.files.find((x) => x.id === mutation.target);
         if (!f) throw { code: "not-found", message: "File not found.", retryable: false };
         f.deleted = true;
+        f.state = "deleted";
+        if (typeof f.id === "string") {
+          this.fileChunks.delete(f.id);
+        }
         result = f;
         break;
       }

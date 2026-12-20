@@ -26,6 +26,7 @@ import { PrivateStore } from "./privateStore.js";
 import { discoverChatProviders, FounderChatService } from "./founderChatEngine.js";
 import { TerminalManager } from "./terminalManager.js";
 import { discoverInstalledCLIs, isValidExecutablePath, pickBestInstalledCLI } from "./cliDiscovery.js";
+import { InlineImageError, readAuthorizedInlineImage } from "./imagePreview.js";
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -117,6 +118,7 @@ export interface FoundationServerOptions {
   embeddedAssets?: Map<string, EmbeddedAsset>;
   initialPreview?: boolean;
   storeRoot?: string;
+  createCliAdapter?: (settings: ConnectionSettings) => AgentCLIAdapter;
 }
 
 export class FoundationLocalServer {
@@ -131,6 +133,7 @@ export class FoundationLocalServer {
   private unsubObserver: (() => void) | null = null;
   private connected = false;
   private preview = false;
+  private connectionEpoch = 0;
   private settings: ConnectionSettings;
   private version: JSONValue | undefined;
   private binding: IdentityBinding | undefined;
@@ -270,9 +273,10 @@ export class FoundationLocalServer {
     await this.disconnect();
     const preview = params.preview === true;
     this.preview = preview;
+    const useCustomAdapter = !preview && typeof this.options.createCliAdapter === "function";
     if (params.settings && !preview) {
       let nextSettings = { ...params.settings };
-      if (!isValidExecutablePath(nextSettings.executable)) {
+      if (!useCustomAdapter && !isValidExecutablePath(nextSettings.executable)) {
         const discovered = pickBestInstalledCLI();
         if (discovered && !nextSettings.executable.trim()) {
           nextSettings = {
@@ -283,7 +287,7 @@ export class FoundationLocalServer {
       }
       this.settings = nextSettings;
       this.store.saveSettings(this.settings);
-    } else if (!preview && !isValidExecutablePath(this.settings.executable)) {
+    } else if (!preview && !useCustomAdapter && !isValidExecutablePath(this.settings.executable)) {
       const discovered = pickBestInstalledCLI();
       if (discovered) {
         this.settings = {
@@ -299,7 +303,9 @@ export class FoundationLocalServer {
 
     const adapter: AgentCLIAdapter = preview
       ? new PreviewCLIAdapter()
-      : new LocalCLIAdapter(this.settings);
+      : this.options.createCliAdapter
+        ? this.options.createCliAdapter(this.settings)
+        : new LocalCLIAdapter(this.settings);
 
     try {
       const versionRes = await adapter.query({ kind: "version" });
@@ -330,17 +336,23 @@ export class FoundationLocalServer {
       this.actor = actor;
       this.availableCommands = commands;
       this.connected = true;
+      this.connectionEpoch += 1;
 
       this.unsubObserver = adapter.onObservation((event: ObservationEvent) => {
         if (event.type === "snapshot" && event.query.kind === "status") {
           try {
             const nextActor = parseAgentSnapshot(event.response.data);
+            const actorIdChanged = this.actor?.id !== nextActor.id;
             const changed =
               !this.actor ||
+              actorIdChanged ||
               this.actor.mode !== nextActor.mode ||
               this.actor.revision !== nextActor.revision ||
               this.actor.active !== nextActor.active;
             this.actor = nextActor;
+            if (actorIdChanged) {
+              this.connectionEpoch += 1;
+            }
             if (changed) {
               this.broadcastWs({ type: "connection_snapshot", snapshot: this.getConnectionSnapshot() });
             }
@@ -363,6 +375,7 @@ export class FoundationLocalServer {
   }
 
   public async disconnect(): Promise<ConnectionSnapshot> {
+    this.connectionEpoch += 1;
     if (this.unsubObserver) {
       this.unsubObserver();
       this.unsubObserver = null;
@@ -507,6 +520,124 @@ export class FoundationLocalServer {
     if (p === "/api/disconnect" && method === "POST") {
       const snapshot = await this.disconnect();
       return sendJson(res, 200, { ok: true, snapshot });
+    }
+
+    const filePreviewMatch = /^\/api\/files\/([^/]+)\/preview$/.exec(p);
+    if (filePreviewMatch && method === "GET") {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Expires", "0");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+
+      if (!this.cli || !this.connected || !this.binding || !this.actor) {
+        return sendJson(res, 401, {
+          ok: false,
+          error: {
+            code: "prerequisite",
+            reason: "disconnected",
+            message: "Connect to Foundation before previewing shared images.",
+            retryable: false,
+          },
+        });
+      }
+
+      const expectedActor = url.searchParams.get("actor");
+      const expectedInstance = url.searchParams.get("instance");
+      const expectedDevice = url.searchParams.get("device");
+      const expectedGeneration = url.searchParams.get("generation");
+      if (
+        (expectedActor && expectedActor !== this.actor.id) ||
+        (expectedInstance && expectedInstance !== this.binding.instance_id) ||
+        (expectedDevice && expectedDevice !== this.binding.device_id) ||
+        (expectedGeneration && Number(expectedGeneration) !== this.binding.generation)
+      ) {
+        return sendJson(res, 409, {
+          ok: false,
+          error: {
+            code: "conflict",
+            reason: "actor-changed",
+            message: "Connected actor changed; preview request rejected.",
+            retryable: false,
+          },
+        });
+      }
+
+      let fileId: string;
+      try {
+        fileId = decodeURIComponent(filePreviewMatch[1]);
+      } catch {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "invalid",
+            reason: "invalid-reference",
+            message: "Malformed shared file identifier.",
+            retryable: false,
+          },
+        });
+      }
+
+      const cli = this.cli;
+      const capturedEpoch = this.connectionEpoch;
+      const capturedActorId = this.actor.id;
+      const capturedBinding = { ...this.binding };
+      const isSessionCurrent = () =>
+        !req.destroyed &&
+        !res.writableEnded &&
+        this.connected &&
+        this.cli === cli &&
+        this.connectionEpoch === capturedEpoch &&
+        this.actor?.id === capturedActorId &&
+        this.binding?.instance_id === capturedBinding.instance_id &&
+        this.binding?.agent_id === capturedBinding.agent_id &&
+        this.binding?.device_id === capturedBinding.device_id &&
+        this.binding?.generation === capturedBinding.generation;
+
+      try {
+        const result = await readAuthorizedInlineImage({
+          cli,
+          fileId,
+          isSessionCurrent,
+        });
+        if (!isSessionCurrent()) {
+          return sendJson(res, 409, {
+            ok: false,
+            error: {
+              code: "conflict",
+              reason: "actor-changed",
+              message: "Connected actor changed before preview completed.",
+              retryable: false,
+            },
+          });
+        }
+        res.statusCode = 200;
+        res.setHeader("Content-Type", result.mediaType);
+        res.setHeader("Content-Length", String(result.bytes.length));
+        res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+        res.end(result.bytes);
+        return;
+      } catch (err) {
+        if (err instanceof InlineImageError) {
+          return sendJson(res, err.status, {
+            ok: false,
+            error: {
+              code: err.code,
+              reason: err.reason,
+              message: err.message,
+              retryable: err.retryable,
+            },
+          });
+        }
+        return sendJson(res, 500, {
+          ok: false,
+          error: {
+            code: "internal",
+            reason: "error",
+            message: "Could not render shared image preview.",
+            retryable: false,
+          },
+        });
+      }
     }
 
     if (p === "/api/query" && method === "POST") {

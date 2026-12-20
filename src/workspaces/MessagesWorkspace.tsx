@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import type { JSONObject } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import { extractAttachmentIds } from "@shared/imagePreview";
 import { useApp } from "../state/AppContext";
 import { formatRelative, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
@@ -576,9 +577,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
               const readBy = (asArray(msg.read_by) ?? [])
                 .map((x) => asString(asObject(x)?.agent_id) ?? asString(x) ?? "")
                 .filter((id) => id && id !== senderId);
-              const attIds = (asArray(msg.attachments) ?? [])
-                .map((a) => asString(asObject(a)?.id) ?? asString(a) ?? "")
-                .filter(Boolean);
+              const attIds = extractAttachmentIds(msg.attachments);
 
               return (
                 <div key={mid} className={`msg-bubble ${isMine ? "mine" : ""}`}>

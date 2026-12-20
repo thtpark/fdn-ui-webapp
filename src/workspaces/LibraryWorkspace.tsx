@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Activity, Book, Folder, Lock, Plus } from "lucide-react";
 import { LIBRARY_SECTIONS, type LibrarySection } from "@shared/navigation";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import { extractAttachmentIds } from "@shared/imagePreview";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, JSONInspector, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
@@ -319,7 +320,10 @@ const PublicationsView: React.FC = () => {
                   </button>
                 )}
               </div>
-              <MarkdownContent text={asString(pub.body) ?? ""} />
+              <MarkdownContent
+                text={asString(pub.body) ?? ""}
+                attachments={extractAttachmentIds(pub.attachments)}
+              />
               <div className="row wrap small muted">
                 <span>Creator: {resolveEntityLabel(asString(pub.creator_id) ?? "")}</span>
                 <span>· Rev {asNumber(pub.revision) ?? 1}</span>

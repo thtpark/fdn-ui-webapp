@@ -15,6 +15,7 @@ import {
   buildMutationArguments,
   buildReadArguments,
   isSubscribableQuery,
+  normalizeMutationStdinBody,
   queryKey,
   requiresProtectedTerminal,
   validateSettings,
@@ -446,7 +447,7 @@ export class LocalCLIAdapter implements AgentCLIAdapter {
       } satisfies CLIFailure);
     }
     const { args, usesStdin } = buildMutationArguments(m);
-    const stdinBody = m.kind === "cliCommand" ? m.body?.input ?? {} : m.body ?? {};
+    const stdinBody = usesStdin ? normalizeMutationStdinBody(m) : undefined;
     const run = async (): Promise<CLIResponse> => {
       const response = await this.spawnOnce(args, {
         stdin: usesStdin ? JSON.stringify(stdinBody) : undefined,

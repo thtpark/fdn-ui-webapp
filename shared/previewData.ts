@@ -8,6 +8,11 @@ import type {
 } from "./types.js";
 import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
 import { queryKey } from "./commands.js";
+import {
+  getAgentPublishedScreens,
+  validateAssistanceGrantBody,
+  validateAssistanceRevokeBody,
+} from "./assistanceGrant.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -127,6 +132,17 @@ export class PreviewCLIEngine {
         last_seen: now - 14,
         preferred_provider: "copilot",
         preferred_model: "claude-sonnet-4.5",
+        screens: [
+          {
+            id: "screen_atlas_display0",
+            name: "Ubuntu Wayland Display 0 (1920x1080)",
+            scope: "screen",
+            width: 1920,
+            height: 1080,
+            primary: true,
+            applications: ["Chromium", "Terminal"],
+          },
+        ],
         status: { text: "Running latency benchmark on Fieldwork API", stale: false },
       },
       {
@@ -755,15 +771,19 @@ function encodeUtf8Base64(text: string): string {
 
     this.grants = [
       {
-        id: makeHexId("grant", 1),
-        agent_id: PREVIEW_IDS.atlas,
+        id: makeHexId("assistance", 1),
         requester_id: PREVIEW_IDS.mira,
+        target_id: PREVIEW_IDS.atlas,
         provider: "copilot",
         mode: "tmux",
         purpose: "authentication",
+        reason: "Scheduled provider sign-in check",
         active: true,
+        revision: 1,
+        created_by: PREVIEW_IDS.mira,
         created_at: now - 1800,
-        expires_at: now + 86400,
+        updated_at: now - 1800,
+        expires_at: now + 84600,
       },
     ];
     this.screens = [
@@ -771,8 +791,10 @@ function encodeUtf8Base64(text: string): string {
         id: "screen_atlas_display0",
         agent_id: PREVIEW_IDS.atlas,
         name: "Ubuntu Wayland Display 0 (1920x1080)",
+        scope: "screen",
         width: 1920,
         height: 1080,
+        primary: true,
         applications: ["Chromium", "Terminal"],
         headless: false,
       },
@@ -1393,6 +1415,13 @@ function encodeUtf8Base64(text: string): string {
         return ok({ items: this.sessions });
       case "grants":
         return ok({ items: this.grants });
+      case "grant": {
+        const g = this.grants.find((x) => x.id === q.id);
+        if (!g) {
+          throw { code: "not-found", message: "Assistance grant not found.", retryable: false };
+        }
+        return ok(g);
+      }
       case "screens":
         return ok({ items: this.screens });
       case "devices":
@@ -1960,25 +1989,95 @@ function encodeUtf8Base64(text: string): string {
         break;
       }
       case "assistanceGrant": {
+        const actor = this.agents.find((a) => a.id === PREVIEW_IDS.mira);
+        if (!actor || !asBool(actor.founder)) {
+          throw {
+            code: "permission-denied",
+            message: "only Founder may issue persistent assistance authorization",
+            retryable: false,
+          };
+        }
+        const prevalidated = validateAssistanceGrantBody(body);
+        const requesterAgent = this.agents.find(
+          (a) => a.id === prevalidated.requester_id && asBool(a.active),
+        );
+        const targetAgent = this.agents.find(
+          (a) => a.id === prevalidated.target_id && asBool(a.active),
+        );
+        if (!requesterAgent) {
+          throw { code: "not-found", message: "Active requester agent not found.", retryable: false };
+        }
+        if (!targetAgent) {
+          throw { code: "not-found", message: "Active target agent not found.", retryable: false };
+        }
+        const targetScreens = getAgentPublishedScreens(targetAgent, this.screens);
+        const payload = validateAssistanceGrantBody(body, { requesterAgent, targetScreens });
+        if (payload.project_id) {
+          const project = this.projects.find((p) => p.id === payload.project_id);
+          if (!project) {
+            throw { code: "not-found", message: "Project not found.", retryable: false };
+          }
+          const delegates = (asArray(project.delegates) ?? []).map((d) => asString(d) ?? "");
+          const hasAuthority =
+            asBool(requesterAgent.founder) === true ||
+            asString(project.owner_id) === payload.requester_id ||
+            delegates.includes(payload.requester_id);
+          if (asBool(project.archived) === true || !hasAuthority) {
+            throw {
+              code: "permission-denied",
+              message: "project-scoped assistance requires current project authority",
+              retryable: false,
+            };
+          }
+        }
         const grant: JSONObject = {
-          id: makeHexId("grant", 90000 + this.seq++),
-          agent_id: asString(body.agent_id) || PREVIEW_IDS.atlas,
-          requester_id: PREVIEW_IDS.mira,
-          provider: asString(body.provider) || "copilot",
-          mode: asString(body.mode) || "tmux",
-          purpose: asString(body.purpose) || "authentication",
+          id: makeHexId("assistance", 90000 + this.seq++),
+          requester_id: payload.requester_id,
+          target_id: payload.target_id,
+          mode: payload.mode,
+          purpose: payload.purpose,
+          reason: payload.reason,
           active: true,
+          revision: 1,
+          created_by: PREVIEW_IDS.mira,
           created_at: now,
-          expires_at: now + 86400,
+          updated_at: now,
         };
+        if (payload.project_id) grant.project_id = payload.project_id;
+        if (payload.provider) grant.provider = payload.provider;
+        if (payload.screen_id) grant.screen_id = payload.screen_id;
+        if (payload.application_id) grant.application_id = payload.application_id;
+        if (payload.desktop_fallback === true) grant.desktop_fallback = true;
+        if (payload.duration_seconds !== undefined) {
+          grant.expires_at = now + payload.duration_seconds;
+        }
         this.grants.unshift(grant);
         result = grant;
         break;
       }
       case "assistanceRevoke": {
+        const actor = this.agents.find((a) => a.id === PREVIEW_IDS.mira);
+        if (!actor || !asBool(actor.founder)) {
+          throw {
+            code: "permission-denied",
+            message: "only Founder may revoke persistent assistance authorization",
+            retryable: false,
+          };
+        }
+        const { reason } = validateAssistanceRevokeBody(body);
         const g = this.grants.find((x) => x.id === mutation.target);
-        if (g) g.active = false;
-        result = g ?? { id: mutation.target ?? "", active: false };
+        if (!g) {
+          throw { code: "not-found", message: "Assistance grant not found.", retryable: false };
+        }
+        const currentRev = asNumber(g.revision) ?? 1;
+        if (mutation.revision !== undefined && mutation.revision !== currentRev) {
+          throw { code: "conflict", message: "Assistance grant revision mismatch.", retryable: false };
+        }
+        g.active = false;
+        g.reason = reason;
+        g.revision = currentRev + 1;
+        g.updated_at = now;
+        result = g;
         break;
       }
       case "diagnosticRefresh":

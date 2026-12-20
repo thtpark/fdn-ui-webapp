@@ -20,6 +20,11 @@ const FILE_UNSUPPORTED = "file_eeee1111222233334444555566667777";
 const FILE_SVG_200 = "file_ffff1111222233334444555566667777";
 const FILE_REVOCABLE = "file_99991111222233334444555566667777";
 const FILE_SLOW_RACE = "file_88881111222233334444555566667777";
+const FILE_UNSUPPORTED_JPEG = "file_77771111222233334444555566667777";
+const FILE_UNSUPPORTED_WEBP = "file_66661111222233334444555566667777";
+const FILE_DISGUISED_JPEG = "file_55551111222233334444555566667777";
+const FILE_JPEG_200 = "file_44441111222233334444555566667777";
+const FILE_WEBP_200 = "file_33331111222233334444555566667777";
 
 // Minimal valid 1x1 PNG bytes
 const TINY_PNG_BYTES = new Uint8Array([
@@ -479,6 +484,98 @@ describe("MarkdownContent inline shared image previews", () => {
     });
     expect(revokedUrls).toContain(createdUrl);
     expect(document.body.textContent).not.toContain("<script>");
+  });
+
+  it("renders safe Markdown fallbacks for rejected JPEG and WebP fixtures (HTTP 415/422 and client Content-Type guard) alongside a valid PNG control", async () => {
+    const corruptJpegBytes = new Uint8Array([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x0a, 0x03,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x12, 0x34,
+      0xff, 0xd9,
+    ]);
+    const corruptWebpBytes = new TextEncoder().encode("RIFF\x15\x00\x00\x00WEBPVP8L\x09\x00\x00\x00/12345678");
+
+    installFetchMock({
+      initialSnapshot: makeSnapshot(ACTOR_A, "Founder", 1),
+      onPreview: (fileId) => {
+        switch (fileId) {
+          case FILE_VALID_PNG:
+            return makeBinaryResponse(200, "image/png", TINY_PNG_BYTES);
+          case FILE_UNSUPPORTED_JPEG:
+            return makeJsonResponse(415, {
+              ok: false,
+              error: {
+                code: "invalid",
+                reason: "unsupported",
+                message: "File type is not supported for inline image preview.",
+              },
+            });
+          case FILE_UNSUPPORTED_WEBP:
+            return makeJsonResponse(415, {
+              ok: false,
+              error: {
+                code: "invalid",
+                reason: "unsupported",
+                message: "File type is not supported for inline image preview.",
+              },
+            });
+          case FILE_DISGUISED_JPEG:
+            return makeJsonResponse(422, {
+              ok: false,
+              error: {
+                code: "invalid",
+                reason: "corrupt",
+                message: "PNG signature or header is invalid.",
+              },
+            });
+          case FILE_JPEG_200:
+            // Client defense-in-depth: reject unallowlisted image/jpeg even on HTTP 200
+            return makeBinaryResponse(200, "image/jpeg", corruptJpegBytes);
+          case FILE_WEBP_200:
+            // Client defense-in-depth: reject unallowlisted image/webp even on HTTP 200
+            return makeBinaryResponse(200, "image/webp", corruptWebpBytes);
+          default:
+            return makeJsonResponse(404, { ok: false, error: { reason: "unavailable" } });
+        }
+      },
+    });
+
+    const markdown = [
+      `![Control PNG](foundation-file://${FILE_VALID_PNG})`,
+      `![Unsupported JPEG](foundation-file://${FILE_UNSUPPORTED_JPEG})`,
+      `![Unsupported WebP](foundation-file://${FILE_UNSUPPORTED_WEBP})`,
+      `![Disguised JPEG](foundation-file://${FILE_DISGUISED_JPEG})`,
+      `![Client Guard JPEG](foundation-file://${FILE_JPEG_200})`,
+      `![Client Guard WebP](foundation-file://${FILE_WEBP_200})`,
+    ].join("\n\n");
+
+    render(
+      <AppProvider>
+        <MarkdownContent text={markdown} />
+      </AppProvider>,
+    );
+
+    await waitFor(() => {
+      const imgs = screen.getAllByTestId("shared-markdown-image-img");
+      expect(imgs).toHaveLength(1);
+      expect(imgs[0].getAttribute("data-file-id")).toBe(FILE_VALID_PNG);
+
+      const fallbacks = screen.getAllByTestId("shared-markdown-image-fallback");
+      expect(fallbacks).toHaveLength(5);
+      expect(fallbacks.map((el) => el.getAttribute("data-fallback-reason"))).toEqual([
+        "unsupported",
+        "unsupported",
+        "corrupt",
+        "unsupported",
+        "unsupported",
+      ]);
+    });
+
+    // Only the valid PNG control received an <img> and blob: URL
+    expect(document.querySelectorAll("img")).toHaveLength(1);
+    expect(createdUrls).toHaveLength(1);
+    expect(document.body.textContent).not.toContain("WEBPVP8L");
+    expect(document.body.textContent).not.toContain("RIFF");
   });
 
   it("revokes blob URL and switches to denied fallback immediately when a live files snapshot removes a revoked file", async () => {

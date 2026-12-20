@@ -13,12 +13,14 @@ export const MAX_INLINE_IMAGE_DIMENSION = 16384;
 /** Maximum total decoded pixel count permitted (64 MP) to bound memory use. */
 export const MAX_INLINE_IMAGE_PIXELS = 64_000_000;
 
-/** Strictly non-executable raster image MIME types allowed inline. */
+/**
+ * Strictly non-executable raster image MIME types verified by a full
+ * server-side decoder before bytes are served. Unvalidated image formats
+ * (such as JPEG, GIF, WebP) and active formats (such as SVG) are treated
+ * as unsupported so corrupt or unsafe bytes are never disclosed.
+ */
 export const SUPPORTED_INLINE_IMAGE_MIME_TYPES = new Set([
   "image/png",
-  "image/jpeg",
-  "image/gif",
-  "image/webp",
 ]);
 
 export type InlineImageErrorReason =

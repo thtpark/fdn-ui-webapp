@@ -54,7 +54,7 @@ function makePngChunk(type: string, data: Buffer): Buffer {
 function makeSolidPng(
   width: number,
   height: number,
-  opts?: { colorType?: 2 | 3 | 6; interlace?: 0 | 1; filterByte?: number; uncompressed?: boolean },
+  opts?: { colorType?: 0 | 2 | 3 | 4 | 6; interlace?: 0 | 1; filterByte?: number; uncompressed?: boolean },
 ): Buffer {
   const colorType = opts?.colorType ?? 6;
   const interlace = opts?.interlace ?? 0;
@@ -67,7 +67,7 @@ function makeSolidPng(
   ihdr[11] = 0;
   ihdr[12] = interlace;
 
-  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : 1;
+  const bpp = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : 1;
   const filterByte = opts?.filterByte ?? 0;
 
   let raw: Buffer;
@@ -88,8 +88,11 @@ function makeSolidPng(
           raw[px] = 40;
           raw[px + 1] = 120;
           raw[px + 2] = 200;
+        } else if (bpp === 2) {
+          raw[px] = 180;
+          raw[px + 1] = 255;
         } else {
-          raw[px] = 0;
+          raw[px] = colorType === 3 ? 0 : 128;
         }
       }
     }
@@ -127,7 +130,11 @@ function makeSolidPng(
   return Buffer.concat(chunks);
 }
 
-function makeMinimalJpeg(width = 8, height = 6): Buffer {
+/**
+ * Intentionally undecodable JPEG header/marker stub (no DQT/DHT tables or valid
+ * entropy stream). Used strictly as a negative regression fixture.
+ */
+function makeCorruptMinimalJpeg(width = 10, height = 8): Buffer {
   const soi = Buffer.from([0xff, 0xd8]);
   const sof = Buffer.alloc(19);
   sof[0] = 0xff;
@@ -142,7 +149,11 @@ function makeMinimalJpeg(width = 8, height = 6): Buffer {
   return Buffer.concat([soi, sof, sos, eoi]);
 }
 
-function makeMinimalGif(width = 4, height = 4): Buffer {
+/**
+ * Minimal header-only GIF stub with no image descriptor or LZW frame data.
+ * Used strictly as a negative regression fixture.
+ */
+function makeCorruptMinimalGif(width = 6, height = 5): Buffer {
   const buf = Buffer.alloc(16);
   buf.write("GIF89a", 0, "ascii");
   buf.writeUInt16LE(width, 6);
@@ -151,7 +162,11 @@ function makeMinimalGif(width = 4, height = 4): Buffer {
   return buf;
 }
 
-function makeMinimalWebpLossless(width = 12, height = 10): Buffer {
+/**
+ * Intentionally undecodable WebP VP8L header stub (no valid VP8L bitstream).
+ * Used strictly as a negative regression fixture.
+ */
+function makeCorruptMinimalWebpLossless(width = 12, height = 10): Buffer {
   const vp8l = Buffer.alloc(9);
   vp8l[0] = 0x2f; // VP8L signature
   const bits = ((width - 1) & 0x3fff) | (((height - 1) & 0x3fff) << 14);
@@ -190,12 +205,12 @@ describe("shared/imagePreview helpers", () => {
     expect(isValidSharedFileId("file_" + "a".repeat(200))).toBe(false);
   });
 
-  it("normalizes and allowlists safe raster image media types only", () => {
+  it("normalizes and allowlists only server-decoded PNG media type", () => {
     expect(normalizeMediaType("Image/PNG; charset=binary")).toBe("image/png");
     expect(isSupportedInlineImageMediaType("image/png")).toBe(true);
-    expect(isSupportedInlineImageMediaType("image/jpeg")).toBe(true);
-    expect(isSupportedInlineImageMediaType("image/gif")).toBe(true);
-    expect(isSupportedInlineImageMediaType("image/webp")).toBe(true);
+    expect(isSupportedInlineImageMediaType("image/jpeg")).toBe(false);
+    expect(isSupportedInlineImageMediaType("image/gif")).toBe(false);
+    expect(isSupportedInlineImageMediaType("image/webp")).toBe(false);
     expect(isSupportedInlineImageMediaType("image/svg+xml")).toBe(false);
     expect(isSupportedInlineImageMediaType("text/html")).toBe(false);
     expect(isSupportedInlineImageMediaType("application/pdf")).toBe(false);
@@ -264,13 +279,37 @@ describe("shared/imagePreview helpers", () => {
 });
 
 describe("validateRasterImageBytes", () => {
-  it("accepts valid RGBA, indexed PLTE, and interlaced Adam7 PNGs", () => {
+  it("accepts genuinely decodable RGBA, RGB, grayscale, grayscale+alpha, indexed PLTE, and interlaced Adam7 PNGs", () => {
     const rgba = makeSolidPng(16, 12, { colorType: 6, interlace: 0 });
     expect(validateRasterImageBytes(rgba, "image/png")).toEqual({
       ok: true,
       mediaType: "image/png",
       width: 16,
       height: 12,
+    });
+
+    const rgb = makeSolidPng(10, 8, { colorType: 2, interlace: 0 });
+    expect(validateRasterImageBytes(rgb, "image/png")).toEqual({
+      ok: true,
+      mediaType: "image/png",
+      width: 10,
+      height: 8,
+    });
+
+    const gray = makeSolidPng(7, 5, { colorType: 0, interlace: 0 });
+    expect(validateRasterImageBytes(gray, "image/png")).toEqual({
+      ok: true,
+      mediaType: "image/png",
+      width: 7,
+      height: 5,
+    });
+
+    const grayAlpha = makeSolidPng(6, 4, { colorType: 4, interlace: 0 });
+    expect(validateRasterImageBytes(grayAlpha, "image/png")).toEqual({
+      ok: true,
+      mediaType: "image/png",
+      width: 6,
+      height: 4,
     });
 
     const indexed = makeSolidPng(9, 7, { colorType: 3, interlace: 0 });
@@ -290,28 +329,39 @@ describe("validateRasterImageBytes", () => {
     });
   });
 
-  it("accepts valid JPEG, GIF, and WebP images", () => {
-    expect(validateRasterImageBytes(makeMinimalJpeg(10, 8), "image/jpeg")).toEqual({
-      ok: true,
-      mediaType: "image/jpeg",
-      width: 10,
-      height: 8,
+  it("treats unvalidated formats (JPEG, WebP, GIF) as unsupported and rejects them as corrupt if disguised as PNG", () => {
+    const corruptJpeg = makeCorruptMinimalJpeg(10, 8);
+    const corruptWebp = makeCorruptMinimalWebpLossless(12, 10);
+    const corruptGif = makeCorruptMinimalGif(6, 5);
+
+    expect(validateRasterImageBytes(corruptJpeg, "image/jpeg")).toMatchObject({
+      ok: false,
+      reason: "unsupported",
     });
-    expect(validateRasterImageBytes(makeMinimalGif(6, 5), "image/gif")).toEqual({
-      ok: true,
-      mediaType: "image/gif",
-      width: 6,
-      height: 5,
+    expect(validateRasterImageBytes(corruptWebp, "image/webp")).toMatchObject({
+      ok: false,
+      reason: "unsupported",
     });
-    expect(validateRasterImageBytes(makeMinimalWebpLossless(12, 10), "image/webp")).toEqual({
-      ok: true,
-      mediaType: "image/webp",
-      width: 12,
-      height: 10,
+    expect(validateRasterImageBytes(corruptGif, "image/gif")).toMatchObject({
+      ok: false,
+      reason: "unsupported",
+    });
+
+    expect(validateRasterImageBytes(corruptJpeg, "image/png")).toMatchObject({
+      ok: false,
+      reason: "corrupt",
+    });
+    expect(validateRasterImageBytes(corruptWebp, "image/png")).toMatchObject({
+      ok: false,
+      reason: "corrupt",
+    });
+    expect(validateRasterImageBytes(corruptGif, "image/png")).toMatchObject({
+      ok: false,
+      reason: "corrupt",
     });
   });
 
-  it("rejects SVG, disguised active payloads, corrupt PNG structures, and dimension bombs", () => {
+  it("rejects SVG, disguised active payloads, corrupt PNG structures, critical chunk errors, and dimension bombs", () => {
     const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
     expect(validateRasterImageBytes(svg, "image/svg+xml")).toMatchObject({
       ok: false,
@@ -366,6 +416,86 @@ describe("validateRasterImageBytes", () => {
       reason: "corrupt",
     });
 
+    // Unknown critical chunk (uppercase first letter, rejected by Chromium)
+    const validRaw4x4 = Buffer.alloc(4 * (1 + 4 * 4));
+    const validZlib4x4 = zlib.deflateSync(validRaw4x4);
+    const unknownCriticalPng = Buffer.concat([
+      PNG_SIG,
+      makePngChunk("IHDR", ihdr),
+      makePngChunk("FAKE", Buffer.from([1, 2, 3])),
+      makePngChunk("IDAT", validZlib4x4),
+      makePngChunk("IEND", Buffer.alloc(0)),
+    ]);
+    expect(validateRasterImageBytes(unknownCriticalPng, "image/png")).toMatchObject({
+      ok: false,
+      reason: "corrupt",
+    });
+
+    // Duplicate PLTE chunk (rejected by Chromium)
+    const indexedIhdr = Buffer.alloc(13);
+    indexedIhdr.writeUInt32BE(4, 0);
+    indexedIhdr.writeUInt32BE(4, 4);
+    indexedIhdr[8] = 8;
+    indexedIhdr[9] = 3;
+    const indexedZlib = zlib.deflateSync(Buffer.alloc(4 * (1 + 4)));
+    const dupPltePng = Buffer.concat([
+      PNG_SIG,
+      makePngChunk("IHDR", indexedIhdr),
+      makePngChunk("PLTE", Buffer.from([1, 2, 3])),
+      makePngChunk("PLTE", Buffer.from([4, 5, 6])),
+      makePngChunk("IDAT", indexedZlib),
+      makePngChunk("IEND", Buffer.alloc(0)),
+    ]);
+    expect(validateRasterImageBytes(dupPltePng, "image/png")).toMatchObject({
+      ok: false,
+      reason: "corrupt",
+    });
+
+    // PLTE after IDAT
+    const plteAfterIdatPng = Buffer.concat([
+      PNG_SIG,
+      makePngChunk("IHDR", indexedIhdr),
+      makePngChunk("IDAT", indexedZlib),
+      makePngChunk("PLTE", Buffer.from([1, 2, 3])),
+      makePngChunk("IEND", Buffer.alloc(0)),
+    ]);
+    expect(validateRasterImageBytes(plteAfterIdatPng, "image/png")).toMatchObject({
+      ok: false,
+      reason: "corrupt",
+    });
+
+    // PLTE forbidden in grayscale PNG
+    const grayIhdr = Buffer.alloc(13);
+    grayIhdr.writeUInt32BE(4, 0);
+    grayIhdr.writeUInt32BE(4, 4);
+    grayIhdr[8] = 8;
+    grayIhdr[9] = 0;
+    const grayPltePng = Buffer.concat([
+      PNG_SIG,
+      makePngChunk("IHDR", grayIhdr),
+      makePngChunk("PLTE", Buffer.from([1, 2, 3])),
+      makePngChunk("IDAT", indexedZlib),
+      makePngChunk("IEND", Buffer.alloc(0)),
+    ]);
+    expect(validateRasterImageBytes(grayPltePng, "image/png")).toMatchObject({
+      ok: false,
+      reason: "corrupt",
+    });
+
+    // Non-contiguous IDAT chunks
+    const nonContigIdatPng = Buffer.concat([
+      PNG_SIG,
+      makePngChunk("IHDR", ihdr),
+      makePngChunk("IDAT", validZlib4x4.subarray(0, 5)),
+      makePngChunk("tEXt", Buffer.from("k\0v")),
+      makePngChunk("IDAT", validZlib4x4.subarray(5)),
+      makePngChunk("IEND", Buffer.alloc(0)),
+    ]);
+    expect(validateRasterImageBytes(nonContigIdatPng, "image/png")).toMatchObject({
+      ok: false,
+      reason: "corrupt",
+    });
+
     // Dimension bomb (20000x20000 in IHDR)
     const bombIhdr = Buffer.alloc(13);
     bombIhdr.writeUInt32BE(20000, 0);
@@ -381,20 +511,6 @@ describe("validateRasterImageBytes", () => {
     expect(validateRasterImageBytes(bombPng, "image/png")).toMatchObject({
       ok: false,
       reason: "oversized",
-    });
-
-    // Truncated JPEG / GIF / WebP
-    expect(validateRasterImageBytes(makeMinimalJpeg().subarray(0, 12), "image/jpeg")).toMatchObject({
-      ok: false,
-      reason: "corrupt",
-    });
-    expect(validateRasterImageBytes(makeMinimalGif().subarray(0, 14), "image/gif")).toMatchObject({
-      ok: false,
-      reason: "corrupt",
-    });
-    expect(validateRasterImageBytes(Buffer.from("RIFF\x04\x00\x00\x00WEBP"), "image/webp")).toMatchObject({
-      ok: false,
-      reason: "corrupt",
     });
   });
 });
@@ -556,6 +672,23 @@ describe("GET /api/files/:id/preview (Authorization, Fallbacks, Integrity & Acto
     '<svg xmlns="http://www.w3.org/2000/svg"><text>SECRET_SVG_PAYLOAD_DO_NOT_LEAK</text></svg>',
   );
   const corruptSecret = Buffer.from("NOT_A_PNG_SECRET_CORRUPT_BYTES_998877");
+  const corruptJpegFixture = makeCorruptMinimalJpeg(10, 8);
+  const corruptWebpFixture = makeCorruptMinimalWebpLossless(12, 10);
+  const corruptGifFixture = makeCorruptMinimalGif(6, 5);
+  const unknownCriticalPngFixture = (() => {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(4, 0);
+    ihdr.writeUInt32BE(4, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    return Buffer.concat([
+      PNG_SIG,
+      makePngChunk("IHDR", ihdr),
+      makePngChunk("FAKE", Buffer.from("SECRET_CRITICAL_CHUNK")),
+      makePngChunk("IDAT", zlib.deflateSync(Buffer.alloc(4 * (1 + 16)))),
+      makePngChunk("IEND", Buffer.alloc(0)),
+    ]);
+  })();
 
   let filesStore: Map<string, MockStoredFile>;
   let adapters: Map<string, MockFoundationAdapter>;
@@ -656,6 +789,36 @@ describe("GET /api/files/:id/preview (Authorization, Fallbacks, Integrity & Acto
       mediaType: "image/png",
       readers: [ACTOR_A],
       badBase64AtOffset: 0,
+    });
+    putFile("file_corrupt_jpeg", {
+      bytes: corruptJpegFixture,
+      mediaType: "image/jpeg",
+      readers: [ACTOR_A],
+    });
+    putFile("file_corrupt_webp", {
+      bytes: corruptWebpFixture,
+      mediaType: "image/webp",
+      readers: [ACTOR_A],
+    });
+    putFile("file_corrupt_gif", {
+      bytes: corruptGifFixture,
+      mediaType: "image/gif",
+      readers: [ACTOR_A],
+    });
+    putFile("file_disguised_jpeg_as_png", {
+      bytes: corruptJpegFixture,
+      mediaType: "image/png",
+      readers: [ACTOR_A],
+    });
+    putFile("file_disguised_webp_as_png", {
+      bytes: corruptWebpFixture,
+      mediaType: "image/png",
+      readers: [ACTOR_A],
+    });
+    putFile("file_png_unknown_critical", {
+      bytes: unknownCriticalPngFixture,
+      mediaType: "image/png",
+      readers: [ACTOR_A],
     });
 
     storeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-img-preview-store-"));
@@ -800,6 +963,63 @@ describe("GET /api/files/:id/preview (Authorization, Fallbacks, Integrity & Acto
       expect(await res.json()).toMatchObject({ ok: false, error: { reason: "invalid-reference" } });
     }
     expect(adapter.queries.length).toBe(beforeInvalid);
+  });
+
+  it("rejects undecodable JPEG/WebP/GIF fixtures and PNG critical-chunk corruption with safe errors and zero disclosed bytes", async () => {
+    await connectAs(ACTOR_A);
+    const adapter = adapters.get(ACTOR_A)!;
+
+    // Declared image/jpeg, image/webp, image/gif are rejected as 415 unsupported before reading any chunks
+    const beforeUnsupported = adapter.queries.length;
+    const unsupportedCases: Array<{ id: string; raw: Buffer; forbiddenTokens: string[] }> = [
+      { id: "file_corrupt_jpeg", raw: corruptJpegFixture, forbiddenTokens: ["\xff\xd8", corruptJpegFixture.toString("base64")] },
+      { id: "file_corrupt_webp", raw: corruptWebpFixture, forbiddenTokens: ["RIFF", "WEBP", "VP8L", corruptWebpFixture.toString("base64")] },
+      { id: "file_corrupt_gif", raw: corruptGifFixture, forbiddenTokens: ["GIF89a", corruptGifFixture.toString("base64")] },
+    ];
+
+    for (const c of unsupportedCases) {
+      const res = await fetch(`${baseUrl}/api/files/${c.id}/preview?actor=${ACTOR_A}`);
+      expect(res.status).toBe(415);
+      expect(res.headers.get("content-type")).toContain("application/json");
+      const rawBuf = Buffer.from(await res.arrayBuffer());
+      expect(rawBuf.includes(c.raw)).toBe(false);
+      const bodyText = rawBuf.toString("utf8");
+      expect(JSON.parse(bodyText)).toMatchObject({
+        ok: false,
+        error: { code: "invalid", reason: "unsupported", retryable: false },
+      });
+      for (const token of c.forbiddenTokens) {
+        expect(bodyText).not.toContain(token);
+      }
+    }
+
+    const unsupportedChunkReads = adapter.queries
+      .slice(beforeUnsupported)
+      .filter((q) => q.kind === "fileChunk");
+    expect(unsupportedChunkReads).toHaveLength(0);
+
+    // Same undecodable JPEG/WebP stubs disguised as image/png, plus unknown critical PNG chunk -> 422 corrupt, 0 disclosed bytes
+    const corruptCases: Array<{ id: string; raw: Buffer; forbiddenTokens: string[] }> = [
+      { id: "file_disguised_jpeg_as_png", raw: corruptJpegFixture, forbiddenTokens: [corruptJpegFixture.toString("base64")] },
+      { id: "file_disguised_webp_as_png", raw: corruptWebpFixture, forbiddenTokens: ["RIFF", "WEBP", "VP8L", corruptWebpFixture.toString("base64")] },
+      { id: "file_png_unknown_critical", raw: unknownCriticalPngFixture, forbiddenTokens: ["SECRET_CRITICAL_CHUNK", "IHDR", unknownCriticalPngFixture.toString("base64")] },
+    ];
+
+    for (const c of corruptCases) {
+      const res = await fetch(`${baseUrl}/api/files/${c.id}/preview?actor=${ACTOR_A}`);
+      expect(res.status).toBe(422);
+      expect(res.headers.get("content-type")).toContain("application/json");
+      const rawBuf = Buffer.from(await res.arrayBuffer());
+      expect(rawBuf.includes(c.raw)).toBe(false);
+      const bodyText = rawBuf.toString("utf8");
+      expect(JSON.parse(bodyText)).toMatchObject({
+        ok: false,
+        error: { code: "invalid", reason: "corrupt", retryable: false },
+      });
+      for (const token of c.forbiddenTokens) {
+        expect(bodyText).not.toContain(token);
+      }
+    }
   });
 
   it("enforces actor-change isolation including stale query params and mid-stream actor switch", async () => {

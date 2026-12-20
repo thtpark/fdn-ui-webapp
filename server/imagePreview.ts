@@ -54,7 +54,7 @@ export class InlineImageError extends Error {
 
 export interface ValidatedRasterImage {
   ok: true;
-  mediaType: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+  mediaType: "image/png";
   width: number;
   height: number;
 }
@@ -146,6 +146,7 @@ function validatePng(buf: Buffer): RasterImageValidationResult {
   let sawIHDR = false;
   let sawPLTE = false;
   let sawIDAT = false;
+  let idatFinished = false;
   let sawIEND = false;
   let width = 0;
   let height = 0;
@@ -209,12 +210,44 @@ function validatePng(buf: Buffer): RasterImageValidationResult {
     if (type === "IHDR") {
       return { ok: false, reason: "corrupt", message: "Duplicate PNG IHDR chunk." };
     }
+    const isCritical = typeBuf[0] >= 65 && typeBuf[0] <= 90;
+    if (isCritical && type !== "PLTE" && type !== "IDAT" && type !== "IEND") {
+      return {
+        ok: false,
+        reason: "corrupt",
+        message: "PNG contains an unknown critical chunk.",
+      };
+    }
     if (type === "PLTE") {
+      if (sawPLTE) {
+        return { ok: false, reason: "corrupt", message: "Duplicate PNG PLTE chunk." };
+      }
+      if (sawIDAT) {
+        return { ok: false, reason: "corrupt", message: "PNG PLTE chunk must precede IDAT." };
+      }
+      if (colorType === 0 || colorType === 4) {
+        return {
+          ok: false,
+          reason: "corrupt",
+          message: "PNG PLTE chunk is invalid for grayscale images.",
+        };
+      }
       if (chunkLen < 3 || chunkLen > 768 || chunkLen % 3 !== 0) {
         return { ok: false, reason: "corrupt", message: "PNG palette chunk is invalid." };
       }
+      const plteEntries = chunkLen / 3;
+      if (colorType === 3 && plteEntries > 1 << bitDepth) {
+        return {
+          ok: false,
+          reason: "corrupt",
+          message: "PNG palette exceeds bit-depth capacity.",
+        };
+      }
       sawPLTE = true;
     } else if (type === "IDAT") {
+      if (idatFinished) {
+        return { ok: false, reason: "corrupt", message: "PNG IDAT chunks must be contiguous." };
+      }
       idatSlices.push(data);
       sawIDAT = true;
     } else if (type === "IEND") {
@@ -223,6 +256,8 @@ function validatePng(buf: Buffer): RasterImageValidationResult {
       }
       sawIEND = true;
       break;
+    } else if (sawIDAT) {
+      idatFinished = true;
     }
   }
 
@@ -268,182 +303,11 @@ function validatePng(buf: Buffer): RasterImageValidationResult {
   return { ok: true, mediaType: "image/png", width, height };
 }
 
-function isJpegSofMarker(marker: number): boolean {
-  return (
-    (marker >= 0xc0 && marker <= 0xc3) ||
-    (marker >= 0xc5 && marker <= 0xc7) ||
-    (marker >= 0xc9 && marker <= 0xcb) ||
-    (marker >= 0xcd && marker <= 0xcf)
-  );
-}
-
-function validateJpeg(buf: Buffer): RasterImageValidationResult {
-  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) {
-    return { ok: false, reason: "corrupt", message: "JPEG SOI signature is invalid." };
-  }
-
-  let pos = 2;
-  let sawSOF = false;
-  let sawSOS = false;
-  let sawEOI = false;
-  let width = 0;
-  let height = 0;
-
-  while (pos < buf.length) {
-    if (buf[pos] !== 0xff) {
-      return { ok: false, reason: "corrupt", message: "JPEG marker alignment is invalid." };
-    }
-    while (pos < buf.length && buf[pos] === 0xff) {
-      pos++;
-    }
-    if (pos >= buf.length) break;
-    const marker = buf[pos++];
-
-    if (marker === 0xd9) {
-      sawEOI = true;
-      break;
-    }
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0xd8) {
-      continue;
-    }
-
-    if (pos + 2 > buf.length) {
-      return { ok: false, reason: "corrupt", message: "JPEG segment length is truncated." };
-    }
-    const segLen = buf.readUInt16BE(pos);
-    if (segLen < 2 || pos + segLen > buf.length) {
-      return { ok: false, reason: "corrupt", message: "JPEG segment exceeds file bounds." };
-    }
-
-    if (isJpegSofMarker(marker)) {
-      if (segLen < 7) {
-        return { ok: false, reason: "corrupt", message: "JPEG SOF header is truncated." };
-      }
-      height = buf.readUInt16BE(pos + 3);
-      width = buf.readUInt16BE(pos + 5);
-      const dimCheck = checkDimensions(width, height);
-      if (!dimCheck.ok) {
-        return dimCheck;
-      }
-      sawSOF = true;
-    }
-
-    pos += segLen;
-
-    if (marker === 0xda) {
-      sawSOS = true;
-      // Scan entropy-coded bytes until the next non-stuffed, non-restart marker
-      let foundNextMarker = false;
-      while (pos < buf.length) {
-        if (buf[pos] === 0xff) {
-          let next = pos + 1;
-          while (next < buf.length && buf[next] === 0xff) {
-            next++;
-          }
-          if (next >= buf.length) {
-            return { ok: false, reason: "corrupt", message: "JPEG stream ended unexpectedly." };
-          }
-          const code = buf[next];
-          if (code === 0x00 || (code >= 0xd0 && code <= 0xd7)) {
-            pos = next + 1;
-            continue;
-          }
-          // Back up to the first 0xff of this marker for the outer loop
-          foundNextMarker = true;
-          break;
-        }
-        pos++;
-      }
-      if (!foundNextMarker) {
-        return { ok: false, reason: "corrupt", message: "JPEG is missing an EOI marker." };
-      }
-    }
-  }
-
-  if (!sawSOF || !sawSOS || !sawEOI) {
-    return { ok: false, reason: "corrupt", message: "JPEG frame structure is incomplete." };
-  }
-  return { ok: true, mediaType: "image/jpeg", width, height };
-}
-
-function validateGif(buf: Buffer): RasterImageValidationResult {
-  if (buf.length < 14) {
-    return { ok: false, reason: "corrupt", message: "GIF header is truncated." };
-  }
-  const header = buf.subarray(0, 6).toString("ascii");
-  if (header !== "GIF87a" && header !== "GIF89a") {
-    return { ok: false, reason: "corrupt", message: "GIF signature is invalid." };
-  }
-  const width = buf.readUInt16LE(6);
-  const height = buf.readUInt16LE(8);
-  const dimCheck = checkDimensions(width, height);
-  if (!dimCheck.ok) {
-    return dimCheck;
-  }
-  let end = buf.length - 1;
-  while (end > 12 && buf[end] === 0x00) {
-    end--;
-  }
-  if (buf[end] !== 0x3b) {
-    return { ok: false, reason: "corrupt", message: "GIF trailer marker is missing." };
-  }
-  return { ok: true, mediaType: "image/gif", width, height };
-}
-
-function validateWebp(buf: Buffer): RasterImageValidationResult {
-  if (
-    buf.length < 20 ||
-    buf.subarray(0, 4).toString("ascii") !== "RIFF" ||
-    buf.subarray(8, 12).toString("ascii") !== "WEBP"
-  ) {
-    return { ok: false, reason: "corrupt", message: "WebP RIFF header is invalid." };
-  }
-  const riffSize = buf.readUInt32LE(4);
-  if (riffSize < 12 || riffSize + 8 > buf.length) {
-    return { ok: false, reason: "corrupt", message: "WebP RIFF size exceeds file bounds." };
-  }
-  const chunkType = buf.subarray(12, 16).toString("ascii");
-  const chunkSize = buf.readUInt32LE(16);
-  if (20 + chunkSize > buf.length) {
-    return { ok: false, reason: "corrupt", message: "WebP primary chunk is truncated." };
-  }
-
-  let width = 0;
-  let height = 0;
-  if (chunkType === "VP8 ") {
-    if (buf.length < 30 || buf[23] !== 0x9d || buf[24] !== 0x01 || buf[25] !== 0x2a) {
-      return { ok: false, reason: "corrupt", message: "WebP VP8 keyframe header is invalid." };
-    }
-    width = buf.readUInt16LE(26) & 0x3fff;
-    height = buf.readUInt16LE(28) & 0x3fff;
-  } else if (chunkType === "VP8L") {
-    if (buf.length < 25 || buf[20] !== 0x2f) {
-      return { ok: false, reason: "corrupt", message: "WebP VP8L header is invalid." };
-    }
-    const bits = buf.readUInt32LE(21);
-    width = (bits & 0x3fff) + 1;
-    height = ((bits >>> 14) & 0x3fff) + 1;
-  } else if (chunkType === "VP8X") {
-    if (buf.length < 30) {
-      return { ok: false, reason: "corrupt", message: "WebP VP8X header is truncated." };
-    }
-    width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
-    height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
-  } else {
-    return { ok: false, reason: "corrupt", message: "Unsupported or invalid WebP chunk type." };
-  }
-
-  const dimCheck = checkDimensions(width, height);
-  if (!dimCheck.ok) {
-    return dimCheck;
-  }
-  return { ok: true, mediaType: "image/webp", width, height };
-}
-
 /**
- * Validates that raw bytes are a non-empty, bounded, structurally valid raster
- * image matching the declared safe image media type. Active formats (SVG, HTML,
- * scripts) and disguised payloads are rejected without disclosing bytes.
+ * Validates that raw bytes are a non-empty, bounded, fully decodable image
+ * matching an allowlisted server-verified media type (`image/png`). Unvalidated
+ * formats (such as JPEG, GIF, WebP), active formats (SVG, HTML, scripts), and
+ * disguised or corrupt payloads are rejected without disclosing bytes.
  */
 export function validateRasterImageBytes(
   buffer: Buffer,
@@ -469,22 +333,14 @@ export function validateRasterImageBytes(
     };
   }
 
-  switch (mime) {
-    case "image/png":
-      return validatePng(buffer);
-    case "image/jpeg":
-      return validateJpeg(buffer);
-    case "image/gif":
-      return validateGif(buffer);
-    case "image/webp":
-      return validateWebp(buffer);
-    default:
-      return {
-        ok: false,
-        reason: "unsupported",
-        message: "File type is not supported for inline image preview.",
-      };
+  if (mime === "image/png") {
+    return validatePng(buffer);
   }
+  return {
+    ok: false,
+    reason: "unsupported",
+    message: "File type is not supported for inline image preview.",
+  };
 }
 
 function mapCliFailure(err: unknown): InlineImageError {
@@ -528,7 +384,7 @@ function decodeStrictBase64(raw: string | undefined): Buffer | null {
 
 export interface AuthorizedInlineImageResult {
   bytes: Buffer;
-  mediaType: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
+  mediaType: "image/png";
   sha256: string;
   width: number;
   height: number;

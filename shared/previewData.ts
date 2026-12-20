@@ -32,6 +32,17 @@ export const PREVIEW_IDS = {
   pub1: "pub_40404040404040404040404040404040",
   pub2: "pub_50505050505050505050505050505050",
   pubVer1: "pubver_41414141414141414141414141414141",
+  repoFieldwork: "repository_11111111111111111111111111111111",
+  repoTools: "repository_22222222222222222222222222222222",
+  repoBench: "repository_33333333333333333333333333333333",
+  productCli: "product_11111111111111111111111111111111",
+  productHelper: "product_22222222222222222222222222222222",
+  productEmptyReleases: "product_33333333333333333333333333333333",
+  build1: "build_11111111111111111111111111111111",
+  build2: "build_22222222222222222222222222222222",
+  release1: "release_11111111111111111111111111111111",
+  release2: "release_22222222222222222222222222222222",
+  release3: "release_33333333333333333333333333333333",
 };
 
 function makeHexId(prefix: string, seed: number): string {
@@ -49,6 +60,10 @@ export class PreviewCLIEngine {
   private mentions: JSONObject[] = [];
   private files: JSONObject[] = [];
   private publications: JSONObject[] = [];
+  private repositories: JSONObject[] = [];
+  private products: JSONObject[] = [];
+  private builds: JSONObject[] = [];
+  private releases: JSONObject[] = [];
   private notes: Record<string, JSONObject> = {};
   private noteHistories: Record<string, JSONObject[]> = {};
   private knowledge: JSONObject[] = [];
@@ -825,6 +840,303 @@ function encodeUtf8Base64(text: string): string {
         created_at: now - 120,
       },
     ];
+
+    this.repositories = [
+      {
+        id: PREVIEW_IDS.repoFieldwork,
+        project_id: PREVIEW_IDS.project,
+        name: "fieldwork-cli",
+        description: "Hosted internal source repository for Fieldwork inspection tools.",
+        default_branch: "main",
+        public: true,
+        revision: 3,
+        created_by: PREVIEW_IDS.mira,
+        created_at: now - 86400 * 5,
+        refs: [
+          {
+            name: "refs/heads/main",
+            commit: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            artifact_id: "artifact_11111111111111111111111111111111",
+          },
+          {
+            name: "refs/heads/work/p4-delivery",
+            commit: "b2c3d4e5f60718293a4b5c6d7e8f901234567890",
+            artifact_id: "artifact_12121212121212121212121212121212",
+          },
+        ],
+      },
+      {
+        id: PREVIEW_IDS.repoTools,
+        project_id: PREVIEW_IDS.foundationProject,
+        name: "foundation-ops-helper",
+        description: "Internal diagnostic helper maintained inside project_foundation.",
+        default_branch: "main",
+        public: false,
+        revision: 2,
+        created_by: PREVIEW_IDS.mira,
+        created_at: now - 86400 * 4,
+        refs: [
+          {
+            name: "refs/heads/main",
+            commit: "c3d4e5f60718293a4b5c6d7e8f901234567890ab",
+            artifact_id: "artifact_22222222222222222222222222222222",
+          },
+        ],
+      },
+      {
+        id: PREVIEW_IDS.repoBench,
+        project_id: PREVIEW_IDS.project,
+        name: "fieldwork-benchmarks",
+        description: "Deterministic synthetic latency harness for Fieldwork.",
+        default_branch: "main",
+        public: true,
+        revision: 1,
+        created_by: PREVIEW_IDS.atlas,
+        created_at: now - 86400 * 2,
+        refs: [],
+      },
+    ];
+
+    this.products = [
+      {
+        id: PREVIEW_IDS.productCli,
+        project_id: PREVIEW_IDS.project,
+        repository_id: PREVIEW_IDS.repoFieldwork,
+        name: "fieldwork-cli",
+        kind: "cli",
+        provenance: "internal",
+        recipe_path: "build/recipe.json",
+        capabilities: ["diagnostics", "readonly-check"],
+        license: "MIT",
+        revision: 2,
+        created_by: PREVIEW_IDS.mira,
+        created_at: now - 86400 * 5,
+      },
+      {
+        id: PREVIEW_IDS.productHelper,
+        project_id: PREVIEW_IDS.foundationProject,
+        repository_id: PREVIEW_IDS.repoTools,
+        name: "foundation-ops-helper",
+        kind: "cli",
+        provenance: "internal",
+        recipe_paths: {
+          "linux/amd64": "recipes/linux-amd64.json",
+          "linux/arm64": "recipes/linux-arm64.json",
+        },
+        capabilities: ["health-probe"],
+        license: "Apache-2.0",
+        revision: 1,
+        created_by: PREVIEW_IDS.mira,
+        created_at: now - 86400 * 4,
+      },
+      {
+        id: PREVIEW_IDS.productEmptyReleases,
+        project_id: PREVIEW_IDS.project,
+        repository_id: PREVIEW_IDS.repoBench,
+        name: "fieldwork-benchmarks",
+        kind: "cli",
+        provenance: "internal",
+        recipe_path: "recipe.json",
+        capabilities: ["benchmark"],
+        license: "MIT",
+        revision: 1,
+        created_by: PREVIEW_IDS.atlas,
+        created_at: now - 86400 * 2,
+      },
+    ];
+
+    this.builds = [
+      {
+        id: PREVIEW_IDS.build1,
+        product_id: PREVIEW_IDS.productCli,
+        task_id: PREVIEW_IDS.taskOnboarding,
+        spec_generation: 2,
+        source: {
+          repository_id: PREVIEW_IDS.repoFieldwork,
+          commit: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+          product_id: PREVIEW_IDS.productCli,
+        },
+        recipe: {
+          format_version: 1,
+          version: "1.2.0",
+          platform: "linux/amd64",
+          timeout_seconds: 120,
+          steps: [{ args: ["sh", "-c", "mkdir -p out && cp bin/fieldwork out/fieldwork"] }],
+          outputs: [{ path: "out/fieldwork", mode: 493 }],
+          dependencies: [],
+          profile: "release",
+        },
+        recipe_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        state: "submitted",
+        builder_id: PREVIEW_IDS.atlas,
+        run_id: PREVIEW_IDS.run1,
+        artifact_id: "artifact_b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+        payloads: [
+          {
+            path: "out/fieldwork",
+            sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            size: 184320,
+            mode: 493,
+          },
+        ],
+        created_by: PREVIEW_IDS.mira,
+        created_at: now - 86400 * 3,
+      },
+      {
+        id: PREVIEW_IDS.build2,
+        product_id: PREVIEW_IDS.productHelper,
+        task_id: PREVIEW_IDS.taskRelease,
+        spec_generation: 2,
+        source: {
+          repository_id: PREVIEW_IDS.repoTools,
+          commit: "c3d4e5f60718293a4b5c6d7e8f901234567890ab",
+          product_id: PREVIEW_IDS.productHelper,
+        },
+        recipe: {
+          format_version: 1,
+          version: "0.9.0",
+          platform: "linux/amd64",
+          timeout_seconds: 90,
+          steps: [{ args: ["go", "build", "-o", "out/helper", "./cmd/helper"] }],
+          outputs: [{ path: "out/helper", mode: 493 }],
+          dependencies: [],
+          profile: "standard",
+        },
+        recipe_sha256: "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+        state: "prepared",
+        created_by: PREVIEW_IDS.mira,
+        created_at: now - 7200,
+      },
+    ];
+
+    this.releases = [
+      {
+        id: PREVIEW_IDS.release1,
+        manifest: {
+          format_version: 1,
+          instance_id: "preview_instance_local",
+          release_id: PREVIEW_IDS.release1,
+          product_id: PREVIEW_IDS.productCli,
+          project_id: PREVIEW_IDS.project,
+          kind: "cli",
+          version: "1.0.0",
+          revision: 1,
+          source: {
+            repository_id: PREVIEW_IDS.repoFieldwork,
+            commit: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            product_id: PREVIEW_IDS.productCli,
+          },
+          platforms: [
+            {
+              platform: "linux/amd64",
+              artifact_id: "artifact_b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+              sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+              size: 184320,
+              profile: "release",
+              payloads: [
+                {
+                  path: "out/fieldwork",
+                  sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  size: 184320,
+                  mode: 493,
+                },
+              ],
+              dependencies: [],
+            },
+          ],
+          created_at: now - 86400 * 3,
+        },
+        key_id: "distkey_preview_01",
+        signature: "preview_ed25519_sig_100",
+        build_ids: [PREVIEW_IDS.build1],
+        created_by: PREVIEW_IDS.mira,
+        revoked: true,
+      },
+      {
+        id: PREVIEW_IDS.release2,
+        manifest: {
+          format_version: 1,
+          instance_id: "preview_instance_local",
+          release_id: PREVIEW_IDS.release2,
+          product_id: PREVIEW_IDS.productCli,
+          project_id: PREVIEW_IDS.project,
+          kind: "cli",
+          version: "1.1.0",
+          revision: 2,
+          source: {
+            repository_id: PREVIEW_IDS.repoFieldwork,
+            commit: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            product_id: PREVIEW_IDS.productCli,
+          },
+          platforms: [
+            {
+              platform: "linux/amd64",
+              artifact_id: "artifact_b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+              sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+              size: 184320,
+              profile: "release",
+              payloads: [
+                {
+                  path: "out/fieldwork",
+                  sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  size: 184320,
+                  mode: 493,
+                },
+              ],
+              dependencies: [],
+            },
+          ],
+          created_at: now - 86400 * 2,
+        },
+        key_id: "distkey_preview_01",
+        signature: "preview_ed25519_sig_110",
+        build_ids: [PREVIEW_IDS.build1],
+        created_by: PREVIEW_IDS.mira,
+        revoked: false,
+      },
+      {
+        id: PREVIEW_IDS.release3,
+        manifest: {
+          format_version: 1,
+          instance_id: "preview_instance_local",
+          release_id: PREVIEW_IDS.release3,
+          product_id: PREVIEW_IDS.productCli,
+          project_id: PREVIEW_IDS.project,
+          kind: "cli",
+          version: "1.2.0",
+          revision: 3,
+          source: {
+            repository_id: PREVIEW_IDS.repoFieldwork,
+            commit: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+            product_id: PREVIEW_IDS.productCli,
+          },
+          platforms: [
+            {
+              platform: "linux/amd64",
+              artifact_id: "artifact_b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+              sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+              size: 184320,
+              profile: "release",
+              payloads: [
+                {
+                  path: "out/fieldwork",
+                  sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  size: 184320,
+                  mode: 493,
+                },
+              ],
+              dependencies: [],
+            },
+          ],
+          created_at: now - 86400,
+        },
+        key_id: "distkey_preview_01",
+        signature: "preview_ed25519_sig_120",
+        build_ids: [PREVIEW_IDS.build1],
+        created_by: PREVIEW_IDS.mira,
+        revoked: false,
+      },
+    ];
   }
 
   private buildAgentUsage(agentId: string): JSONObject {
@@ -939,6 +1251,10 @@ function encodeUtf8Base64(text: string): string {
             "device",
             "file",
             "publication",
+            "repository",
+            "software",
+            "build",
+            "release",
             "announcement",
             "share",
             "watch",
@@ -1509,8 +1825,90 @@ function encodeUtf8Base64(text: string): string {
         });
       case "sharingSessions":
         return ok({ items: this.sessions });
+      case "repositories": {
+        let list = [...this.repositories].sort((a, b) =>
+          (asString(a.id) ?? "").localeCompare(asString(b.id) ?? ""),
+        );
+        if (q.project) {
+          list = list.filter((r) => asString(r.project_id) === q.project);
+        }
+        const limit = q.limit ?? 50;
+        const offset = q.cursor ? Number.parseInt(q.cursor, 10) || 0 : 0;
+        const page = list.slice(offset, offset + limit);
+        return ok(
+          offset + limit < list.length
+            ? { items: page, next_cursor: String(offset + limit) }
+            : { items: page },
+        );
+      }
+      case "repository": {
+        const found = this.repositories.find((r) => r.id === q.id);
+        if (!found) {
+          throw { code: "not-found", message: `Repository ${q.id} not found.`, retryable: false };
+        }
+        return ok(found);
+      }
+      case "products": {
+        let list = [...this.products].sort((a, b) =>
+          (asString(a.id) ?? "").localeCompare(asString(b.id) ?? ""),
+        );
+        if (q.project) {
+          list = list.filter((p) => asString(p.project_id) === q.project);
+        }
+        const limit = q.limit ?? 50;
+        const offset = q.cursor ? Number.parseInt(q.cursor, 10) || 0 : 0;
+        const page = list.slice(offset, offset + limit);
+        return ok(
+          offset + limit < list.length
+            ? { items: page, next_cursor: String(offset + limit) }
+            : { items: page },
+        );
+      }
+      case "product": {
+        const found = this.products.find((p) => p.id === q.id);
+        if (!found) {
+          throw { code: "not-found", message: `Software product ${q.id} not found.`, retryable: false };
+        }
+        return ok(found);
+      }
+      case "build": {
+        const found = this.builds.find((b) => b.id === q.id);
+        if (!found) {
+          throw { code: "not-found", message: `Software build ${q.id} not found.`, retryable: false };
+        }
+        return ok(found);
+      }
+      case "releases": {
+        const productId = q.product ?? "";
+        const prod = this.products.find((p) => p.id === productId);
+        if (!prod) {
+          throw { code: "not-found", message: `Software product ${productId} not found.`, retryable: false };
+        }
+        const list = this.releases
+          .filter((r) => asString((r.manifest as JSONObject | undefined)?.product_id) === productId)
+          .sort((a, b) => (asString(a.id) ?? "").localeCompare(asString(b.id) ?? ""));
+        const limit = q.limit ?? 50;
+        const offset = q.cursor ? Number.parseInt(q.cursor, 10) || 0 : 0;
+        const page = list.slice(offset, offset + limit);
+        return ok(
+          offset + limit < list.length
+            ? { items: page, next_cursor: String(offset + limit) }
+            : { items: page },
+        );
+      }
+      case "release": {
+        const found = this.releases.find((r) => r.id === q.id);
+        if (!found) {
+          throw { code: "not-found", message: `Software release ${q.id} not found.`, retryable: false };
+        }
+        return ok(found);
+      }
       default:
-        return ok({ items: [] });
+        throw {
+          code: "invalid",
+          message: `Unsupported observer query kind: ${String((q as { kind?: unknown }).kind ?? "")}`,
+          retryable: false,
+        };
     }
   }
 

@@ -27,7 +27,7 @@ import {
 } from "@shared/navigation";
 import { parseEntityId, type EntityReference } from "@shared/entityReference";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
-import { api, connectEventSocket } from "../api/client";
+import { api, ApiError, connectEventSocket } from "../api/client";
 
 declare global {
   interface Window {
@@ -285,7 +285,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const key = queryKey(q);
     setResources((prev) => ({
       ...prev,
-      [key]: { ...(prev[key] ?? EMPTY_RESOURCE), loading: true, failure: undefined },
+      [key]: {
+        ...(prev[key] ?? EMPTY_RESOURCE),
+        loading: true,
+        failure: undefined,
+        failureCode: undefined,
+      },
     }));
     try {
       const { response } = await api.query(q);
@@ -299,13 +304,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return next;
     } catch (err) {
       const failure = err instanceof Error ? err.message : String(err);
-      let nextState: ResourceState = { loading: false, failure, warnings: [] };
+      const failureCode =
+        err instanceof ApiError
+          ? err.code
+          : typeof (err as { code?: unknown })?.code === "string"
+            ? String((err as { code?: unknown }).code)
+            : undefined;
+      let nextState: ResourceState = { loading: false, failure, failureCode, warnings: [] };
       setResources((prev) => {
+        const keepValue = failureCode !== "permission-denied" && failureCode !== "not-found";
         nextState = {
           loading: false,
-          value: prev[key]?.value,
-          loadedAt: prev[key]?.loadedAt,
+          value: keepValue ? prev[key]?.value : undefined,
+          loadedAt: keepValue ? prev[key]?.loadedAt : undefined,
           failure,
+          failureCode,
           warnings: [],
         };
         return { ...prev, [key]: nextState };
@@ -631,6 +644,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 loadedAt: Date.now(),
                 value: response.data,
                 warnings: response.warnings,
+              },
+            }));
+          } else if (msg.event.type === "failure" && msg.event.queryKey) {
+            const { queryKey: qk, failure } = msg.event;
+            const keepValue =
+              failure.code !== "permission-denied" && failure.code !== "not-found";
+            setResources((prev) => ({
+              ...prev,
+              [qk]: {
+                loading: false,
+                value: keepValue ? prev[qk]?.value : undefined,
+                loadedAt: keepValue ? prev[qk]?.loadedAt : undefined,
+                failure: failure.message,
+                failureCode: failure.code,
+                warnings: [],
               },
             }));
           }

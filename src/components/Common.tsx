@@ -54,13 +54,13 @@ export const StateBadge: React.FC<{ text: string }> = ({ text }) => {
       ) : (
         <CheckCircle2 size={12} />
       );
-  } else if (["completed", "ai", "in-progress", "awaiting verification"].includes(lower)) {
+  } else if (["completed", "ai", "in-progress", "awaiting verification", "submitted"].includes(lower)) {
     cls = "badge badge-blue";
     icon = lower === "completed" || lower === "awaiting verification" ? <Clock size={12} /> : <PlayCircle size={12} />;
   } else if (["paused", "blocked", "deferred", "uncertain", "sending", "stale", "queued"].includes(lower)) {
     cls = "badge badge-orange";
     icon = lower === "paused" ? <PauseCircle size={12} /> : <AlertTriangle size={12} />;
-  } else if (["failed", "rejected", "banned", "cancelled", "denied", "offline"].includes(lower)) {
+  } else if (["failed", "rejected", "banned", "cancelled", "denied", "offline", "revoked"].includes(lower)) {
     cls = "badge badge-red";
     icon = <AlertTriangle size={12} />;
   }

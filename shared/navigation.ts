@@ -3,7 +3,13 @@ import { asNumber, asObject, asString, entityIdOf } from "./types.js";
 
 export type PrimaryDestination = "tasks" | "messages" | "agents" | "library";
 
-export type LibrarySection = "files" | "notes" | "publications" | "activity" | "knowledge";
+export type LibrarySection =
+  | "files"
+  | "notes"
+  | "publications"
+  | "delivery"
+  | "activity"
+  | "knowledge";
 
 export type WorkspaceSection =
   | "overview"
@@ -15,6 +21,7 @@ export type WorkspaceSection =
   | "files"
   | "notes"
   | "publications"
+  | "delivery"
   | "activity"
   | "knowledge"
   | "usage"
@@ -54,6 +61,12 @@ export const LIBRARY_SECTIONS: Array<{
     group: "workspace",
   },
   {
+    id: "delivery",
+    label: "Hosted delivery",
+    subtitle: "Repositories, products, builds and releases",
+    group: "workspace",
+  },
+  {
     id: "activity",
     label: "Activity",
     subtitle: "Shared events and mentions",
@@ -78,6 +91,7 @@ export function sectionTitle(section: WorkspaceSection): string {
     files: "Files",
     notes: "Shared notes",
     publications: "Publications",
+    delivery: "Hosted delivery",
     activity: "Activity",
     knowledge: "Private knowledge",
     usage: "Credit usage",
@@ -107,6 +121,7 @@ export function primaryDestinationFor(section: WorkspaceSection): PrimaryDestina
     case "files":
     case "notes":
     case "publications":
+    case "delivery":
     case "activity":
     case "knowledge":
       return "library";

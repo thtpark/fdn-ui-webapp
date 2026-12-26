@@ -49,6 +49,28 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(rooms.data.response.data.items.length).toBe(4);
   });
 
+  it("exposes fdn-compatible numeric importance, opaque workspace_ref, and ordered result.evidence arrays", async () => {
+    const onboarding = await post<{
+      ok: boolean;
+      response: {
+        data: {
+          importance: unknown;
+          workspace_ref?: unknown;
+          workspace?: unknown;
+          result?: { summary?: string; evidence?: unknown };
+        };
+      };
+    }>("/api/query", { kind: "task", id: PREVIEW_IDS.taskOnboarding });
+
+    expect(onboarding.status).toBe(200);
+    const task = onboarding.data.response.data;
+    expect(task.importance).toBe(3);
+    expect(task.workspace_ref).toBe(PREVIEW_IDS.workspaceFieldwork);
+    expect(task.workspace).toBeUndefined();
+    expect(Array.isArray(task.result?.evidence)).toBe(true);
+    expect((task.result?.evidence as string[]).length).toBe(2);
+  });
+
   it("records durable proposals and enforces operation ID idempotency", async () => {
     const opId = "ui_test_idempotent_01";
     const mutation = {

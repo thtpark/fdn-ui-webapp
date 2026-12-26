@@ -19,7 +19,55 @@ import {
   requiresProtectedTerminal,
   validateSettings,
 } from "../shared/commands.js";
+import { resolveCliCommand } from "../shared/commandPolicy.js";
 import { PreviewCLIEngine } from "../shared/previewData.js";
+
+function canonicalizeMutationForDispatch(
+  mutation: Mutation,
+): { mutation: Mutation; args: string[]; usesStdin: boolean } {
+  if (requiresProtectedTerminal(mutation)) {
+    throw {
+      code: "invalid",
+      message: "This action requires the app's explicit protected human terminal, never captured JSON.",
+      retryable: false,
+    } satisfies CLIFailure;
+  }
+  let canonical = mutation;
+  if (mutation.kind === "cliCommand") {
+    const resolved = resolveCliCommand(mutation);
+    if (resolved.status === "protected_terminal") {
+      throw {
+        code: "invalid",
+        message: resolved.reason,
+        retryable: false,
+      } satisfies CLIFailure;
+    }
+    if (resolved.status === "denied") {
+      throw {
+        code: resolved.code,
+        message: resolved.reason,
+        retryable: false,
+      } satisfies CLIFailure;
+    }
+    canonical = resolved.mutation;
+  }
+  try {
+    const built = buildMutationArguments(canonical);
+    return { mutation: canonical, ...built };
+  } catch (err) {
+    const candidate = err as Partial<CLIFailure>;
+    throw {
+      code: typeof candidate?.code === "string" && candidate.code ? candidate.code : "invalid",
+      message:
+        typeof candidate?.message === "string" && candidate.message
+          ? candidate.message
+          : err instanceof Error
+            ? err.message
+            : String(err),
+      retryable: false,
+    } satisfies CLIFailure;
+  }
+}
 
 export interface AgentCLIAdapter {
   query(q: ReadQuery): Promise<CLIResponse>;
@@ -438,20 +486,19 @@ export class LocalCLIAdapter implements AgentCLIAdapter {
   }
 
   public mutate(m: Mutation, operationId: string): Promise<CLIResponse> {
-    if (requiresProtectedTerminal(m)) {
-      return Promise.reject({
-        code: "invalid",
-        message: "This action requires the app's explicit protected human terminal, never captured JSON.",
-        retryable: false,
-      } satisfies CLIFailure);
+    let prepared: { mutation: Mutation; args: string[]; usesStdin: boolean };
+    try {
+      prepared = canonicalizeMutationForDispatch(m);
+    } catch (err) {
+      return Promise.reject(err);
     }
-    const { args, usesStdin } = buildMutationArguments(m);
-    const stdinBody = m.kind === "cliCommand" ? m.body?.input ?? {} : m.body ?? {};
+    const { mutation: canonical, args, usesStdin } = prepared;
+    const stdinBody = canonical.body ?? {};
     const run = async (): Promise<CLIResponse> => {
       const response = await this.spawnOnce(args, {
         stdin: usesStdin ? JSON.stringify(stdinBody) : undefined,
         operationId,
-        revision: m.revision,
+        revision: canonical.revision,
       });
       if (response.operation_id && response.operation_id !== operationId) {
         throw {
@@ -488,7 +535,8 @@ export class PreviewCLIAdapter implements AgentCLIAdapter {
   }
 
   public async mutate(m: Mutation, operationId: string): Promise<CLIResponse> {
-    return this.engine.mutate(m, operationId);
+    const prepared = canonicalizeMutationForDispatch(m);
+    return this.engine.mutate(prepared.mutation, operationId);
   }
 
   public async setSubscriptions(queries: ReadQuery[]): Promise<void> {

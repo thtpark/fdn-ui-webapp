@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Megaphone, RefreshCw, X } from "lucide-react";
 import type { AnnouncementRequest } from "@shared/types";
 import { asArray, asNumber, asObject, asString } from "@shared/types";
+import { INBOX_QUERY } from "@shared/inbox";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice, StateBadge } from "./Common";
 
@@ -70,7 +71,7 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
           attachment_ids: [],
         },
       },
-      { refreshQueries: [{ kind: "inbox" }] },
+      { refreshQueries: [INBOX_QUERY] },
     );
     if (res.ok) closeAnnouncement();
     else setError(res.error ?? "Failed to send announcement.");

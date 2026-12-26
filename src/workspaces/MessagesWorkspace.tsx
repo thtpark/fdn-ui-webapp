@@ -4,12 +4,16 @@ import {
   AtSign,
   Bot,
   CheckCheck,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Hash,
+  Inbox,
   LifeBuoy,
   Megaphone,
   Paperclip,
   Plus,
+  RefreshCw,
   Reply,
   Search,
   Send,
@@ -19,8 +23,23 @@ import {
 } from "lucide-react";
 import type { JSONObject } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import {
+  INBOX_QUERY,
+  inboxAlertCategoryLabel,
+  inboxAlertProvider,
+  inboxMessageAttachmentIds,
+  inboxMessageContent,
+  inboxMessageId,
+  inboxMessageIsUnread,
+  inboxMessageKindLabel,
+  inboxMessageRecipientId,
+  inboxMessageSenderId,
+  isProtectedInboxAlert,
+  partitionInboxMessages,
+} from "@shared/inbox";
 import { useApp } from "../state/AppContext";
-import { formatRelative, StateBadge } from "../components/Common";
+import { EntityTimestamp, ErrorNotice, formatRelative, StateBadge } from "../components/Common";
+import { EntityLinkButton } from "../components/EntityLink";
 import { MarkdownContent } from "../components/MarkdownContent";
 import { ChatWorkspace } from "./ChatWorkspace";
 
@@ -37,6 +56,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     setRoomFilter,
     selectedRoomId,
     setSelectedRoomId,
+    roomNavigation,
     getResource,
     loadResource,
     executeMutation,
@@ -59,6 +79,9 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   const [showNewRoomModal, setShowNewRoomModal] = useState(false);
   const [showMembersModal, setShowMembersModal] = useState(false);
   const [showAlerts, setShowAlerts] = useState(true);
+  const [showInbox, setShowInbox] = useState(true);
+  const [selectedInboxMessageId, setSelectedInboxMessageId] = useState<string | undefined>(undefined);
+  const [loadedRoomNavSeq, setLoadedRoomNavSeq] = useState(0);
 
   // New conversation modal fields
   const [newRoomKind, setNewRoomKind] = useState<"direct" | "group" | "project">("direct");
@@ -83,20 +106,95 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     };
   }, []);
 
+  const accountKey = snapshot.connected
+    ? `${snapshot.binding?.instance_id ?? ""}:${snapshot.binding?.agent_id ?? ""}:${snapshot.binding?.device_id ?? ""}:${snapshot.binding?.generation ?? 0}:${snapshot.actor?.id ?? ""}:${snapshot.preview ? "preview" : "live"}`
+    : "";
+
   useEffect(() => {
     setShowingAssistant(initialAssistant);
-  }, [initialAssistant]);
+    if (initialAssistant) {
+      setSelectedInboxMessageId(undefined);
+      setSelectedRoomId(undefined);
+    }
+  }, [initialAssistant, setSelectedRoomId]);
 
   useEffect(() => {
-    void loadResource({ kind: "rooms" });
-    void loadResource({ kind: "inbox", limit: 50 });
-  }, [loadResource]);
+    if (roomNavigation?.roomId) {
+      setShowingAssistant(false);
+      setSelectedInboxMessageId(undefined);
+    }
+  }, [roomNavigation?.roomId, roomNavigation?.seq]);
 
-  const inboxItems = extractItems(getResource({ kind: "inbox", limit: 50 }).value);
-  const handoffAlerts = useMemo(
-    () => inboxItems.filter((m) => asObject(m.help_scope) !== undefined),
-    [inboxItems],
+  useEffect(() => {
+    setSelectedInboxMessageId(undefined);
+    setLoadedRoomNavSeq(0);
+    setReplyTo(null);
+    setQueuedAttachments([]);
+    setComposerText("");
+    lastAckedReadRef.current.clear();
+    if (!snapshot.connected) return;
+    void loadResource({ kind: "rooms" });
+    void loadResource(INBOX_QUERY);
+  }, [snapshot.connected, accountKey, loadResource]);
+
+  const inboxState = getResource(INBOX_QUERY);
+  const { alerts: handoffAlerts, ordinary: ordinaryMessages } = useMemo(
+    () => partitionInboxMessages(inboxState.value, snapshot.actor?.id),
+    [inboxState.value, snapshot.actor?.id],
   );
+
+  const searchQuery = search.trim().toLowerCase();
+
+  const matchesInboxSearch = (msg: JSONObject): boolean => {
+    if (!searchQuery) return true;
+    const senderId = inboxMessageSenderId(msg);
+    const senderName = senderId ? resolveEntityLabel(senderId) : "";
+    const content = inboxMessageContent(msg);
+    const id = inboxMessageId(msg) ?? "";
+    const kind = asString(msg.kind) ?? "";
+    return (
+      senderName.toLowerCase().includes(searchQuery) ||
+      senderId.toLowerCase().includes(searchQuery) ||
+      content.toLowerCase().includes(searchQuery) ||
+      id.toLowerCase().includes(searchQuery) ||
+      kind.toLowerCase().includes(searchQuery)
+    );
+  };
+
+  const visibleAlerts = useMemo(
+    () => handoffAlerts.filter(matchesInboxSearch),
+    [handoffAlerts, searchQuery, resolveEntityLabel],
+  );
+
+  const visibleOrdinaryMessages = useMemo(
+    () => ordinaryMessages.filter(matchesInboxSearch),
+    [ordinaryMessages, searchQuery, resolveEntityLabel],
+  );
+
+  const selectedInboxMessage = useMemo(() => {
+    if (!selectedInboxMessageId) return undefined;
+    return (
+      ordinaryMessages.find((m) => inboxMessageId(m) === selectedInboxMessageId) ??
+      handoffAlerts.find((m) => inboxMessageId(m) === selectedInboxMessageId)
+    );
+  }, [selectedInboxMessageId, ordinaryMessages, handoffAlerts]);
+
+  useEffect(() => {
+    if (
+      selectedInboxMessageId &&
+      !inboxState.loading &&
+      inboxState.value !== undefined &&
+      !selectedInboxMessage
+    ) {
+      setSelectedInboxMessageId(undefined);
+    }
+  }, [selectedInboxMessageId, inboxState.loading, inboxState.value, selectedInboxMessage]);
+
+  const handleRefreshInbox = () => {
+    if (!snapshot.connected) return;
+    void loadResource(INBOX_QUERY);
+    void loadResource({ kind: "rooms" });
+  };
 
   const roomMembersOf = (room: JSONObject | undefined): string[] =>
     (asArray(room?.member_ids) ?? asArray(room?.members) ?? [])
@@ -130,11 +228,11 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     });
   }, [rooms, roomFilter, search, resolveEntityLabel]);
 
-  useEffect(() => {
-    if (!showingAssistant && !selectedRoomId && filteredRooms.length > 0) {
-      setSelectedRoomId(asString(filteredRooms[0].id));
-    }
-  }, [showingAssistant, selectedRoomId, filteredRooms, setSelectedRoomId]);
+  const isIntentionallyOpenedRoom =
+    Boolean(selectedRoomId) &&
+    roomNavigation?.roomId === selectedRoomId &&
+    !showingAssistant &&
+    !selectedInboxMessageId;
 
   const roomsState = getResource({ kind: "rooms" });
   const singleRoomState = selectedRoomId ? getResource({ kind: "room", id: selectedRoomId }) : undefined;
@@ -150,11 +248,28 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   }, [rooms, selectedRoomId, singleRoomState?.value, singleRoomState?.loadedAt, roomsState.loadedAt]);
 
   useEffect(() => {
-    if (selectedRoomId && !showingAssistant) {
-      void loadResource({ kind: "room", id: selectedRoomId });
-      void loadResource({ kind: "roomMessages", id: selectedRoomId });
+    if (!snapshot.connected || !isIntentionallyOpenedRoom || !selectedRoomId || !roomNavigation) {
+      return;
     }
-  }, [selectedRoomId, showingAssistant, loadResource]);
+    const navSeq = roomNavigation.seq;
+    let cancelled = false;
+    void loadResource({ kind: "room", id: selectedRoomId });
+    void loadResource({ kind: "roomMessages", id: selectedRoomId }).then((state) => {
+      if (!cancelled && !state.failure && state.loadedAt) {
+        setLoadedRoomNavSeq(navSeq);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    snapshot.connected,
+    isIntentionallyOpenedRoom,
+    selectedRoomId,
+    roomNavigation?.roomId,
+    roomNavigation?.seq,
+    loadResource,
+  ]);
 
   const roomMessagesState = selectedRoomId
     ? getResource({ kind: "roomMessages", id: selectedRoomId })
@@ -174,15 +289,19 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     });
   }, [selectedRoomId, roomMessagesState?.value]);
 
-  // Automatically acknowledge unread messages once displayed in the currently open room
+  // Only acknowledge unread messages after intentional room navigation and a fresh message load
   useEffect(() => {
     const actorId = snapshot.actor?.id;
     if (
       !snapshot.connected ||
       !actorId ||
       !selectedRoomId ||
-      showingAssistant ||
+      !isIntentionallyOpenedRoom ||
+      !roomNavigation ||
+      loadedRoomNavSeq !== roomNavigation.seq ||
       !tabVisible ||
+      roomMessagesState?.loading ||
+      roomMessagesState?.failure ||
       !roomMessagesState?.loadedAt
     ) {
       return;
@@ -212,8 +331,12 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     snapshot.connected,
     snapshot.actor?.id,
     selectedRoomId,
-    showingAssistant,
+    isIntentionallyOpenedRoom,
+    roomNavigation,
+    loadedRoomNavSeq,
     tabVisible,
+    roomMessagesState?.loading,
+    roomMessagesState?.failure,
     roomMessagesState?.loadedAt,
     roomMessages,
     activeRoom?.unread_count,
@@ -221,7 +344,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   ]);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
+    endRef.current?.scrollIntoView?.({ behavior: "smooth" });
   }, [roomMessages.length, selectedRoomId]);
 
   const activeRoomMembers = useMemo(
@@ -307,6 +430,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
       const createdId = asString(asObject(res.result)?.id);
       if (createdId) {
         setShowingAssistant(false);
+        setSelectedInboxMessageId(undefined);
         setSelectedRoomId(createdId);
       }
       setShowNewRoomModal(false);
@@ -323,6 +447,16 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
           <div className="row-between">
             <strong>Messages</strong>
             <div className="row">
+              <button
+                type="button"
+                className="btn btn-sm"
+                title="Refresh inbox and rooms"
+                aria-label="Refresh inbox"
+                disabled={!snapshot.connected || inboxState.loading}
+                onClick={handleRefreshInbox}
+              >
+                <RefreshCw size={13} />
+              </button>
               {isFounder && (
                 <button
                   type="button"
@@ -354,7 +488,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
             <Search size={14} className="muted" />
             <input
               className="input"
-              placeholder="Search conversations..."
+              placeholder="Search inbox and rooms..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -382,7 +516,11 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
               type="button"
               className={`list-row ${showingAssistant ? "active" : ""}`}
               style={{ border: "1px solid var(--border)", marginBottom: 6 }}
-              onClick={() => setShowingAssistant(true)}
+              onClick={() => {
+                setSelectedRoomId(undefined);
+                setSelectedInboxMessageId(undefined);
+                setShowingAssistant(true);
+              }}
             >
               <div className="row-between">
                 <span className="row" style={{ fontWeight: 600 }}>
@@ -394,106 +532,432 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
             </button>
           )}
 
-          {/* Protected Agent Alerts & Handoffs */}
-          {handoffAlerts.length > 0 && (
-            <div style={{ marginBottom: 8 }}>
-              <button
-                type="button"
-                className="list-row"
-                style={{ background: "var(--orange-soft)", color: "var(--orange)" }}
-                onClick={() => setShowAlerts((s) => !s)}
-              >
-                <span className="row" style={{ fontWeight: 600, fontSize: 12.5 }}>
-                  <AlertTriangle size={14} /> Agent alerts &amp; handoffs ({handoffAlerts.length})
+          {/* Inbox Load Failure / Initial Loading */}
+          {inboxState.failure && (
+            <div data-testid="inbox-error" style={{ marginBottom: 8 }}>
+              <ErrorNotice message={`Could not load inbox: ${inboxState.failure}`} />
+              <div className="row-between small muted" style={{ marginTop: 4, padding: "0 2px" }}>
+                <span>
+                  {inboxState.value !== undefined
+                    ? "Showing last loaded inbox items."
+                    : "Inbox unavailable."}
                 </span>
-              </button>
-              {showAlerts &&
-                handoffAlerts.map((alert) => {
-                  const senderId = asString(alert.sender_id) ?? asString(alert.from) ?? "";
-                  const senderName = resolveEntityLabel(senderId);
-                  return (
-                    <div
-                      key={asString(alert.id)}
-                      className="card"
-                      style={{ padding: 10, marginTop: 4, borderColor: "var(--orange)" }}
-                    >
-                      <div className="small">
-                        <strong>{senderName}:</strong> {asString(alert.body)}
-                      </div>
-                      <div className="row" style={{ marginTop: 6 }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() =>
-                            openHumanHelp({
-                              agentId: senderId,
-                              agentName: senderName,
-                              helpMessageId: asString(alert.id),
-                              provider: asString(asObject(alert.help_scope)?.provider),
-                            })
-                          }
-                        >
-                          <LifeBuoy size={12} /> Help {senderName}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!snapshot.connected || inboxState.loading}
+                  onClick={() => void loadResource(INBOX_QUERY)}
+                >
+                  Retry
+                </button>
+              </div>
             </div>
           )}
 
-          {/* Room List */}
-          {filteredRooms.map((room) => {
-            const id = asString(room.id) ?? "";
-            const kind = asString(room.kind) ?? "direct";
-            const unread = asNumber(room.unread_count) ?? 0;
-            const mentions = asNumber(room.mention_count) ?? 0;
-            return (
-              <button
-                key={id}
-                type="button"
-                className={`list-row ${!showingAssistant && selectedRoomId === id ? "active" : ""}`}
-                onClick={() => {
-                  setShowingAssistant(false);
-                  setSelectedRoomId(id);
-                }}
-              >
-                <div className="row-between">
-                  <span className="row" style={{ fontWeight: 600, minWidth: 0 }}>
-                    {kind === "project" ? (
-                      <Hash size={14} className="muted" />
-                    ) : kind === "group" ? (
-                      <Users size={14} className="muted" />
-                    ) : (
-                      <User size={14} className="muted" />
-                    )}
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {roomDisplayName(room)}
-                    </span>
-                  </span>
-                  <div className="row" style={{ gap: 4 }}>
-                    {mentions > 0 && <span className="badge badge-orange">@</span>}
-                    {unread > 0 && <span className="nav-badge">{unread}</span>}
+          {inboxState.loading && inboxState.value === undefined && !inboxState.failure && (
+            <div className="small muted" data-testid="inbox-loading" style={{ padding: "4px 8px 8px" }}>
+              Loading inbox...
+            </div>
+          )}
+
+          {/* Protected Alerts & Handoffs */}
+          <section aria-label="Protected alerts & handoffs" data-testid="inbox-alerts-section" style={{ marginBottom: 8 }}>
+            <button
+              type="button"
+              className="list-row"
+              aria-expanded={showAlerts}
+              style={
+                visibleAlerts.length > 0
+                  ? { background: "var(--orange-soft)", color: "var(--orange)" }
+                  : { background: "var(--bg-hover)", color: "var(--text-secondary)" }
+              }
+              onClick={() => setShowAlerts((s) => !s)}
+            >
+              <div className="row-between">
+                <span className="row" style={{ fontWeight: 600, fontSize: 12.5 }}>
+                  {showAlerts ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <AlertTriangle size={14} /> Protected alerts &amp; handoffs ({visibleAlerts.length})
+                </span>
+              </div>
+            </button>
+            {showAlerts && (
+              visibleAlerts.length === 0 ? (
+                !(inboxState.loading && inboxState.value === undefined) &&
+                !(inboxState.failure && inboxState.value === undefined) && (
+                  <div className="small muted" style={{ padding: "4px 10px 6px" }}>
+                    {searchQuery ? "No protected alerts match your search." : "No protected handoff alerts."}
                   </div>
+                )
+              ) : (
+                <div style={{ maxHeight: 260, overflowY: "auto", display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
+                  {visibleAlerts.map((alert, index) => {
+                    const alertId = inboxMessageId(alert) ?? `alert_${index}`;
+                    const senderId = inboxMessageSenderId(alert);
+                    const senderName = senderId ? resolveEntityLabel(senderId) : "Unknown sender";
+                    const provider = inboxAlertProvider(alert);
+                    const categoryLabel = inboxAlertCategoryLabel(alert);
+                    const content = inboxMessageContent(alert);
+                    const isSelected = !showingAssistant && selectedInboxMessageId === alertId;
+                    return (
+                      <div
+                        key={alertId}
+                        data-testid={`inbox-alert-${alertId}`}
+                        className="card"
+                        style={{
+                          padding: 10,
+                          borderColor: isSelected ? "var(--accent)" : "var(--orange)",
+                          background: isSelected ? "var(--accent-subtle)" : undefined,
+                        }}
+                      >
+                        <div className="row-between" style={{ gap: 6 }}>
+                          <strong className="small">{senderName}</strong>
+                          <span className="small muted" style={{ flexShrink: 0 }}>
+                            {formatRelative(asNumber(alert.created_at))}
+                          </span>
+                        </div>
+                        <div className="row wrap" style={{ gap: 4, marginTop: 4 }}>
+                          <span className="badge badge-orange">{categoryLabel}</span>
+                          {provider && <span className="badge badge-neutral">{provider}</span>}
+                          {asBool(alert.urgent) && <span className="badge badge-red">Urgent</span>}
+                        </div>
+                        <div
+                          className="small"
+                          style={{
+                            marginTop: 6,
+                            wordBreak: "break-word",
+                            whiteSpace: "pre-wrap",
+                          }}
+                        >
+                          {content}
+                        </div>
+                        <div className="row wrap" style={{ marginTop: 8 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => {
+                              setShowingAssistant(false);
+                              setSelectedRoomId(undefined);
+                              setSelectedInboxMessageId(alertId);
+                            }}
+                          >
+                            View alert
+                          </button>
+                          {senderId && (
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() =>
+                                openHumanHelp({
+                                  agentId: senderId,
+                                  agentName: senderName,
+                                  helpMessageId: inboxMessageId(alert),
+                                  provider,
+                                })
+                              }
+                            >
+                              <LifeBuoy size={12} /> Help {senderName}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-                <div className="row-between small muted">
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {asString(room.last_message_preview) ?? "No messages yet"}
-                  </span>
-                  <span style={{ flexShrink: 0 }}>{formatRelative(asNumber(room.last_message_at))}</span>
+              )
+            )}
+          </section>
+
+          {/* Ordinary Inbox Messages */}
+          <section aria-label="Inbox messages" data-testid="inbox-messages-section" style={{ marginBottom: 8 }}>
+            <button
+              type="button"
+              className="list-row"
+              aria-expanded={showInbox}
+              style={{ background: "var(--bg-hover)", color: "var(--text-primary)" }}
+              onClick={() => setShowInbox((s) => !s)}
+            >
+              <div className="row-between">
+                <span className="row" style={{ fontWeight: 600, fontSize: 12.5 }}>
+                  {showInbox ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <Inbox size={14} /> Inbox messages ({visibleOrdinaryMessages.length})
+                </span>
+              </div>
+            </button>
+            {showInbox && (
+              visibleOrdinaryMessages.length === 0 ? (
+                !(inboxState.loading && inboxState.value === undefined) &&
+                !(inboxState.failure && inboxState.value === undefined) && (
+                  <div className="small muted" style={{ padding: "4px 10px 6px" }}>
+                    {searchQuery ? "No inbox messages match your search." : "No ordinary inbox messages."}
+                  </div>
+                )
+              ) : (
+                <div style={{ maxHeight: 280, overflowY: "auto", display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
+                  {visibleOrdinaryMessages.map((msg, index) => {
+                    const msgId = inboxMessageId(msg) ?? `inbox_${index}`;
+                    const senderId = inboxMessageSenderId(msg);
+                    const senderName = senderId ? resolveEntityLabel(senderId) : "Unknown sender";
+                    const kindLabel = inboxMessageKindLabel(msg);
+                    const unread = inboxMessageIsUnread(msg);
+                    const content = inboxMessageContent(msg);
+                    const isSelected = !showingAssistant && selectedInboxMessageId === msgId;
+                    return (
+                      <button
+                        key={msgId}
+                        type="button"
+                        data-testid={`inbox-message-${msgId}`}
+                        className={`list-row ${isSelected ? "active" : ""}`}
+                        style={{ border: "1px solid var(--border)" }}
+                        onClick={() => {
+                          setShowingAssistant(false);
+                          setSelectedRoomId(undefined);
+                          setSelectedInboxMessageId(msgId);
+                        }}
+                      >
+                        <div className="row-between" style={{ gap: 6 }}>
+                          <strong className="small" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {senderName}
+                          </strong>
+                          <span className="small muted" style={{ flexShrink: 0 }}>
+                            {formatRelative(asNumber(msg.created_at))}
+                          </span>
+                        </div>
+                        <div className="row wrap" style={{ gap: 4 }}>
+                          {kindLabel && <span className="badge badge-blue">{kindLabel}</span>}
+                          {asBool(msg.urgent) && <span className="badge badge-orange">Urgent</span>}
+                          {unread && <span className="badge badge-accent">Unread</span>}
+                        </div>
+                        <div
+                          className="small"
+                          style={{
+                            color: "var(--text-secondary)",
+                            wordBreak: "break-word",
+                            whiteSpace: "pre-wrap",
+                            display: "-webkit-box",
+                            WebkitLineClamp: 3,
+                            WebkitBoxOrient: "vertical",
+                            overflow: "hidden",
+                          }}
+                        >
+                          {content}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
-              </button>
-            );
-          })}
+              )
+            )}
+          </section>
+
+          {/* Room List */}
+          <section aria-label="Rooms" data-testid="rooms-section">
+            <div className="small muted" style={{ fontWeight: 600, padding: "4px 8px 2px", fontSize: 11.5 }}>
+              Rooms ({filteredRooms.length})
+            </div>
+            {filteredRooms.map((room) => {
+              const id = asString(room.id) ?? "";
+              const kind = asString(room.kind) ?? "direct";
+              const unread = asNumber(room.unread_count) ?? 0;
+              const mentions = asNumber(room.mention_count) ?? 0;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  data-testid={`room-row-${id}`}
+                  className={`list-row ${isIntentionallyOpenedRoom && selectedRoomId === id ? "active" : ""}`}
+                  onClick={() => {
+                    setShowingAssistant(false);
+                    setSelectedInboxMessageId(undefined);
+                    setSelectedRoomId(id);
+                  }}
+                >
+                  <div className="row-between">
+                    <span className="row" style={{ fontWeight: 600, minWidth: 0 }}>
+                      {kind === "project" ? (
+                        <Hash size={14} className="muted" />
+                      ) : kind === "group" ? (
+                        <Users size={14} className="muted" />
+                      ) : (
+                        <User size={14} className="muted" />
+                      )}
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {roomDisplayName(room)}
+                      </span>
+                    </span>
+                    <div className="row" style={{ gap: 4 }}>
+                      {mentions > 0 && <span className="badge badge-orange">@</span>}
+                      {unread > 0 && <span className="nav-badge">{unread}</span>}
+                    </div>
+                  </div>
+                  <div className="row-between small muted">
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {asString(room.last_message_preview) ?? "No messages yet"}
+                    </span>
+                    <span style={{ flexShrink: 0 }}>{formatRelative(asNumber(room.last_message_at))}</span>
+                  </div>
+                </button>
+              );
+            })}
+          </section>
         </div>
       </div>
 
-      {/* Right Pane: AI Assistant OR Active Room */}
+      {/* Right Pane: AI Assistant OR Passive Inbox Detail OR Active Room */}
       {showingAssistant && isFounder ? (
         <div style={{ flex: 1, minWidth: 0, display: "flex" }}>
           <ChatWorkspace />
         </div>
-      ) : activeRoom ? (
+      ) : selectedInboxMessage ? (
+        (() => {
+          const detailSenderId = inboxMessageSenderId(selectedInboxMessage);
+          const detailSenderName = detailSenderId ? resolveEntityLabel(detailSenderId) : "Unknown sender";
+          const detailRecipientId = inboxMessageRecipientId(selectedInboxMessage) || snapshot.actor?.id || "";
+          const detailIsAlert = isProtectedInboxAlert(selectedInboxMessage);
+          const detailKindLabel = detailIsAlert
+            ? inboxAlertCategoryLabel(selectedInboxMessage)
+            : (inboxMessageKindLabel(selectedInboxMessage) ?? "Direct");
+          const detailState = asString(selectedInboxMessage.state);
+          const detailUnread = inboxMessageIsUnread(selectedInboxMessage);
+          const detailContent = inboxMessageContent(selectedInboxMessage);
+          const detailAttachments = inboxMessageAttachmentIds(selectedInboxMessage);
+          const detailRequest = asObject(selectedInboxMessage.request);
+          const detailRequestAction = asObject(detailRequest?.action);
+          const detailRequestTaskId = asString(detailRequestAction?.task_id);
+          const detailRequestProjectId = asString(detailRequestAction?.project_id);
+          const detailProvider = inboxAlertProvider(selectedInboxMessage);
+          const detailExpiresAt = asNumber(selectedInboxMessage.expires_at);
+          const detailReadAt = asNumber(selectedInboxMessage.read_at);
+
+          return (
+            <div className="split-detail" data-testid="inbox-detail-pane">
+              <div
+                className="row-between wrap"
+                style={{ padding: "12px 18px", borderBottom: "1px solid var(--border)", background: "var(--bg-card)" }}
+              >
+                <div className="row wrap">
+                  <strong>{detailSenderName}</strong>
+                  <StateBadge text={detailKindLabel} />
+                  {detailState && <StateBadge text={detailState} />}
+                  {asBool(selectedInboxMessage.urgent) && <span className="badge badge-orange">Urgent</span>}
+                  {detailProvider && <span className="badge badge-neutral">{detailProvider}</span>}
+                  <span className={`badge ${detailUnread ? "badge-accent" : "badge-neutral"}`}>
+                    {detailUnread ? "Unread" : "Read"}
+                  </span>
+                </div>
+                <div className="row wrap">
+                  {detailSenderId && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => navigate("agents", { agentId: detailSenderId })}
+                    >
+                      Agent
+                    </button>
+                  )}
+                  {detailIsAlert && detailSenderId && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        openHumanHelp({
+                          agentId: detailSenderId,
+                          agentName: detailSenderName,
+                          helpMessageId: inboxMessageId(selectedInboxMessage),
+                          provider: detailProvider,
+                        })
+                      }
+                    >
+                      <LifeBuoy size={13} /> Help {detailSenderName}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setSelectedInboxMessageId(undefined)}
+                  >
+                    <X size={14} /> Close
+                  </button>
+                </div>
+              </div>
+
+              <div className="scroll-page">
+                <div className="page-container" style={{ maxWidth: 820 }}>
+                  <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div className="row-between wrap small muted">
+                      <span>
+                        From <strong>{detailSenderName}</strong>
+                        {detailRecipientId ? ` to ${resolveEntityLabel(detailRecipientId)}` : ""}
+                      </span>
+                      <div className="row wrap">
+                        <EntityTimestamp seconds={asNumber(selectedInboxMessage.created_at)} label="Received" />
+                        {detailReadAt !== undefined && detailReadAt > 0 && (
+                          <EntityTimestamp seconds={detailReadAt} label="Read" />
+                        )}
+                        {detailExpiresAt !== undefined && detailExpiresAt > 0 && (
+                          <EntityTimestamp seconds={detailExpiresAt} label="Expires" />
+                        )}
+                      </div>
+                    </div>
+
+                    <MarkdownContent text={detailContent} attachments={detailAttachments} />
+
+                    {detailAttachments.length > 0 && (
+                      <div className="row wrap">
+                        {detailAttachments.map((fid) => (
+                          <button
+                            key={fid}
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => navigate("files", { fileId: fid })}
+                          >
+                            <Paperclip size={12} /> {resolveEntityLabel(fid)}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {detailRequest && (
+                      <div className="card" style={{ padding: 12, background: "var(--bg-elevated)" }}>
+                        <div className="row-between wrap">
+                          <strong className="small">Operational request</strong>
+                          {asString(detailRequest.state) && (
+                            <StateBadge text={asString(detailRequest.state)!} />
+                          )}
+                        </div>
+                        <div className="row wrap small muted" style={{ marginTop: 6 }}>
+                          {asString(detailRequestAction?.kind) && (
+                            <span>Action: {asString(detailRequestAction?.kind)}</span>
+                          )}
+                          {detailRequestProjectId && (
+                            <EntityLinkButton reference={{ kind: "project", id: detailRequestProjectId }} />
+                          )}
+                          {detailRequestTaskId && (
+                            <EntityLinkButton reference={{ kind: "task", id: detailRequestTaskId }} />
+                          )}
+                        </div>
+                        {asString(detailRequest.reason) && (
+                          <div className="small muted" style={{ marginTop: 6 }}>
+                            {asString(detailRequest.reason)}
+                          </div>
+                        )}
+                        <div className="small muted" style={{ marginTop: 6 }}>
+                          Viewing passively does not acknowledge, accept, defer, or decline this request.
+                        </div>
+                      </div>
+                    )}
+
+                    {!detailRequest && (
+                      <div className="small muted">
+                        Passive view only — viewing inbox items does not send a read receipt or change message state.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          );
+        })()
+      ) : isIntentionallyOpenedRoom && activeRoom ? (
         <div className="split-detail">
           {/* Room Header */}
           <div
@@ -563,7 +1027,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
           </div>
 
           {/* Messages Timeline */}
-          <div className="chat-timeline">
+          <div className="chat-timeline" data-testid="room-timeline">
             {roomMessages.map((msg) => {
               const mid = asString(msg.id) ?? "";
               const senderId = asString(msg.sender_id) ?? "";
@@ -781,7 +1245,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
         </div>
       ) : (
         <div className="scroll-page" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
-          <span className="muted">Select a room or start a new conversation.</span>
+          <span className="muted">Select an inbox message, alert, or room to view.</span>
         </div>
       )}
 

@@ -932,3 +932,120 @@ textarea {
   height: 100%;
   object-fit: cover;
 }
+
+/* Hosted delivery read-only view */
+.delivery-split {
+  display: grid;
+  grid-template-columns: minmax(270px, 340px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 920px) {
+  .delivery-split {
+    grid-template-columns: 1fr;
+  }
+}
+
+.delivery-list-panel {
+  padding: 12px;
+}
+
+.delivery-detail-panel {
+  min-width: 0;
+}
+
+.delivery-detail-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.delivery-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+}
+
+.delivery-pagination {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.delivery-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.delivery-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.delivery-table th,
+.delivery-table td {
+  text-align: left;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.delivery-table th {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+}
+
+.delivery-table tr:last-child td {
+  border-bottom: none;
+}
+
+.delivery-state {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  font-size: 13px;
+}
+
+.delivery-state-denied {
+  background: var(--red-soft);
+  border: 1px solid var(--red);
+  color: var(--red);
+}
+
+.delivery-state-denied .muted {
+  color: var(--text-primary);
+}
+
+.delivery-state-empty {
+  background: var(--bg-elevated);
+  border: 1px dashed var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.delivery-state-prompt {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.delivery-state-not-found {
+  background: var(--orange-soft);
+  border: 1px solid var(--orange);
+  color: var(--orange);
+}
+
+.delivery-state-error {
+  background: var(--orange-soft);
+  border: 1px solid var(--orange);
+  color: var(--orange);
+}

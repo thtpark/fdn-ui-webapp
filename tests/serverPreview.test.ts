@@ -179,4 +179,102 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(worklogWithParent.data.ok).toBe(false);
     expect(worklogWithParent.data.error.code).toBe("invalid");
   });
+
+  it("serves read-only hosted delivery queries with pagination and rejects unsupported plural builds with 400 invalid", async () => {
+    // Repositories pagination (3 seeded repositories, limit 2 -> 2 + 1)
+    const repoP1 = await post<{
+      ok: boolean;
+      response: { data: { items: Array<{ id: string }>; next_cursor?: string } };
+    }>("/api/query", { kind: "repositories", limit: 2 });
+    expect(repoP1.status).toBe(200);
+    expect(repoP1.data.response.data.items).toHaveLength(2);
+    expect(repoP1.data.response.data.next_cursor).toBeTruthy();
+
+    const repoP2 = await post<{
+      ok: boolean;
+      response: { data: { items: Array<{ id: string }>; next_cursor?: string } };
+    }>("/api/query", {
+      kind: "repositories",
+      limit: 2,
+      cursor: repoP1.data.response.data.next_cursor,
+    });
+    expect(repoP2.status).toBe(200);
+    expect(repoP2.data.response.data.items).toHaveLength(1);
+    expect(repoP2.data.response.data.next_cursor).toBeUndefined();
+
+    // Products pagination & singular product lookup
+    const prodP1 = await post<{
+      ok: boolean;
+      response: { data: { items: Array<{ id: string }>; next_cursor?: string } };
+    }>("/api/query", { kind: "products", limit: 2 });
+    expect(prodP1.status).toBe(200);
+    expect(prodP1.data.response.data.items).toHaveLength(2);
+    expect(prodP1.data.response.data.next_cursor).toBeTruthy();
+
+    const prodDetail = await post<{ ok: boolean; response: { data: { id: string; name: string } } }>(
+      "/api/query",
+      { kind: "product", id: PREVIEW_IDS.productCli },
+    );
+    expect(prodDetail.status).toBe(200);
+    expect(prodDetail.data.response.data.id).toBe(PREVIEW_IDS.productCli);
+
+    // Singular build lookup by ID
+    const buildRes = await post<{
+      ok: boolean;
+      response: { data: { id: string; state: string; product_id: string } };
+    }>("/api/query", { kind: "build", id: PREVIEW_IDS.build1 });
+    expect(buildRes.status).toBe(200);
+    expect(buildRes.data.response.data.id).toBe(PREVIEW_IDS.build1);
+    expect(buildRes.data.response.data.state).toBe("submitted");
+
+    const missingBuild = await post<{ ok: boolean; error: { code: string } }>("/api/query", {
+      kind: "build",
+      id: "build_00000000000000000000000000000000",
+    });
+    expect(missingBuild.status).toBe(404);
+    expect(missingBuild.data.error.code).toBe("not-found");
+
+    // Releases pagination & empty releases list
+    const relP1 = await post<{
+      ok: boolean;
+      response: { data: { items: Array<{ id: string }>; next_cursor?: string } };
+    }>("/api/query", { kind: "releases", product: PREVIEW_IDS.productCli, limit: 2 });
+    expect(relP1.status).toBe(200);
+    expect(relP1.data.response.data.items).toHaveLength(2);
+    expect(relP1.data.response.data.next_cursor).toBeTruthy();
+
+    const relP2 = await post<{
+      ok: boolean;
+      response: { data: { items: Array<{ id: string }>; next_cursor?: string } };
+    }>("/api/query", {
+      kind: "releases",
+      product: PREVIEW_IDS.productCli,
+      limit: 2,
+      cursor: relP1.data.response.data.next_cursor,
+    });
+    expect(relP2.status).toBe(200);
+    expect(relP2.data.response.data.items).toHaveLength(1);
+    expect(relP2.data.response.data.next_cursor).toBeUndefined();
+
+    const emptyRel = await post<{
+      ok: boolean;
+      response: { data: { items: unknown[]; next_cursor?: string } };
+    }>("/api/query", { kind: "releases", product: PREVIEW_IDS.productEmptyReleases });
+    expect(emptyRel.status).toBe(200);
+    expect(emptyRel.data.response.data.items).toEqual([]);
+
+    // Unsupported plural `builds` and missing release product return 400 invalid (never 500)
+    const pluralBuilds = await post<{ ok: boolean; error: { code: string } }>("/api/query", {
+      kind: "builds",
+    });
+    expect(pluralBuilds.status).toBe(400);
+    expect(pluralBuilds.data.ok).toBe(false);
+    expect(pluralBuilds.data.error.code).toBe("invalid");
+
+    const releasesNoProduct = await post<{ ok: boolean; error: { code: string } }>("/api/query", {
+      kind: "releases",
+    });
+    expect(releasesNoProduct.status).toBe(400);
+    expect(releasesNoProduct.data.error.code).toBe("invalid");
+  });
 });

@@ -1,4 +1,4 @@
-import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
+import type { CLIFailure, ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
 import { asArray, asBool, asNumber, asString } from "./types.js";
 import { INVALID_REPLY_PARENT_ERROR, isValidCommentReplyParentId } from "./discussion.js";
 
@@ -22,6 +22,9 @@ export const PAGED_QUERY_KINDS = new Set<ReadQueryKind>([
   "files",
   "publications",
   "publicationVersions",
+  "repositories",
+  "products",
+  "releases",
 ]);
 
 export const NON_SUBSCRIBABLE_QUERY_KINDS = new Set<ReadQueryKind>([
@@ -80,17 +83,30 @@ export function validateSettings(settings: ConnectionSettings): void {
   }
 }
 
+function invalidQueryError(message: string): Error & CLIFailure {
+  return Object.assign(new Error(message), {
+    code: "invalid",
+    retryable: false,
+  });
+}
+
 function assertEntityId(id: string | undefined, label = "item ID"): string {
-  if (!id || id.startsWith("-") || id.includes("\0")) {
-    throw new Error(`Choose a valid ${label}.`);
+  if (!id || id.length > 512 || id.startsWith("-") || /[\0\r\n]/.test(id)) {
+    throw invalidQueryError(`Choose a valid ${label}.`);
   }
   return id;
 }
 
 export function buildReadArguments(query: ReadQuery): string[] {
+  if (!query || typeof query !== "object") {
+    throw invalidQueryError("Read query must be a JSON object.");
+  }
   const limit = query.limit ?? 50;
-  if (limit < 1 || limit > 200) {
-    throw new Error("Page size must be 1-200.");
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+    throw invalidQueryError("Page size must be 1-200.");
+  }
+  if (query.cursor && (query.cursor.length > 512 || /[\0\r\n]/.test(query.cursor))) {
+    throw invalidQueryError("Invalid pagination cursor.");
   }
 
   let args: string[];
@@ -216,13 +232,13 @@ export function buildReadArguments(query: ReadQuery): string[] {
     case "noteHistory": {
       const scope = query.scope ?? "";
       if (!["company", "project", "agent"].includes(scope)) {
-        throw new Error("Choose a note scope (company, project, or agent).");
+        throw invalidQueryError("Choose a note scope (company, project, or agent).");
       }
       args = ["note", query.kind === "note" ? "show" : "history", scope];
       if (scope !== "company") {
         args.push(assertEntityId(query.id, `${scope} ID`));
       } else if (query.id) {
-        throw new Error("Company notes have no target ID.");
+        throw invalidQueryError("Company notes have no target ID.");
       }
       return args;
     }
@@ -247,7 +263,7 @@ export function buildReadArguments(query: ReadQuery): string[] {
     case "provider":
       if (!query.id) return ["provider", "status"];
       if (!["codex", "copilot", "antigravity", "local"].includes(query.id)) {
-        throw new Error("Choose a supported provider.");
+        throw invalidQueryError("Choose a supported provider.");
       }
       return ["provider", "status", "--provider", query.id];
     case "sessions":
@@ -290,7 +306,7 @@ export function buildReadArguments(query: ReadQuery): string[] {
     case "fileChunk": {
       const offset = query.offset ?? 0;
       if (offset < 0 || offset > MAX_FILE_SIZE) {
-        throw new Error("Invalid file chunk offset.");
+        throw invalidQueryError("Invalid file chunk offset.");
       }
       return ["file", "chunk", assertEntityId(query.id, "file ID"), "--offset", String(offset)];
     }
@@ -308,6 +324,38 @@ export function buildReadArguments(query: ReadQuery): string[] {
     case "publicationVersions":
       args = ["publication", "versions", assertEntityId(query.id, "publication ID")];
       break;
+    case "repositories":
+      if (query.product) {
+        throw invalidQueryError("Repository list does not accept a product filter.");
+      }
+      args = ["repository", "list"];
+      if (query.project) args.push("--project", assertEntityId(query.project, "project ID"));
+      break;
+    case "repository":
+      return ["repository", "show", assertEntityId(query.id, "repository ID")];
+    case "products":
+      if (query.product) {
+        throw invalidQueryError("Software product list does not accept a product filter.");
+      }
+      args = ["software", "list"];
+      if (query.project) args.push("--project", assertEntityId(query.project, "project ID"));
+      break;
+    case "product":
+      return ["software", "show", assertEntityId(query.id, "product ID")];
+    case "build":
+      return ["build", "show", assertEntityId(query.id, "build ID")];
+    case "releases":
+      if (query.project) {
+        throw invalidQueryError("Release list requires a product ID and does not accept a project filter.");
+      }
+      args = ["release", "list", "--product", assertEntityId(query.product, "product ID")];
+      break;
+    case "release":
+      return ["release", "show", assertEntityId(query.id, "release ID")];
+    default: {
+      const unknownKind = String((query as { kind?: unknown }).kind ?? "");
+      throw invalidQueryError(`Unsupported read query kind: ${unknownKind || "(empty)"}`);
+    }
   }
 
   args.push("--limit", String(limit));

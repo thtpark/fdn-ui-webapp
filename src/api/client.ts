@@ -13,6 +13,23 @@ import type {
 } from "@shared/types";
 import type { SavedTaskFilter } from "@shared/navigation";
 
+export class ApiError extends Error {
+  public readonly code: string;
+  public readonly status: number;
+  public readonly retryable: boolean;
+
+  constructor(
+    message: string,
+    opts: { code?: string; status?: number; retryable?: boolean } = {},
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.code = opts.code ?? "internal";
+    this.status = opts.status ?? 500;
+    this.retryable = opts.retryable ?? false;
+  }
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -21,10 +38,27 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const data = (await res.json()) as T & { ok?: boolean; error?: { code: string; message: string } };
+  const data = (await res.json()) as T & {
+    ok?: boolean;
+    error?: { code?: string; message?: string; retryable?: boolean };
+  };
   if (!res.ok) {
     const msg = data?.error?.message ?? `HTTP ${res.status}`;
-    throw new Error(msg);
+    const fallbackCode =
+      res.status === 403
+        ? "permission-denied"
+        : res.status === 404
+          ? "not-found"
+          : res.status === 409
+            ? "conflict"
+            : res.status === 400
+              ? "invalid"
+              : "internal";
+    throw new ApiError(msg, {
+      code: data?.error?.code ?? fallbackCode,
+      status: res.status,
+      retryable: data?.error?.retryable ?? false,
+    });
   }
   return data;
 }

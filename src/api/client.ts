@@ -170,7 +170,7 @@ export const api = {
 
   openTerminal(title: string, args: string[]): Promise<{
     ok: boolean;
-    session: { id: string; title: string; active: boolean; vncUrl?: string };
+    session: { id: string; title: string; active: boolean; preview?: boolean; vncUrl?: string };
   }> {
     return apiFetch("/api/terminal/open", {
       method: "POST",

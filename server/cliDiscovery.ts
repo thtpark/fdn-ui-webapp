@@ -159,5 +159,25 @@ export function pickBestInstalledCLI(): DiscoveredCLI | null {
 }
 
 export function isValidExecutablePath(filePath: string | undefined): boolean {
-  return Boolean(filePath && path.isAbsolute(filePath) && isExecutableFile(filePath));
+  return Boolean(
+    filePath &&
+      filePath.startsWith("/") &&
+      !filePath.includes("\0") &&
+      !filePath.includes("\r") &&
+      !filePath.includes("\n") &&
+      path.isAbsolute(filePath) &&
+      isExecutableFile(filePath),
+  );
+}
+
+export function isValidConfigurationPath(filePath: string | undefined): boolean {
+  return Boolean(
+    filePath &&
+      filePath.startsWith("/") &&
+      !filePath.includes("\0") &&
+      !filePath.includes("\r") &&
+      !filePath.includes("\n") &&
+      path.isAbsolute(filePath) &&
+      isReadableFile(filePath),
+  );
 }

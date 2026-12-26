@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
+import {
+  buildGlobalArgs,
+  buildMutationArguments,
+  buildReadArguments,
+  buildTerminalArguments,
+  queryKey,
+  validateSettings,
+} from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
 import { checkWritePolicy } from "../shared/writePolicy";
@@ -255,5 +262,108 @@ describe("CLI commands, policies, and entity references", () => {
     expect(entities).toHaveLength(2);
     expect(entities[0].ref.kind).toBe("agent");
     expect(entities[1].ref.kind).toBe("task");
+  });
+
+  it("binds protected terminal arguments to the active CLI configuration and rejects conflicts", () => {
+    const explicitSettings = {
+      executable: "/usr/local/bin/agent-cli",
+      configuration: "/tmp/foundation/connected.json",
+    };
+    const defaultSettings = {
+      executable: "/usr/local/bin/agent-cli",
+      configuration: "",
+    };
+
+    expect(buildTerminalArguments(explicitSettings, ["status"])).toEqual([
+      "--config",
+      "/tmp/foundation/connected.json",
+      "status",
+    ]);
+    expect(
+      buildTerminalArguments(explicitSettings, ["--timeout", "45", "share", "open", "agent_1", "--mode", "tmux"]),
+    ).toEqual([
+      "--config",
+      "/tmp/foundation/connected.json",
+      "--timeout",
+      "45",
+      "share",
+      "open",
+      "agent_1",
+      "--mode",
+      "tmux",
+    ]);
+    // Matching explicit --config before the command is normalized once without duplication
+    expect(
+      buildTerminalArguments(explicitSettings, ["--config", "/tmp/foundation/../foundation/connected.json", "status"]),
+    ).toEqual(["--config", "/tmp/foundation/connected.json", "status"]);
+    expect(
+      buildTerminalArguments(explicitSettings, ["--config=/tmp/foundation/connected.json", "status"]),
+    ).toEqual(["--config", "/tmp/foundation/connected.json", "status"]);
+    // Default and preview/disconnected modes omit --config
+    expect(buildTerminalArguments(defaultSettings, ["status"])).toEqual(["status"]);
+    expect(buildTerminalArguments(null, ["status"])).toEqual(["status"]);
+    // Literal --config after `--` is preserved while binding global --config first
+    expect(
+      buildTerminalArguments(explicitSettings, ["provider", "exec", "--", "--config", "/other.json"]),
+    ).toEqual([
+      "--config",
+      "/tmp/foundation/connected.json",
+      "provider",
+      "exec",
+      "--",
+      "--config",
+      "/other.json",
+    ]);
+
+    // Conflicting overrides fail closed
+    expect(() =>
+      buildTerminalArguments(explicitSettings, ["--config", "/tmp/foundation/other.json", "status"]),
+    ).toThrow(/conflicts/i);
+    expect(() =>
+      buildTerminalArguments(explicitSettings, ["--config=/tmp/foundation/other.json", "status"]),
+    ).toThrow(/conflicts/i);
+    expect(() =>
+      buildTerminalArguments(explicitSettings, ["-config", "/tmp/foundation/other.json", "status"]),
+    ).toThrow(/conflicts/i);
+    expect(() =>
+      buildTerminalArguments(explicitSettings, ["-config=/tmp/foundation/other.json", "status"]),
+    ).toThrow(/conflicts/i);
+    expect(() =>
+      buildTerminalArguments(explicitSettings, [
+        "--config",
+        "/tmp/foundation/connected.json",
+        "--config",
+        "/tmp/foundation/other.json",
+        "status",
+      ]),
+    ).toThrow(/conflicts/i);
+    expect(() =>
+      buildTerminalArguments(explicitSettings, ["status", "--config", "/tmp/foundation/connected.json"]),
+    ).toThrow(/precede the command/i);
+    expect(() =>
+      buildTerminalArguments(defaultSettings, ["--config", "/tmp/foundation/other.json", "status"]),
+    ).toThrow(/default configuration/i);
+    expect(() =>
+      buildTerminalArguments(null, ["--config", "/tmp/foundation/other.json", "status"]),
+    ).toThrow(/preview or disconnected/i);
+
+    // Malformed or invalid explicit configurations fail closed
+    expect(() => buildTerminalArguments(explicitSettings, ["--config"])).toThrow(/requires/i);
+    expect(() => buildTerminalArguments(explicitSettings, ["--config=", "status"])).toThrow(/valid absolute path/i);
+    expect(() =>
+      buildTerminalArguments(explicitSettings, ["--config", "relative/config.json", "status"]),
+    ).toThrow(/valid absolute path/i);
+    expect(() =>
+      validateSettings({ executable: "/usr/local/bin/agent-cli", configuration: "relative/agent.json" }),
+    ).toThrow(/absolute path/i);
+    expect(() =>
+      validateSettings({ executable: "/usr/local/bin/agent-cli", configuration: "   " }),
+    ).toThrow(/absolute path/i);
+    expect(() =>
+      buildTerminalArguments(
+        { executable: "/usr/local/bin/agent-cli", configuration: "relative/agent.json" },
+        ["status"],
+      ),
+    ).toThrow(/absolute path/i);
   });
 });

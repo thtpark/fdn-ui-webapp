@@ -8,6 +8,7 @@ import type {
   ChatConversation,
   ChatProviderId,
   CLIFailure,
+  CLIResponse,
   ConnectionSettings,
   ConnectionSnapshot,
   IdentityBinding,
@@ -23,7 +24,12 @@ import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
 import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "./cliClient.js";
 import { PrivateStore } from "./privateStore.js";
-import { discoverChatProviders, FounderChatService } from "./founderChatEngine.js";
+import {
+  discoverChatProviders,
+  FounderChatService,
+  type ChatMutationExecutionOutcome,
+  type ChatPolicyDecision,
+} from "./founderChatEngine.js";
 import { TerminalManager } from "./terminalManager.js";
 import { discoverInstalledCLIs, isValidExecutablePath, pickBestInstalledCLI } from "./cliDiscovery.js";
 
@@ -105,6 +111,26 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }
 
+function normalizeCliFailure(err: unknown): CLIFailure {
+  if (err && typeof err === "object") {
+    const obj = err as Partial<CLIFailure>;
+    const code = typeof obj.code === "string" && obj.code ? obj.code : "internal";
+    const message =
+      typeof obj.message === "string" && obj.message
+        ? obj.message
+        : err instanceof Error && err.message
+          ? err.message
+          : "CLI command failed.";
+    const retryable = typeof obj.retryable === "boolean" ? obj.retryable : false;
+    return { code, message, retryable };
+  }
+  return {
+    code: "internal",
+    message: typeof err === "string" && err ? err : String(err),
+    retryable: false,
+  };
+}
+
 export interface EmbeddedAsset {
   contentType: string;
   content: Buffer;
@@ -117,13 +143,35 @@ export interface FoundationServerOptions {
   embeddedAssets?: Map<string, EmbeddedAsset>;
   initialPreview?: boolean;
   storeRoot?: string;
+  createCliAdapter?: (settings: ConnectionSettings) => AgentCLIAdapter;
+  chatService?: FounderChatService;
 }
+
+type AuthorizedMutationResult =
+  | {
+      outcome: "accepted";
+      response: CLIResponse;
+      proposal: ProposalRecord;
+      snapshot: ConnectionSnapshot;
+    }
+  | {
+      outcome: "denied";
+      status: number;
+      error: CLIFailure;
+      snapshot: ConnectionSnapshot;
+    }
+  | {
+      outcome: "rejected" | "uncertain";
+      error: CLIFailure;
+      proposal: ProposalRecord;
+      snapshot: ConnectionSnapshot;
+    };
 
 export class FoundationLocalServer {
   private readonly httpServer: http.Server;
   private readonly wss: WebSocketServer;
   private readonly clients = new Set<WebSocket>();
-  private readonly chatService = new FounderChatService();
+  private readonly chatService: FounderChatService;
   private readonly terminalManager = new TerminalManager();
 
   private store: PrivateStore;
@@ -131,6 +179,7 @@ export class FoundationLocalServer {
   private unsubObserver: (() => void) | null = null;
   private connected = false;
   private preview = false;
+  private connectionEpoch = 0;
   private settings: ConnectionSettings;
   private version: JSONValue | undefined;
   private binding: IdentityBinding | undefined;
@@ -146,6 +195,7 @@ export class FoundationLocalServer {
     this.staticDir = options.staticDir;
     this.novncDir = options.novncDir;
     this.embeddedAssets = options.embeddedAssets;
+    this.chatService = options.chatService ?? new FounderChatService();
     this.store = new PrivateStore({ root: options.storeRoot, preview: false });
     this.settings = this.store.getSettings();
 
@@ -299,7 +349,9 @@ export class FoundationLocalServer {
 
     const adapter: AgentCLIAdapter = preview
       ? new PreviewCLIAdapter()
-      : new LocalCLIAdapter(this.settings);
+      : this.options.createCliAdapter
+        ? this.options.createCliAdapter(this.settings)
+        : new LocalCLIAdapter(this.settings);
 
     try {
       const versionRes = await adapter.query({ kind: "version" });
@@ -324,6 +376,7 @@ export class FoundationLocalServer {
         .map((c) => asString(c) ?? "")
         .filter(Boolean);
 
+      this.connectionEpoch += 1;
       this.cli = adapter;
       this.version = versionRes.data;
       this.binding = binding;
@@ -335,15 +388,7 @@ export class FoundationLocalServer {
         if (event.type === "snapshot" && event.query.kind === "status") {
           try {
             const nextActor = parseAgentSnapshot(event.response.data);
-            const changed =
-              !this.actor ||
-              this.actor.mode !== nextActor.mode ||
-              this.actor.revision !== nextActor.revision ||
-              this.actor.active !== nextActor.active;
-            this.actor = nextActor;
-            if (changed) {
-              this.broadcastWs({ type: "connection_snapshot", snapshot: this.getConnectionSnapshot() });
-            }
+            this.applyActorSnapshot(nextActor);
           } catch {
             // Keep previous actor snapshot
           }
@@ -363,6 +408,8 @@ export class FoundationLocalServer {
   }
 
   public async disconnect(): Promise<ConnectionSnapshot> {
+    this.connectionEpoch += 1;
+    this.chatService.cancelAllPendingConfirmations("Connection closed before confirmation.");
     if (this.unsubObserver) {
       this.unsubObserver();
       this.unsubObserver = null;
@@ -379,6 +426,257 @@ export class FoundationLocalServer {
     const snapshot = this.getConnectionSnapshot();
     this.broadcastWs({ type: "connection_snapshot", snapshot });
     return snapshot;
+  }
+
+  private applyActorSnapshot(nextActor: AgentSnapshot): boolean {
+    const changed =
+      !this.actor ||
+      this.actor.id !== nextActor.id ||
+      this.actor.name !== nextActor.name ||
+      this.actor.mode !== nextActor.mode ||
+      this.actor.revision !== nextActor.revision ||
+      this.actor.active !== nextActor.active ||
+      this.actor.founder !== nextActor.founder;
+    this.actor = nextActor;
+    if (changed) {
+      this.broadcastWs({ type: "connection_snapshot", snapshot: this.getConnectionSnapshot() });
+    }
+    return changed;
+  }
+
+  private async refreshAuthoritativeActor(
+    expectedEpoch?: number,
+  ): Promise<
+    | { ok: true; actor: AgentSnapshot; binding: IdentityBinding; cli: AgentCLIAdapter; store: PrivateStore; settings: ConnectionSettings }
+    | { ok: false; status: number; error: CLIFailure }
+  > {
+    if (!this.connected || !this.cli || !this.binding || !this.actor) {
+      return {
+        ok: false,
+        status: 400,
+        error: {
+          code: "prerequisite",
+          message: "Connect to Foundation before publishing changes.",
+          retryable: false,
+        },
+      };
+    }
+    if (expectedEpoch !== undefined && expectedEpoch !== this.connectionEpoch) {
+      return {
+        ok: false,
+        status: 403,
+        error: {
+          code: "permission-denied",
+          message: "Connection changed before execution.",
+          retryable: false,
+        },
+      };
+    }
+    const cli = this.cli;
+    const binding = this.binding;
+    const store = this.store;
+    const settings = this.settings;
+    const epochAtStart = this.connectionEpoch;
+
+    try {
+      const statusRes = await cli.query({ kind: "status" });
+      if (
+        !this.connected ||
+        this.cli !== cli ||
+        !this.binding ||
+        this.connectionEpoch !== epochAtStart ||
+        (expectedEpoch !== undefined && expectedEpoch !== this.connectionEpoch)
+      ) {
+        return {
+          ok: false,
+          status: 403,
+          error: {
+            code: "permission-denied",
+            message: "Connection changed before execution.",
+            retryable: false,
+          },
+        };
+      }
+      const nextActor = parseAgentSnapshot(statusRes.data);
+      if (nextActor.id !== binding.agent_id) {
+        return {
+          ok: false,
+          status: 403,
+          error: {
+            code: "permission-denied",
+            message: "Active actor ID no longer matches local identity binding.",
+            retryable: false,
+          },
+        };
+      }
+      this.applyActorSnapshot(nextActor);
+      return { ok: true, actor: nextActor, binding, cli, store, settings };
+    } catch (err) {
+      const failure = normalizeCliFailure(err);
+      const status =
+        failure.code === "permission-denied"
+          ? 403
+          : failure.code === "not-found"
+            ? 404
+            : failure.code === "conflict"
+              ? 409
+              : failure.code === "invalid"
+                ? 400
+                : 500;
+      return { ok: false, status, error: failure };
+    }
+  }
+
+  private async requireConnectedFounder(
+    expectedEpoch?: number,
+    deniedMessage = "Founder AI Chat requires connected Founder authority.",
+  ): Promise<
+    | { ok: true; actor: AgentSnapshot; binding: IdentityBinding; cli: AgentCLIAdapter; store: PrivateStore; settings: ConnectionSettings }
+    | { ok: false; status: number; error: CLIFailure }
+  > {
+    if (!this.connected || !this.cli || !this.binding || !this.actor) {
+      return {
+        ok: false,
+        status: 403,
+        error: { code: "permission-denied", message: deniedMessage, retryable: false },
+      };
+    }
+    const refreshed = await this.refreshAuthoritativeActor(expectedEpoch);
+    if (!refreshed.ok) {
+      return {
+        ok: false,
+        status: refreshed.status === 400 ? 403 : refreshed.status,
+        error:
+          refreshed.error.code === "prerequisite"
+            ? { code: "permission-denied", message: deniedMessage, retryable: false }
+            : refreshed.error,
+      };
+    }
+    if (!refreshed.actor.active || !refreshed.actor.founder) {
+      return {
+        ok: false,
+        status: 403,
+        error: { code: "permission-denied", message: deniedMessage, retryable: false },
+      };
+    }
+    return refreshed;
+  }
+
+  private async checkChatMutationPolicy(
+    mutation: Mutation,
+    expectedEpoch: number,
+  ): Promise<ChatPolicyDecision> {
+    const auth = await this.requireConnectedFounder(
+      expectedEpoch,
+      "Founder AI Chat mutations require connected Founder authority.",
+    );
+    if (!auth.ok) {
+      return { allowed: false, reason: auth.error.message };
+    }
+    const policy = checkWritePolicy(auth.actor, mutation);
+    if (!policy.allowed) {
+      return { allowed: false, reason: policy.reason ?? "Write policy denied." };
+    }
+    return { allowed: true, actor: auth.actor };
+  }
+
+  private async executeAuthorizedMutation(params: {
+    mutation: Mutation;
+    operationId?: string;
+    draftKey?: string;
+    requireFounder?: boolean;
+    expectedEpoch?: number;
+    onProposalPrepared?: (proposal: ProposalRecord) => void;
+  }): Promise<AuthorizedMutationResult> {
+    const refreshed = params.requireFounder
+      ? await this.requireConnectedFounder(
+          params.expectedEpoch,
+          "Founder AI Chat mutations require connected Founder authority.",
+        )
+      : await this.refreshAuthoritativeActor(params.expectedEpoch);
+    if (!refreshed.ok) {
+      return {
+        outcome: "denied",
+        status: refreshed.status,
+        error: refreshed.error,
+        snapshot: this.getConnectionSnapshot(),
+      };
+    }
+
+    const { actor, binding, cli, store, settings } = refreshed;
+    const policy = checkWritePolicy(actor, params.mutation);
+    if (!policy.allowed) {
+      return {
+        outcome: "denied",
+        status: 403,
+        error: {
+          code: "permission-denied",
+          message: policy.reason ?? "Write policy denied.",
+          retryable: false,
+        },
+        snapshot: this.getConnectionSnapshot(),
+      };
+    }
+
+    const opId = params.operationId || `ui_${crypto.randomUUID()}`;
+    const existing = params.operationId
+      ? store.listProposals(binding).find((p) => p.id === opId)
+      : undefined;
+    const now = Math.floor(Date.now() / 1000);
+    const proposal: ProposalRecord = {
+      id: opId,
+      binding,
+      settings,
+      mutation: params.mutation,
+      draftKey: params.draftKey,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      state: "sending",
+      warnings: [],
+    };
+    store.saveProposal(proposal);
+    params.onProposalPrepared?.(proposal);
+    this.broadcastWs({ type: "proposals_updated", proposal });
+
+    try {
+      const result = await cli.mutate(params.mutation, opId);
+      proposal.state = "accepted";
+      proposal.result = result.data;
+      proposal.warnings = result.warnings;
+      proposal.failure = undefined;
+      proposal.updatedAt = Math.floor(Date.now() / 1000);
+      store.saveProposal(proposal);
+      if (params.draftKey) {
+        store.deleteDraft(binding, params.draftKey);
+      }
+      // Refresh actor snapshot after mode/status change
+      if (
+        (params.mutation.kind === "mode" || params.mutation.kind === "status") &&
+        this.cli === cli
+      ) {
+        try {
+          const fresh = await cli.query({ kind: "status" });
+          this.actor = parseAgentSnapshot(fresh.data);
+        } catch {
+          // Keep previous actor snapshot if post-write refresh fails
+        }
+      }
+      const snapshot = this.getConnectionSnapshot();
+      this.broadcastWs({ type: "connection_snapshot", snapshot });
+      this.broadcastWs({ type: "proposals_updated", proposal });
+      return { outcome: "accepted", response: result, proposal, snapshot };
+    } catch (err) {
+      const failure = normalizeCliFailure(err);
+      const nextState = isOutcomeUnknown(failure) ? "uncertain" : "rejected";
+      proposal.state = nextState;
+      proposal.failure = failure;
+      proposal.updatedAt = Math.floor(Date.now() / 1000);
+      store.saveProposal(proposal);
+      const snapshot = this.getConnectionSnapshot();
+      this.broadcastWs({ type: "connection_snapshot", snapshot });
+      this.broadcastWs({ type: "proposals_updated", proposal });
+      return { outcome: nextState, error: failure, proposal, snapshot };
+    }
   }
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -529,7 +827,7 @@ export class FoundationLocalServer {
       }
       if (query.kind === "status") {
         try {
-          this.actor = parseAgentSnapshot(result.data);
+          this.applyActorSnapshot(parseAgentSnapshot(result.data));
         } catch {
           // Keep previous actor snapshot
         }
@@ -558,64 +856,28 @@ export class FoundationLocalServer {
         draftKey?: string;
       }>(req);
 
-      // Re-validate authoritative actor status before write
-      const statusRes = await this.cli.query({ kind: "status" });
-      this.actor = parseAgentSnapshot(statusRes.data);
-      const policy = checkWritePolicy(this.actor, body.mutation);
-      if (!policy.allowed) {
-        return sendJson(res, 403, {
-          ok: false,
-          error: { code: "permission-denied", message: policy.reason ?? "Write policy denied.", retryable: false },
+      const resOutcome = await this.executeAuthorizedMutation({
+        mutation: body.mutation,
+        operationId: body.operationId,
+        draftKey: body.draftKey,
+      });
+      if (resOutcome.outcome === "denied") {
+        return sendJson(res, resOutcome.status, { ok: false, error: resOutcome.error });
+      }
+      if (resOutcome.outcome === "accepted") {
+        return sendJson(res, 200, {
+          ok: true,
+          response: resOutcome.response,
+          proposal: resOutcome.proposal,
+          snapshot: resOutcome.snapshot,
         });
       }
-
-      const opId = body.operationId || `ui_${crypto.randomUUID()}`;
-      const now = Math.floor(Date.now() / 1000);
-      const proposal: ProposalRecord = {
-        id: opId,
-        binding: this.binding,
-        settings: this.settings,
-        mutation: body.mutation,
-        draftKey: body.draftKey,
-        createdAt: now,
-        updatedAt: now,
-        state: "sending",
-        warnings: [],
-      };
-      this.store.saveProposal(proposal);
-
-      try {
-        const result = await this.cli.mutate(body.mutation, opId);
-        proposal.state = "accepted";
-        proposal.result = result.data;
-        proposal.warnings = result.warnings;
-        proposal.updatedAt = Math.floor(Date.now() / 1000);
-        this.store.saveProposal(proposal);
-        if (body.draftKey) {
-          this.store.deleteDraft(this.binding, body.draftKey);
-        }
-        // Refresh actor snapshot after mode/status change
-        if (body.mutation.kind === "mode" || body.mutation.kind === "status") {
-          const fresh = await this.cli.query({ kind: "status" });
-          this.actor = parseAgentSnapshot(fresh.data);
-        }
-        const snapshot = this.getConnectionSnapshot();
-        this.broadcastWs({ type: "connection_snapshot", snapshot });
-        return sendJson(res, 200, { ok: true, response: result, proposal, snapshot });
-      } catch (err) {
-        const failure: CLIFailure = {
-          code: (err as CLIFailure)?.code ?? "internal",
-          message: (err as CLIFailure)?.message ?? (err instanceof Error ? err.message : String(err)),
-          retryable: (err as CLIFailure)?.retryable ?? false,
-        };
-        proposal.state = isOutcomeUnknown(failure) ? "uncertain" : "rejected";
-        proposal.failure = failure;
-        proposal.updatedAt = Math.floor(Date.now() / 1000);
-        this.store.saveProposal(proposal);
-        const snapshot = this.getConnectionSnapshot();
-        this.broadcastWs({ type: "connection_snapshot", snapshot });
-        return sendJson(res, 400, { ok: false, error: failure, proposal, snapshot });
-      }
+      return sendJson(res, 400, {
+        ok: false,
+        error: resOutcome.error,
+        proposal: resOutcome.proposal,
+        snapshot: resOutcome.snapshot,
+      });
     }
 
     if (p === "/api/proposals" && method === "GET") {
@@ -668,17 +930,18 @@ export class FoundationLocalServer {
     }
 
     if (p === "/api/chat/conversations" && method === "GET") {
-      if (!this.binding) return sendJson(res, 200, { ok: true, items: [] });
+      if (!this.binding || !this.actor?.founder) return sendJson(res, 200, { ok: true, items: [] });
       const items = this.store.listChats(this.binding, this.settings);
       return sendJson(res, 200, { ok: true, items });
     }
 
     if (p === "/api/chat/conversations" && method === "POST") {
-      if (!this.binding || !this.actor?.founder) {
-        return sendJson(res, 403, {
-          ok: false,
-          error: { code: "permission-denied", message: "Founder AI Chat requires an authenticated Founder.", retryable: false },
-        });
+      const auth = await this.requireConnectedFounder(
+        undefined,
+        "Founder AI Chat requires an authenticated Founder.",
+      );
+      if (!auth.ok) {
+        return sendJson(res, auth.status, { ok: false, error: auth.error });
       }
       const body = await readJsonBody<{ provider?: ChatProviderId; model?: string }>(req);
       const now = Math.floor(Date.now() / 1000);
@@ -692,24 +955,30 @@ export class FoundationLocalServer {
         updatedAt: now,
         turns: [],
       };
-      this.store.saveChat(this.binding, this.settings, chat);
+      auth.store.saveChat(auth.binding, auth.settings, chat);
       return sendJson(res, 200, { ok: true, conversation: chat });
     }
 
     if (p.startsWith("/api/chat/conversations/") && method === "DELETE") {
-      const id = decodeURIComponent(p.slice("/api/chat/conversations/".length));
-      if (this.binding) {
-        this.store.deleteChat(this.binding, this.settings, id);
+      const auth = await this.requireConnectedFounder(
+        undefined,
+        "Founder AI Chat requires an authenticated Founder.",
+      );
+      if (!auth.ok) {
+        return sendJson(res, auth.status, { ok: false, error: auth.error });
       }
+      const id = decodeURIComponent(p.slice("/api/chat/conversations/".length));
+      auth.store.deleteChat(auth.binding, auth.settings, id);
       return sendJson(res, 200, { ok: true });
     }
 
     if (p === "/api/chat/send" && method === "POST") {
-      if (!this.cli || !this.binding || !this.actor?.founder) {
-        return sendJson(res, 403, {
-          ok: false,
-          error: { code: "permission-denied", message: "Founder AI Chat requires connected Founder authority.", retryable: false },
-        });
+      const auth = await this.requireConnectedFounder(
+        undefined,
+        "Founder AI Chat requires connected Founder authority.",
+      );
+      if (!auth.ok) {
+        return sendJson(res, auth.status, { ok: false, error: auth.error });
       }
       const body = await readJsonBody<{
         conversationId: string;
@@ -717,8 +986,12 @@ export class FoundationLocalServer {
         provider: ChatProviderId;
         model: string;
       }>(req);
-      const existing = this.store
-        .listChats(this.binding, this.settings)
+      const epoch = this.connectionEpoch;
+      const { binding, settings, actor, cli, store } = auth;
+      const preview = this.preview;
+
+      const existing = store
+        .listChats(binding, settings)
         .find((c) => c.id === body.conversationId);
       const now = Math.floor(Date.now() / 1000);
       const conversation: ChatConversation = existing ?? {
@@ -733,13 +1006,7 @@ export class FoundationLocalServer {
       };
       conversation.provider = body.provider;
       conversation.model = body.model;
-      this.store.saveChat(this.binding, this.settings, conversation);
-
-      const binding = this.binding;
-      const settings = this.settings;
-      const actor = this.actor;
-      const cli = this.cli;
-      const preview = this.preview;
+      store.saveChat(binding, settings, conversation);
 
       // Run asynchronously so pending confirmations stream immediately over WebSocket
       void this.chatService.executeTurn({
@@ -749,13 +1016,60 @@ export class FoundationLocalServer {
         model: body.model,
         preview,
         actor,
-        cli,
+        sessionEpoch: epoch,
+        executeRead: async (query) => {
+          if (!this.connected || this.connectionEpoch !== epoch || this.cli !== cli) {
+            throw {
+              code: "permission-denied",
+              message: "Connection changed before read execution.",
+              retryable: false,
+            } satisfies CLIFailure;
+          }
+          return cli.query(query);
+        },
+        checkAuthority: async (): Promise<ChatPolicyDecision> => {
+          const check = await this.requireConnectedFounder(
+            epoch,
+            "Founder AI Chat requires connected Founder authority.",
+          );
+          return check.ok
+            ? { allowed: true, actor: check.actor }
+            : { allowed: false, reason: check.error.message };
+        },
+        checkMutationPolicy: (mutation) => this.checkChatMutationPolicy(mutation, epoch),
+        executeMutation: async (mutation, opts): Promise<ChatMutationExecutionOutcome> => {
+          const resOutcome = await this.executeAuthorizedMutation({
+            mutation,
+            requireFounder: true,
+            expectedEpoch: epoch,
+            onProposalPrepared: opts?.onProposalPrepared,
+          });
+          if (resOutcome.outcome === "accepted") {
+            return {
+              outcome: "accepted",
+              response: resOutcome.response,
+              proposal: resOutcome.proposal,
+            };
+          }
+          if (resOutcome.outcome === "denied") {
+            return { outcome: "denied", error: resOutcome.error };
+          }
+          return {
+            outcome: resOutcome.outcome,
+            error: resOutcome.error,
+            proposal: resOutcome.proposal,
+          };
+        },
         onUpdate: (updated) => {
-          this.store.saveChat(binding, settings, updated);
-          this.broadcastWs({ type: "chat_update", conversation: updated });
+          store.saveChat(binding, settings, updated);
+          if (this.connectionEpoch === epoch) {
+            this.broadcastWs({ type: "chat_update", conversation: updated });
+          }
         },
         onUiEffect: (effect) => {
-          this.broadcastWs({ type: "chat_ui_effect", effect });
+          if (this.connectionEpoch === epoch) {
+            this.broadcastWs({ type: "chat_ui_effect", effect });
+          }
         },
       });
 
@@ -764,9 +1078,39 @@ export class FoundationLocalServer {
 
     if (p === "/api/chat/confirm" && method === "POST") {
       const body = await readJsonBody<{ confirmationId: string; approved: boolean }>(req);
+      const confirmationId = typeof body.confirmationId === "string" ? body.confirmationId : "";
+      const approved = body.approved === true;
+      const auth = await this.requireConnectedFounder(
+        undefined,
+        "Founder AI Chat confirmation requires connected Founder authority.",
+      );
+      if (!auth.ok) {
+        if (confirmationId) {
+          this.chatService.cancelPendingConfirmation(confirmationId, auth.error.message);
+        }
+        return sendJson(res, auth.status, { ok: false, error: auth.error });
+      }
+      if (approved && confirmationId) {
+        const pending = this.chatService.getPendingConfirmation(
+          confirmationId,
+          this.connectionEpoch,
+        );
+        if (pending?.action.type === "mutate" && pending.action.mutation) {
+          const policy = checkWritePolicy(auth.actor, pending.action.mutation);
+          if (!policy.allowed) {
+            const reason = policy.reason ?? "Write policy denied.";
+            this.chatService.cancelPendingConfirmation(confirmationId, reason);
+            return sendJson(res, 403, {
+              ok: false,
+              error: { code: "permission-denied", message: reason, retryable: false },
+            });
+          }
+        }
+      }
       const resolved = await this.chatService.resolveConfirmation(
-        body.confirmationId,
-        body.approved === true,
+        confirmationId,
+        approved,
+        this.connectionEpoch,
       );
       return sendJson(res, 200, { ok: resolved });
     }

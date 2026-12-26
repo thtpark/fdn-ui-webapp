@@ -44,6 +44,7 @@ export const ChatWorkspace: React.FC = () => {
   const [prompt, setPrompt] = useState("");
   const [search, setSearch] = useState("");
   const [sending, setSending] = useState(false);
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
 
   useEffect(() => {
     void refreshChatProviders();
@@ -113,6 +114,16 @@ export const ChatWorkspace: React.FC = () => {
       await sendChatPrompt(targetId, text, provider, model);
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleConfirm = async (confirmationId: string, approved: boolean) => {
+    if (confirmingId === confirmationId) return;
+    setConfirmingId(confirmationId);
+    try {
+      await confirmChatAction(confirmationId, approved);
+    } finally {
+      setConfirmingId((cur) => (cur === confirmationId ? null : cur));
     }
   };
 
@@ -337,14 +348,16 @@ export const ChatWorkspace: React.FC = () => {
                       <button
                         type="button"
                         className="btn btn-danger btn-sm"
-                        onClick={() => void confirmChatAction(turn.pendingConfirmation!.id, true)}
+                        disabled={confirmingId === turn.pendingConfirmation.id}
+                        onClick={() => void handleConfirm(turn.pendingConfirmation!.id, true)}
                       >
                         Allow &amp; Run
                       </button>
                       <button
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => void confirmChatAction(turn.pendingConfirmation!.id, false)}
+                        disabled={confirmingId === turn.pendingConfirmation.id}
+                        onClick={() => void handleConfirm(turn.pendingConfirmation!.id, false)}
                       >
                         Deny
                       </button>

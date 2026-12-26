@@ -152,6 +152,17 @@ export interface AppContextValue {
 
 const EMPTY_RESOURCE: ResourceState = { loading: false, warnings: [] };
 
+function snapshotBindingKey(snap: ConnectionSnapshot): string | null {
+  if (!snap.connected || !snap.binding) return null;
+  return JSON.stringify([
+    snap.preview,
+    snap.binding.instance_id,
+    snap.binding.agent_id,
+    snap.binding.device_id,
+    snap.binding.generation,
+  ]);
+}
+
 function shouldAcceptSendAckConversation(
   existing: ChatConversation | undefined,
   incoming: ChatConversation,
@@ -245,6 +256,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Resources & Proposals
   const [resources, setResources] = useState<Record<string, ResourceState>>({});
   const [proposals, setProposals] = useState<ProposalRecord[]>([]);
+  const bindingKeyRef = useRef<string | null>(null);
 
   // Founder Chat
   const [chatProviders, setChatProviders] = useState<ChatProviderOption[]>([]);
@@ -348,9 +360,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const refreshProposals = useCallback(async () => {
+    const keyAtStart = bindingKeyRef.current;
+    if (!keyAtStart) {
+      setProposals([]);
+      return;
+    }
     try {
       const res = await api.listProposals();
-      setProposals(res.items);
+      if (bindingKeyRef.current === keyAtStart) {
+        setProposals(res.items);
+      }
     } catch {
       // Ignore
     }
@@ -453,8 +472,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setConnectionError(null);
       try {
         const res = await api.connect(opts);
+        bindingKeyRef.current = snapshotBindingKey(res.snapshot);
         setSnapshot(res.snapshot);
         setResources({});
+        setProposals([]);
+        setChats([]);
         setSection("tasks");
         await refreshCore();
         const [filtersRes, chatsRes, providersRes] = await Promise.all([
@@ -477,6 +499,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const disconnect = useCallback(async () => {
     if (writing) return;
     const res = await api.disconnect();
+    bindingKeyRef.current = null;
     setSnapshot(res.snapshot);
     setResources({});
     setProposals([]);
@@ -641,6 +664,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const { snapshot: initial } = await api.getConnection();
         if (!active) return;
+        bindingKeyRef.current = snapshotBindingKey(initial);
         setSnapshot(initial);
         const urlParams = new URLSearchParams(window.location.search);
         if (initial.connected) {
@@ -672,7 +696,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return connectEventSocket(
       (msg) => {
         if (msg.type === "connection_snapshot") {
+          const prevKey = bindingKeyRef.current;
+          const nextKey = snapshotBindingKey(msg.snapshot);
+          bindingKeyRef.current = nextKey;
           setSnapshot(msg.snapshot);
+          if (!msg.snapshot.connected) {
+            setProposals([]);
+            setChats([]);
+            setResources({});
+          } else if (prevKey !== nextKey) {
+            if (prevKey !== null) {
+              setProposals([]);
+              setChats([]);
+              setResources({});
+            }
+            void refreshProposals();
+          }
         } else if (msg.type === "observation") {
           if (msg.event.type === "snapshot") {
             const { queryKey: qk, response } = msg.event;

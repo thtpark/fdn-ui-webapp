@@ -295,7 +295,7 @@ describe("Founder Chat UI confirmation, policy denial, and proposal visibility",
         type: "connection_snapshot",
         snapshot: { ...snapshot, unresolvedCount: 1 },
       });
-      mock.emitWs({ type: "proposals_updated", proposal: uncertainProposal });
+      mock.emitWs({ type: "proposals_updated" });
     });
 
     await waitFor(() => {
@@ -540,5 +540,138 @@ describe("Founder Chat UI confirmation, policy denial, and proposal visibility",
 
     // Confirmation controls must remain visible
     expect(screen.getByRole("button", { name: /Allow & Run/i })).toBeInTheDocument();
+  });
+
+  it("clears proposals on disconnect or connection switch and ignores stale in-flight proposal fetches", async () => {
+    const snapA = makeSnapshot({ mode: "manual", founder: true });
+    const propA: ProposalRecord = {
+      id: "ui_conn_a_only_01",
+      binding: snapA.binding!,
+      settings: snapA.settings,
+      mutation: { kind: "taskCreate", body: { title: "Conn A task" } },
+      createdAt: 1798000100,
+      updatedAt: 1798000100,
+      state: "uncertain",
+      failure: { code: "unavailable", message: "Delayed on connection A.", retryable: true },
+      warnings: [],
+    };
+
+    let holdNextProposalsFetch = false;
+    let releaseProposalsFetch!: (items: ProposalRecord[]) => void;
+
+    const baseProposalsFetch = vi.fn(async () => {
+      if (holdNextProposalsFetch) {
+        holdNextProposalsFetch = false;
+        return await new Promise<ProposalRecord[]>((resolve) => {
+          releaseProposalsFetch = resolve;
+        });
+      }
+      return [propA];
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/connection") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, snapshot: { ...snapA, unresolvedCount: 1 } }) };
+      }
+      if (url === "/api/proposals") {
+        const items = await baseProposalsFetch();
+        return { ok: true, status: 200, json: async () => ({ ok: true, items }) };
+      }
+      if (url === "/api/subscriptions" || url === "/api/saved-filters") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, items: [] }) };
+      }
+      if (url === "/api/chat/conversations") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, items: [] }) };
+      }
+      if (url === "/api/chat/providers") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, providers: [] }) };
+      }
+      if (url === "/api/query") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, response: { data: { items: [] }, warnings: [] } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, method: init?.method }) };
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket as unknown as typeof WebSocket);
+
+    render(<App />);
+    await screen.findByText("SimFounder");
+
+    // Open Diagnostics via the unresolved count badge to see Connection A's proposal
+    const badge = await screen.findByRole("button", { name: /1 unconfirmed/i });
+    fireEvent.click(badge);
+    await waitFor(() => {
+      expect(screen.getByText("ui_conn_a_only_01")).toBeInTheDocument();
+    });
+
+    // Trigger an invalidation fetch for Connection A, hold it in flight, then switch to Connection B
+    holdNextProposalsFetch = true;
+    await act(async () => {
+      for (const ws of MockWebSocket.instances) {
+        ws.emit({ type: "proposals_updated" });
+      }
+    });
+
+    const snapB: ConnectionSnapshot = {
+      ...makeSnapshot({ mode: "manual", founder: false }),
+      binding: {
+        instance_id: "inst_conn_b",
+        agent_id: DELEGATE_ID,
+        device_id: "dev_b",
+        generation: 1,
+      },
+      unresolvedCount: 0,
+    };
+    baseProposalsFetch.mockImplementation(async () => []);
+
+    await act(async () => {
+      for (const ws of MockWebSocket.instances) {
+        ws.emit({ type: "connection_snapshot", snapshot: snapB });
+      }
+    });
+
+    // Resolve the stale Connection A fetch AFTER Connection B became active
+    await act(async () => {
+      releaseProposalsFetch([propA]);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("SimDelegate")).toBeInTheDocument();
+      expect(screen.queryByText("ui_conn_a_only_01")).not.toBeInTheDocument();
+      expect(screen.getByText(/Retained operation proposals \(0\)/i)).toBeInTheDocument();
+    });
+
+    // Disconnecting clears proposals, and reconnecting to Connection A reloads its retained proposal
+    await act(async () => {
+      for (const ws of MockWebSocket.instances) {
+        ws.emit({
+          type: "connection_snapshot",
+          snapshot: {
+            connected: false,
+            preview: false,
+            settings: snapA.settings,
+            availableCommands: [],
+            unresolvedCount: 0,
+          },
+        });
+      }
+    });
+
+    baseProposalsFetch.mockImplementation(async () => [propA]);
+    await act(async () => {
+      for (const ws of MockWebSocket.instances) {
+        ws.emit({
+          type: "connection_snapshot",
+          snapshot: { ...snapA, unresolvedCount: 1 },
+        });
+      }
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("SimFounder")).toBeInTheDocument();
+      expect(screen.getByText("ui_conn_a_only_01")).toBeInTheDocument();
+    });
   });
 });

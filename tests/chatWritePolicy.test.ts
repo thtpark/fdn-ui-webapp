@@ -3,9 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import WebSocket from "ws";
 import { FoundationLocalServer } from "../server/appServer";
 import type { AgentCLIAdapter } from "../server/cliClient";
 import { FounderChatService, type ChatTurnPlan } from "../server/founderChatEngine";
+import { PrivateStore } from "../server/privateStore";
 import type {
   ChatConversation,
   CLIFailure,
@@ -136,6 +138,39 @@ function readProposalFile(storeRoot: string, opId: string): ProposalRecord | nul
   return JSON.parse(fs.readFileSync(filePath, "utf8")) as ProposalRecord;
 }
 
+function listAllProposalFiles(storeRoot: string): ProposalRecord[] {
+  const dir = path.join(storeRoot, "proposals");
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter((f) => f.startsWith("proposal_") && f.endsWith(".json"))
+    .map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")) as ProposalRecord);
+}
+
+async function openWsRecorder(
+  baseUrl: string,
+): Promise<{ messages: Array<Record<string, unknown>>; close: () => Promise<void> }> {
+  const wsUrl = baseUrl.replace(/^http:/, "ws:") + "/ws";
+  const messages: Array<Record<string, unknown>> = [];
+  const ws = new WebSocket(wsUrl);
+  await new Promise<void>((resolve, reject) => {
+    ws.once("open", () => resolve());
+    ws.once("error", reject);
+  });
+  ws.on("message", (raw) => {
+    messages.push(JSON.parse(raw.toString("utf8")) as Record<string, unknown>);
+  });
+  return {
+    messages,
+    close: () =>
+      new Promise<void>((resolve) => {
+        if (ws.readyState === ws.CLOSED) return resolve();
+        ws.once("close", () => resolve());
+        ws.close();
+      }),
+  };
+}
+
 describe("Founder Chat write policy, confirmation authority, and durable proposal tracking", () => {
   const cleanups: Array<() => Promise<void>> = [];
 
@@ -153,6 +188,7 @@ describe("Founder Chat write policy, confirmation authority, and durable proposa
   }) {
     const storeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-chat-policy-store-"));
     let activeAdapter: StubCLIAdapter | null = null;
+    let nextInstanceId = "inst_chat_policy_test";
     const defaultActor: ActorState = options.actor ?? {
       id: FOUNDER_ID,
       name: "SimFounder",
@@ -173,7 +209,7 @@ describe("Founder Chat write policy, confirmation authority, and durable proposa
       storeRoot,
       chatService,
       createCliAdapter: () => {
-        activeAdapter = new StubCLIAdapter(defaultActor);
+        activeAdapter = new StubCLIAdapter(defaultActor, nextInstanceId);
         return activeAdapter;
       },
     });
@@ -224,8 +260,11 @@ describe("Founder Chat write policy, confirmation authority, and durable proposa
       storeRoot,
       baseUrl: bound.url,
       getAdapter: () => activeAdapter!,
-      setNextActor: (next: ActorState) => {
+      setNextActor: (next: ActorState, instanceId?: string) => {
         Object.assign(defaultActor, next);
+        if (instanceId) {
+          nextInstanceId = instanceId;
+        }
       },
       get,
       post,
@@ -1138,5 +1177,623 @@ process.stdin.on("end", () => {
     expect(turn2.actions[0].detail).toMatch(/Manual mode/i);
     const loggedAfterAi = fs.readFileSync(logFile, "utf8").trim().split("\n");
     expect(loggedAfterAi).toHaveLength(1);
+  });
+
+  it("serializes final authority, mode, and connection checks with dispatch when a prior write is held", async () => {
+    const planForPrompt = (prompt: string): ChatTurnPlan => {
+      if (prompt === "queued-auto") {
+        return {
+          actions: [
+            {
+              type: "mutate",
+              summary: "Queued automatic task create",
+              mutation: {
+                kind: "taskCreate",
+                body: { title: "Should not dispatch after mode drift", project_id: PROJECT_ID },
+              },
+            },
+          ],
+          reply: "Should not appear when denied.",
+        };
+      }
+      return {
+        actions: [
+          {
+            type: "mutate",
+            summary: "Queued confirmed usage reset",
+            mutation: {
+              kind: "usageReset",
+              target: DELEGATE_ID,
+              body: { reason: "Should not dispatch after authority/connection drift" },
+            },
+          },
+        ],
+        reply: "Should not appear when denied.",
+      };
+    };
+
+    // A. Held first write + queued automatic chat write -> mode changes to AI before releasing first write
+    {
+      const ctx = await startServer({ planner: planForPrompt });
+      let releaseFirst!: () => void;
+      const firstHeld = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let firstStarted = false;
+
+      ctx.getAdapter().onMutate = async (_mutation, operationId) => {
+        if (!firstStarted) {
+          firstStarted = true;
+          await firstHeld;
+        }
+        return { data: { ok: true }, operation_id: operationId, warnings: [] };
+      };
+
+      const chat = (
+        await ctx.post<{ ok: boolean; conversation: ChatConversation }>("/api/chat/conversations", {})
+      ).data.conversation;
+
+      const firstWritePromise = ctx.post<{ ok: boolean; proposal: ProposalRecord }>("/api/mutate", {
+        mutation: { kind: "taskCreate", body: { title: "Held write #1", project_id: PROJECT_ID } },
+      });
+      await waitForCondition(async () => firstStarted);
+      expect(listAllProposalFiles(ctx.storeRoot)).toHaveLength(1);
+      expect(listAllProposalFiles(ctx.storeRoot)[0].state).toBe("sending");
+
+      // Queue automatic chat write while first write is still held
+      const sendRes = await ctx.post<{ ok: boolean }>("/api/chat/send", {
+        conversationId: chat.id,
+        prompt: "queued-auto",
+        provider: "local",
+        model: "stub",
+      });
+      expect(sendRes.status).toBe(202);
+      await waitForCondition(async () => {
+        const c = await ctx.getChat(chat.id);
+        return c?.turns[0]?.actions[0]?.state === "running";
+      });
+      // Give the queued chat turn a tick to hit the serialization gate
+      await new Promise((r) => setTimeout(r, 40));
+      // Still only 1 sending proposal on disk — queued write must not pre-persist sending before acquiring the gate
+      expect(listAllProposalFiles(ctx.storeRoot)).toHaveLength(1);
+      expect(ctx.getAdapter().mutations).toHaveLength(1);
+
+      // Flip mode to AI BEFORE releasing the first write
+      ctx.getAdapter().actor.mode = "ai";
+      ctx.getAdapter().actor.revision += 1;
+      releaseFirst();
+
+      const firstResult = await firstWritePromise;
+      expect(firstResult.status).toBe(200);
+      expect(firstResult.data.proposal.state).toBe("accepted");
+
+      const settled = await waitForCondition(async () => {
+        const c = await ctx.getChat(chat.id);
+        const t = c?.turns[0];
+        return t && t.state !== "running" ? t : undefined;
+      });
+      expect(settled.actions[0].state).toBe("denied");
+      expect(settled.actions[0].operationId).toBeUndefined();
+      expect(settled.actions[0].detail).toMatch(/Manual mode/i);
+      expect(ctx.getAdapter().mutations).toHaveLength(1);
+      const proposalsOnDisk = listAllProposalFiles(ctx.storeRoot);
+      expect(proposalsOnDisk).toHaveLength(1);
+      expect(proposalsOnDisk[0].state).toBe("accepted");
+    }
+
+    // B. Held first write + queued confirmed chat write -> authority revoked before releasing first write
+    {
+      const ctx = await startServer({ planner: planForPrompt });
+      const origSettings = { executable: "/usr/bin/agent-cli", configuration: "/tmp/disposable.json" };
+      const origBinding = { ...ctx.getAdapter().binding };
+      let releaseFirst!: () => void;
+      const firstHeld = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let firstStarted = false;
+
+      ctx.getAdapter().onMutate = async (_mutation, operationId) => {
+        if (!firstStarted) {
+          firstStarted = true;
+          await firstHeld;
+        }
+        return { data: { ok: true }, operation_id: operationId, warnings: [] };
+      };
+
+      const chat = (
+        await ctx.post<{ ok: boolean; conversation: ChatConversation }>("/api/chat/conversations", {})
+      ).data.conversation;
+
+      const firstWritePromise = ctx.post<{ ok: boolean; proposal: ProposalRecord }>("/api/mutate", {
+        mutation: { kind: "taskCreate", body: { title: "Held write #1B", project_id: PROJECT_ID } },
+      });
+      await waitForCondition(async () => firstStarted);
+
+      await ctx.post("/api/chat/send", {
+        conversationId: chat.id,
+        prompt: "queued-confirm",
+        provider: "local",
+        model: "stub",
+      });
+      const pending = await waitForCondition(async () => (await ctx.getChat(chat.id))?.turns[0]?.pendingConfirmation);
+      const confirmRes = await ctx.post<{ ok: boolean }>("/api/chat/confirm", {
+        confirmationId: pending.id,
+        approved: true,
+      });
+      expect(confirmRes.status).toBe(200);
+      expect(confirmRes.data.ok).toBe(true);
+
+      await waitForCondition(async () => {
+        const c = await ctx.getChat(chat.id);
+        return c?.turns[0]?.actions[0]?.state === "running";
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(listAllProposalFiles(ctx.storeRoot)).toHaveLength(1);
+
+      // Revoke Founder authority BEFORE releasing first write
+      ctx.getAdapter().actor.founder = false;
+      ctx.getAdapter().actor.revision += 1;
+      releaseFirst();
+
+      const firstResult = await firstWritePromise;
+      expect(firstResult.status).toBe(200);
+
+      const diskStore = new PrivateStore({ root: ctx.storeRoot, preview: false });
+      const settled = await waitForCondition(async () => {
+        const saved = diskStore.listChats(origBinding, origSettings).find((c) => c.id === chat.id);
+        const t = saved?.turns[0];
+        return t && t.state !== "running" ? t : undefined;
+      });
+      expect(settled.actions[0].state).toBe("denied");
+      expect(settled.actions[0].operationId).toBeUndefined();
+      expect(settled.actions[0].detail).toMatch(/Founder/i);
+      expect(ctx.getAdapter().mutations).toHaveLength(1);
+      const proposalsOnDisk = listAllProposalFiles(ctx.storeRoot);
+      expect(proposalsOnDisk).toHaveLength(1);
+      expect(proposalsOnDisk[0].state).toBe("accepted");
+    }
+
+    // C. Held first write + queued confirmed chat write -> disconnect before releasing first write
+    {
+      const ctx = await startServer({ planner: planForPrompt });
+      const oldAdapter = ctx.getAdapter();
+      const origSettings = { executable: "/usr/bin/agent-cli", configuration: "/tmp/disposable.json" };
+      const origBinding = { ...oldAdapter.binding };
+      let releaseFirst!: () => void;
+      const firstHeld = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let firstStarted = false;
+
+      oldAdapter.onMutate = async (_mutation, operationId) => {
+        if (!firstStarted) {
+          firstStarted = true;
+          await firstHeld;
+        }
+        return { data: { ok: true }, operation_id: operationId, warnings: [] };
+      };
+
+      const chat = (
+        await ctx.post<{ ok: boolean; conversation: ChatConversation }>("/api/chat/conversations", {})
+      ).data.conversation;
+
+      const firstWritePromise = ctx.post<{ ok: boolean; proposal: ProposalRecord }>("/api/mutate", {
+        mutation: { kind: "taskCreate", body: { title: "Held write #1C", project_id: PROJECT_ID } },
+      });
+      await waitForCondition(async () => firstStarted);
+
+      await ctx.post("/api/chat/send", {
+        conversationId: chat.id,
+        prompt: "queued-confirm",
+        provider: "local",
+        model: "stub",
+      });
+      const pending = await waitForCondition(async () => (await ctx.getChat(chat.id))?.turns[0]?.pendingConfirmation);
+      const confirmRes = await ctx.post<{ ok: boolean }>("/api/chat/confirm", {
+        confirmationId: pending.id,
+        approved: true,
+      });
+      expect(confirmRes.status).toBe(200);
+      expect(confirmRes.data.ok).toBe(true);
+
+      await waitForCondition(async () => {
+        const c = await ctx.getChat(chat.id);
+        return c?.turns[0]?.actions[0]?.state === "running";
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(listAllProposalFiles(ctx.storeRoot)).toHaveLength(1);
+
+      // Disconnect BEFORE releasing the first write
+      const discRes = await ctx.post<{ ok: boolean }>("/api/disconnect", {});
+      expect(discRes.status).toBe(200);
+      expect(await ctx.getProposals()).toEqual([]);
+
+      releaseFirst();
+      await firstWritePromise;
+
+      const diskStore = new PrivateStore({ root: ctx.storeRoot, preview: false });
+      const settled = await waitForCondition(async () => {
+        const saved = diskStore.listChats(origBinding, origSettings).find((c) => c.id === chat.id);
+        const t = saved?.turns[0];
+        return t && t.state !== "running" ? t : undefined;
+      });
+      expect(settled.actions[0].state).toBe("denied");
+      expect(settled.actions[0].operationId).toBeUndefined();
+      expect(settled.actions[0].detail).toMatch(/Connection changed/i);
+      expect(oldAdapter.mutations).toHaveLength(1);
+      const proposalsOnDisk = listAllProposalFiles(ctx.storeRoot);
+      expect(proposalsOnDisk).toHaveLength(1);
+      expect(proposalsOnDisk[0].state).toBe("accepted");
+    }
+
+    // D. Real LocalCLIAdapter disposable executable: held CLI child process + queued automatic chat write -> mode flips to AI before release
+    {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-chat-serial-cli-"));
+      const storeRoot = path.join(tmpDir, "store");
+      const stateFile = path.join(tmpDir, "state.json");
+      const logFile = path.join(tmpDir, "mutations.jsonl");
+      const startedFile = path.join(tmpDir, "first-started");
+      const releaseFile = path.join(tmpDir, "release-first");
+      const fakeCliPath = path.join(tmpDir, "fake-agent-cli");
+
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({
+          agent: {
+            id: FOUNDER_ID,
+            name: "SimFounder",
+            mode: "manual",
+            revision: 1,
+            founder: true,
+            active: true,
+          },
+        }),
+      );
+
+      const fakeCliScript = `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+const statePath = ${JSON.stringify(stateFile)};
+const logPath = ${JSON.stringify(logFile)};
+const startedPath = ${JSON.stringify(startedFile)};
+const releasePath = ${JSON.stringify(releaseFile)};
+let opId = null;
+const clean = [];
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--json" || args[i] === "--non-interactive") continue;
+  if (args[i] === "--timeout" || args[i] === "--config" || args[i] === "--expected-rev") { i++; continue; }
+  if (args[i] === "--operation-id") { opId = args[++i]; continue; }
+  clean.push(args[i]);
+}
+const readState = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
+if (clean[0] === "observe") {
+  process.stdout.write(JSON.stringify({ protocol: 1, type: "ready", data: { api_version: 2, schema_version: 2 } }) + "\\n");
+  let buf = "";
+  process.stdin.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    let nl = buf.indexOf("\\n");
+    while (nl >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (line) {
+        const req = JSON.parse(line);
+        if (req.op === "get") {
+          const st = readState();
+          let data = { items: [] };
+          if (req.query.kind === "version") data = { api_version: 2, schema_version: 2 };
+          else if (req.query.kind === "help") data = { commands: ["task", "agent"] };
+          else if (req.query.kind === "identity") data = { instance_id: "inst_serial_cli", agent_id: st.agent.id, device_id: "dev_1", generation: 1 };
+          else if (req.query.kind === "status") data = { agent: st.agent };
+          process.stdout.write(JSON.stringify({ protocol: 1, type: "result", id: req.id, data }) + "\\n");
+        } else if (req.op === "subscribe") {
+          process.stdout.write(JSON.stringify({ protocol: 1, type: "result", id: req.id, data: { ok: true } }) + "\\n");
+        }
+      }
+      nl = buf.indexOf("\\n");
+    }
+  });
+  return;
+}
+const st = readState();
+if (clean[0] === "--version") { process.stdout.write(JSON.stringify({ ok: true, data: { api_version: 2, schema_version: 2 }, warnings: [] })); process.exit(0); }
+if (clean[0] === "help") { process.stdout.write(JSON.stringify({ ok: true, data: { commands: ["task", "agent"] }, warnings: [] })); process.exit(0); }
+if (clean[0] === "agent" && clean[1] === "identity") { process.stdout.write(JSON.stringify({ ok: true, data: { instance_id: "inst_serial_cli", agent_id: st.agent.id, device_id: "dev_1", generation: 1 }, warnings: [] })); process.exit(0); }
+if (clean[0] === "status") { process.stdout.write(JSON.stringify({ ok: true, data: { agent: st.agent }, warnings: [] })); process.exit(0); }
+let stdinText = "";
+process.stdin.on("data", (c) => { stdinText += c.toString("utf8"); });
+process.stdin.on("end", () => {
+  fs.appendFileSync(logPath, JSON.stringify({ args: clean, opId, stdin: stdinText }) + "\\n");
+  if (!fs.existsSync(startedPath)) {
+    fs.writeFileSync(startedPath, opId || "started");
+    const timer = setInterval(() => {
+      if (fs.existsSync(releasePath)) {
+        clearInterval(timer);
+        process.stdout.write(JSON.stringify({ ok: true, data: { ok: true }, operation_id: opId, warnings: [] }));
+        process.exit(0);
+      }
+    }, 20);
+    return;
+  }
+  process.stdout.write(JSON.stringify({ ok: true, data: { ok: true }, operation_id: opId, warnings: [] }));
+  process.exit(0);
+});
+`;
+      fs.writeFileSync(fakeCliPath, fakeCliScript, { mode: 0o700 });
+
+      const server = new FoundationLocalServer({
+        port: 0,
+        storeRoot,
+        chatService: new FounderChatService({ planner: ({ prompt }) => planForPrompt(prompt) }),
+      });
+      const bound = await server.start();
+      cleanups.push(async () => {
+        await server.stop();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      });
+
+      await server.connect({
+        preview: false,
+        settings: { executable: fakeCliPath, configuration: path.join(tmpDir, "config.json") },
+      });
+
+      const chat = (
+        (await (
+          await fetch(`${bound.url}/api/chat/conversations`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ provider: "local", model: "stub" }),
+          })
+        ).json()) as { conversation: ChatConversation }
+      ).conversation;
+
+      const firstWritePromise = fetch(`${bound.url}/api/mutate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mutation: { kind: "taskCreate", body: { title: "Held CLI write #1", project_id: PROJECT_ID } },
+        }),
+      });
+      await waitForCondition(async () => fs.existsSync(startedFile));
+
+      await fetch(`${bound.url}/api/chat/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          conversationId: chat.id,
+          prompt: "queued-auto",
+          provider: "local",
+          model: "stub",
+        }),
+      });
+      await waitForCondition(async () => {
+        const res = await fetch(`${bound.url}/api/chat/conversations`);
+        const items = ((await res.json()) as { items: ChatConversation[] }).items;
+        return items.find((c) => c.id === chat.id)?.turns[0]?.actions[0]?.state === "running";
+      });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(listAllProposalFiles(storeRoot)).toHaveLength(1);
+
+      // Flip authoritative CLI state to AI mode before releasing the first CLI child process
+      const st = JSON.parse(fs.readFileSync(stateFile, "utf8")) as { agent: ActorState };
+      st.agent.mode = "ai";
+      st.agent.revision = 2;
+      fs.writeFileSync(stateFile, JSON.stringify(st));
+      fs.writeFileSync(releaseFile, "go");
+
+      const firstRes = await firstWritePromise;
+      expect(firstRes.status).toBe(200);
+
+      const settled = await waitForCondition(async () => {
+        const res = await fetch(`${bound.url}/api/chat/conversations`);
+        const items = ((await res.json()) as { items: ChatConversation[] }).items;
+        const t = items.find((c) => c.id === chat.id)?.turns[0];
+        return t && t.state !== "running" ? t : undefined;
+      });
+      expect(settled.actions[0].state).toBe("denied");
+      expect(settled.actions[0].operationId).toBeUndefined();
+      expect(settled.actions[0].detail).toMatch(/Manual mode/i);
+
+      const loggedLines = fs.readFileSync(logFile, "utf8").trim().split("\n");
+      expect(loggedLines).toHaveLength(1);
+      const proposalsOnDisk = listAllProposalFiles(storeRoot);
+      expect(proposalsOnDisk).toHaveLength(1);
+      expect(proposalsOnDisk[0].state).toBe("accepted");
+    }
+  });
+
+  it("sends payload-free proposal invalidations only to the originating connection, hides proposals while disconnected, and isolates delayed results across disconnect and reconnect", async () => {
+    const ctx = await startServer({
+      planner: (prompt) => ({
+        actions: [
+          {
+            type: "mutate",
+            summary: `Delayed write (${prompt})`,
+            mutation: {
+              kind: "taskCreate",
+              body: { title: prompt, project_id: PROJECT_ID },
+            },
+          },
+        ],
+        reply: `Completed ${prompt}.`,
+      }),
+    });
+
+    const ws = await openWsRecorder(ctx.baseUrl);
+    cleanups.push(() => ws.close());
+
+    // 1. Delayed accepted write across disconnect -> reconnect to a DIFFERENT binding on the same storeRoot
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let opId1 = "";
+
+    ctx.getAdapter().onMutate = async (_mutation, operationId) => {
+      opId1 = operationId;
+      await firstHeld;
+      return { data: { id: "task_delayed_accepted" }, operation_id: operationId, warnings: [] };
+    };
+
+    const chat1 = (
+      await ctx.post<{ ok: boolean; conversation: ChatConversation }>("/api/chat/conversations", {})
+    ).data.conversation;
+    await ctx.post("/api/chat/send", {
+      conversationId: chat1.id,
+      prompt: "delayed-accepted",
+      provider: "local",
+      model: "stub",
+    });
+
+    await waitForCondition(async () => Boolean(opId1));
+    await waitForCondition(async () => ws.messages.some((m) => m.type === "proposals_updated"));
+
+    // Every proposals_updated message must be an invalidation with NO proposal payload
+    const preDisconnectProposalMsgs = ws.messages.filter((m) => m.type === "proposals_updated");
+    expect(preDisconnectProposalMsgs.length).toBeGreaterThanOrEqual(1);
+    for (const msg of preDisconnectProposalMsgs) {
+      expect(Object.keys(msg)).toEqual(["type"]);
+      expect("proposal" in msg).toBe(false);
+    }
+
+    // Disconnect while opId1 is still in flight: /api/proposals must return empty, not all bindings
+    await ctx.post("/api/disconnect", {});
+    expect(await ctx.getProposals()).toEqual([]);
+    const discConn = await ctx.get<{ ok: boolean; snapshot: { connected: boolean; unresolvedCount: number } }>(
+      "/api/connection",
+    );
+    expect(discConn.data.snapshot.connected).toBe(false);
+    expect(discConn.data.snapshot.unresolvedCount).toBe(0);
+
+    // Reconnect as a DIFFERENT binding (Delegate on a second instance) sharing the same storeRoot
+    ctx.setNextActor(
+      {
+        id: DELEGATE_ID,
+        name: "SimDelegate",
+        mode: "manual",
+        revision: 1,
+        founder: false,
+        active: true,
+      },
+      "inst_other_connection",
+    );
+    await ctx.server.connect({
+      preview: false,
+      settings: { executable: "/usr/bin/agent-cli", configuration: "/tmp/delegate.json" },
+    });
+    expect(await ctx.getProposals()).toEqual([]);
+
+    // Wait a tick for connection_snapshot from connect(), then clear recorded WS frames
+    await new Promise((r) => setTimeout(r, 30));
+    ws.messages.length = 0;
+
+    // Release delayed write from Connection 1 AFTER Connection 2 is active
+    releaseFirst();
+    await waitForCondition(async () => readProposalFile(ctx.storeRoot, opId1)?.state === "accepted");
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Connection 2 must receive ZERO proposal invalidations, snapshots, chat updates, or opId1 references
+    expect(ws.messages.filter((m) => m.type === "proposals_updated")).toEqual([]);
+    expect(ws.messages.filter((m) => m.type === "connection_snapshot")).toEqual([]);
+    expect(ws.messages.filter((m) => m.type === "chat_update")).toEqual([]);
+    expect(JSON.stringify(ws.messages)).not.toContain(opId1);
+    expect(await ctx.getProposals()).toEqual([]);
+
+    // Reconnect back to Connection 1's original binding -> retained accepted outcome is visible
+    ctx.setNextActor(
+      {
+        id: FOUNDER_ID,
+        name: "SimFounder",
+        mode: "manual",
+        revision: 1,
+        founder: true,
+        active: true,
+      },
+      "inst_chat_policy_test",
+    );
+    await ctx.server.connect({
+      preview: false,
+      settings: { executable: "/usr/bin/agent-cli", configuration: "/tmp/disposable.json" },
+    });
+    const restored1 = await ctx.getProposals();
+    expect(restored1.find((p) => p.id === opId1)?.state).toBe("accepted");
+
+    // 2. Delayed uncertain write across disconnect -> reconnect into Preview mode (separate PrivateStore)
+    let releaseSecond!: () => void;
+    const secondHeld = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    let opId2 = "";
+
+    ctx.getAdapter().onMutate = async (_mutation, operationId) => {
+      opId2 = operationId;
+      await secondHeld;
+      throw {
+        code: "unavailable",
+        message: "Connection dropped mid-write.",
+        retryable: true,
+      } satisfies CLIFailure;
+    };
+
+    await ctx.post("/api/chat/send", {
+      conversationId: chat1.id,
+      prompt: "delayed-uncertain",
+      provider: "local",
+      model: "stub",
+    });
+    await waitForCondition(async () => Boolean(opId2));
+
+    await ctx.server.connect({ preview: true });
+    expect(await ctx.getProposals()).toEqual([]);
+    await new Promise((r) => setTimeout(r, 30));
+    ws.messages.length = 0;
+
+    releaseSecond();
+    await waitForCondition(async () => readProposalFile(ctx.storeRoot, opId2)?.state === "uncertain");
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Preview connection must receive ZERO WS notifications and ZERO proposals from originating real store
+    expect(ws.messages.filter((m) => m.type === "proposals_updated")).toEqual([]);
+    expect(ws.messages.filter((m) => m.type === "connection_snapshot")).toEqual([]);
+    expect(JSON.stringify(ws.messages)).not.toContain(opId2);
+    expect(await ctx.getProposals()).toEqual([]);
+
+    // Originating real store retains the exact uncertain outcome
+    const persistedUncertain = readProposalFile(ctx.storeRoot, opId2);
+    expect(persistedUncertain?.state).toBe("uncertain");
+    expect(persistedUncertain?.failure?.code).toBe("unavailable");
+
+    // 3. Delayed rejected write completing while server remains disconnected
+    await ctx.server.connect({
+      preview: false,
+      settings: { executable: "/usr/bin/agent-cli", configuration: "/tmp/disposable.json" },
+    });
+    let releaseThird!: () => void;
+    const thirdHeld = new Promise<void>((resolve) => {
+      releaseThird = resolve;
+    });
+    let opId3 = "";
+    ctx.getAdapter().onMutate = async (_mutation, operationId) => {
+      opId3 = operationId;
+      await thirdHeld;
+      throw { code: "invalid", message: "Rejected while disconnected.", retryable: false } satisfies CLIFailure;
+    };
+
+    const thirdWritePromise = ctx.post("/api/mutate", {
+      mutation: { kind: "taskCreate", body: { title: "Delayed rejected", project_id: PROJECT_ID } },
+    });
+    await waitForCondition(async () => Boolean(opId3));
+    await ctx.post("/api/disconnect", {});
+    await new Promise((r) => setTimeout(r, 30));
+    ws.messages.length = 0;
+
+    releaseThird();
+    await thirdWritePromise;
+    await waitForCondition(async () => readProposalFile(ctx.storeRoot, opId3)?.state === "rejected");
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(ws.messages.filter((m) => m.type === "proposals_updated")).toEqual([]);
+    expect(ws.messages.filter((m) => m.type === "connection_snapshot")).toEqual([]);
+    expect(await ctx.getProposals()).toEqual([]);
+    expect(readProposalFile(ctx.storeRoot, opId3)?.state).toBe("rejected");
   });
 });

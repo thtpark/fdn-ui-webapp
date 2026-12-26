@@ -189,7 +189,7 @@ export const api = {
 export type ServerWsMessage =
   | { type: "connection_snapshot"; snapshot: ConnectionSnapshot }
   | { type: "observation"; event: ObservationEvent }
-  | { type: "proposals_updated"; proposal?: ProposalRecord }
+  | { type: "proposals_updated" }
   | { type: "chat_update"; conversation: ChatConversation }
   | { type: "chat_ui_effect"; effect: { type: string; payload: Record<string, unknown> } };
 

@@ -5,6 +5,7 @@ import type {
   CLIResponse,
   ConnectionSettings,
   ConnectionSnapshot,
+  DiagnosticsSnapshotRecord,
   JSONValue,
   Mutation,
   ObservationEvent,
@@ -92,7 +93,7 @@ export const api = {
 
   listDiagnosticsCache(): Promise<{
     ok: boolean;
-    items: Array<{ agent_id: string; saved_at: number; snapshot: JSONValue }>;
+    items: DiagnosticsSnapshotRecord[];
   }> {
     return apiFetch("/api/diagnostics-cache");
   },

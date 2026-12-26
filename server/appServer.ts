@@ -55,11 +55,18 @@ const MIME_TYPES: Record<string, string> = {
 
 function parseIdentityBinding(value: JSONValue): IdentityBinding {
   const obj = asObject(value);
-  const instance_id = asString(obj?.instance_id);
-  const agent_id = asString(obj?.agent_id);
-  const device_id = asString(obj?.device_id) || agent_id;
+  const instance_id = asString(obj?.instance_id)?.trim();
+  const agent_id = asString(obj?.agent_id)?.trim();
+  const device_id = asString(obj?.device_id)?.trim() || agent_id;
   const generation = asNumber(obj?.generation);
-  if (!instance_id || !agent_id || !device_id || !generation || generation <= 0) {
+  if (
+    !instance_id ||
+    !agent_id ||
+    !device_id ||
+    generation === undefined ||
+    !Number.isInteger(generation) ||
+    generation <= 0
+  ) {
     throw new Error("Invalid identity binding from CLI.");
   }
   return { instance_id, agent_id, device_id, generation };
@@ -1158,7 +1165,7 @@ export class FoundationLocalServer {
       }
       const query = rawQuery as ReadQuery;
       // Offline guides work even before connect using Preview fallback
-      if (!this.cli) {
+      if (!this.connected || !this.cli || !this.binding) {
         if (query.kind === "guides" || query.kind === "guide" || query.kind === "doctor") {
           const offline = new PreviewCLIAdapter();
           const result = await offline.query(query);
@@ -1174,10 +1181,20 @@ export class FoundationLocalServer {
       const store = this.store;
       const epoch = this.connectionEpoch;
       const result = await cli.query(query);
+      if (!this.isCurrentConnection(epoch, cli)) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: {
+            code: "permission-denied",
+            message: "Connection changed before query completed.",
+            retryable: false,
+          },
+        });
+      }
       if (query.kind === "diagnostics" && query.id && binding) {
         store.saveDiagnosticsSnapshot(binding, query.id, result.data);
       }
-      if (query.kind === "status" && this.isCurrentConnection(epoch, cli)) {
+      if (query.kind === "status") {
         try {
           this.applyActorSnapshot(parseAgentSnapshot(result.data));
         } catch {
@@ -1285,7 +1302,11 @@ export class FoundationLocalServer {
     }
 
     if (p === "/api/diagnostics-cache" && method === "GET") {
-      return sendJson(res, 200, { ok: true, items: this.store.listDiagnosticsSnapshots() });
+      if (!this.connected || !this.binding) {
+        return sendJson(res, 200, { ok: true, items: [] });
+      }
+      const items = this.store.listDiagnosticsSnapshots(this.binding);
+      return sendJson(res, 200, { ok: true, items });
     }
 
     if (p === "/api/drafts" && method === "GET") {

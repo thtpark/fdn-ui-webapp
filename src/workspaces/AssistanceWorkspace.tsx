@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { KeyRound, Monitor, Shield, Terminal, Trash2 } from "lucide-react";
 import { asBool, asNumber, asString, extractItems } from "@shared/types";
+import { createVncOperationId } from "@shared/vncInputState";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, StateBadge } from "../components/Common";
 
@@ -167,12 +168,23 @@ export const AssistanceWorkspace: React.FC = () => {
               type="button"
               className="btn btn-sm"
               disabled={!selectedAgent || !hasRealScreen}
+              title={
+                !selectedAgent
+                  ? "Select a target agent first."
+                  : !hasRealScreen
+                    ? "No configured non-headless screen available for the selected target."
+                    : undefined
+              }
               onClick={() =>
                 openProtectedTerminal({
                   title: `Screen Session (noVNC) · ${resolveEntityLabel(selectedAgent)}`,
                   subtitle: "Bundled loopback noVNC viewer · Clipboard disabled",
                   mode: "vnc",
                   command: ["share", "open", selectedAgent, "--mode", "vnc"],
+                  operationId: createVncOperationId("ui_share"),
+                  targetAgentId: selectedAgent,
+                  targetAgentName: resolveEntityLabel(selectedAgent),
+                  sessionPurpose: "sharing",
                 })
               }
             >
@@ -220,14 +232,28 @@ export const AssistanceWorkspace: React.FC = () => {
                           <button
                             type="button"
                             className="btn btn-sm"
-                            onClick={() =>
+                            onClick={() => {
+                              const grantTargetId = asString(g.target_id) ?? asString(g.agent_id) ?? "";
+                              const grantPurposeRaw = asString(g.purpose);
+                              const grantPurpose =
+                                grantPurposeRaw === "terminal"
+                                  ? "terminal"
+                                  : grantPurposeRaw === "sharing"
+                                    ? "sharing"
+                                    : "authentication";
                               openProtectedTerminal({
-                                title: `Assistance · ${resolveEntityLabel(asString(g.target_id) ?? asString(g.agent_id) ?? "")}`,
+                                title: `Assistance · ${resolveEntityLabel(grantTargetId)}`,
                                 subtitle: `Grant ${gid} · 5-minute TTL`,
                                 mode: asString(g.mode) === "vnc" ? "vnc" : "pty",
                                 command: ["assistance", "open", gid, "--ttl", "300"],
-                              })
-                            }
+                                operationId: createVncOperationId("ui_assist"),
+                                targetAgentId: grantTargetId || undefined,
+                                targetAgentName: grantTargetId ? resolveEntityLabel(grantTargetId) : undefined,
+                                grantId: gid,
+                                sessionPurpose: grantPurpose,
+                                protectedView: true,
+                              });
+                            }}
                           >
                             Open
                           </button>

@@ -379,7 +379,7 @@ const WorkspaceShell: React.FC = () => {
       {announcementRequest && <AnnouncementModal request={announcementRequest} />}
       {showAgentAddition && <AgentAdditionModal />}
       {humanHelpRequest && <HumanHelpModal request={humanHelpRequest} />}
-      {terminalRequest && <ProtectedTerminalModal request={terminalRequest} />}
+      {terminalRequest && <ProtectedTerminalModal key={terminalRequest.id} request={terminalRequest} />}
     </div>
   );
 };

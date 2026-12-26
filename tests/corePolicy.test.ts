@@ -89,6 +89,26 @@ describe("CLI commands, policies, and entity references", () => {
       args: ["workspace", "bind", "--path", "/tmp/project", "--allow-tools"],
       usesStdin: false,
     });
+    expect(
+      buildMutationArguments({
+        kind: "sharingInput",
+        target: "session_11111111111111111111111111111111",
+        body: { action: "request-input" },
+      }),
+    ).toEqual({
+      args: ["share", "input", "session_11111111111111111111111111111111", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(
+      buildMutationArguments({
+        kind: "sharingReleaseInput",
+        target: "session_11111111111111111111111111111111",
+        body: { action: "revoke-input" },
+      }),
+    ).toEqual({
+      args: ["share", "release-input", "session_11111111111111111111111111111111", "--input", "-"],
+      usesStdin: true,
+    });
 
     expect(
       buildMutationArguments({
@@ -231,6 +251,20 @@ describe("CLI commands, policies, and entity references", () => {
         body: { recipient_id: manualWorker.id, body: "hi" },
       }).allowed,
     ).toBe(false);
+    expect(
+      checkWritePolicy(manualWorker, {
+        kind: "sharingInput",
+        target: "session_11111111111111111111111111111111",
+        body: { action: "request-input" },
+      }).allowed,
+    ).toBe(false);
+    expect(
+      checkWritePolicy(aiFounder, {
+        kind: "sharingInput",
+        target: "session_11111111111111111111111111111111",
+        body: { action: "request-input" },
+      }).allowed,
+    ).toBe(true);
   });
 
   it("parses named entity references and foundation://entity URLs", () => {

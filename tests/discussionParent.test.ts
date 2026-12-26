@@ -1,9 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  canReplyToDiscussionEntry,
   formatDiscussionExcerpt,
   formatDiscussionParentId,
   getDiscussionParentId,
+  getReplyableCommentId,
   indexDiscussionEntriesById,
+  inspectCommentReplyTarget,
+  INVALID_REPLY_PARENT_ERROR,
+  isValidCommentReplyParentId,
   resolveDiscussionParent,
 } from "../shared/discussion";
 
@@ -13,6 +18,9 @@ const PARENT_A = "comment_aaaa1111222233334444555566667777";
 const PARENT_B = "comment_bbbb9999888877776666555544443333";
 const REPLY_A = "comment_cccc1111222233334444555566667777";
 const UNLOADED_PARENT = "comment_ffff0000111122223333444455556666";
+const WORKLOG_A = "worklog_11111111111111111111111111111111";
+const RUN_A = "run_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PREVIEW_ENTRY_A = "entry_000000000000000000000000000003e8";
 
 describe("shared/discussion parent resolution", () => {
   it("reads persisted parent_id for comments and ignores top-level, worklog, self-parent, and reply_to_id-only entries", () => {
@@ -152,7 +160,7 @@ describe("shared/discussion parent resolution", () => {
       reference: { kind: "comment", id: UNLOADED_PARENT },
     });
 
-    // Reject non-discussion entity IDs from turning into arbitrary navigation references
+    // Reject non-comment entity IDs (tasks, worklogs, runs) from turning into reply navigation references
     const nonCommentParent = resolveDiscussionParent(
       { id: REPLY_A, kind: "comment", parent_id: TASK_A },
       loadedById,
@@ -160,5 +168,72 @@ describe("shared/discussion parent resolution", () => {
     );
     expect(nonCommentParent?.reference).toBeNull();
     expect(nonCommentParent?.inLoadedPage).toBe(false);
+
+    const worklogParentRef = resolveDiscussionParent(
+      { id: REPLY_A, kind: "comment", parent_id: WORKLOG_A },
+      loadedById,
+      visibleIds,
+    );
+    expect(worklogParentRef?.reference).toBeNull();
+  });
+
+  it("allows threaded replies only on comment entries and blocks worklog, run, and malformed reply targets", () => {
+    expect(isValidCommentReplyParentId(PARENT_A)).toBe(true);
+    expect(isValidCommentReplyParentId(PREVIEW_ENTRY_A)).toBe(true);
+    expect(isValidCommentReplyParentId("comment_parent_1")).toBe(true);
+    expect(isValidCommentReplyParentId(WORKLOG_A)).toBe(false);
+    expect(isValidCommentReplyParentId("worklog_short")).toBe(false);
+    expect(isValidCommentReplyParentId(RUN_A)).toBe(false);
+    expect(isValidCommentReplyParentId("run_short")).toBe(false);
+    expect(isValidCommentReplyParentId(TASK_A)).toBe(false);
+    expect(isValidCommentReplyParentId("")).toBe(false);
+    expect(isValidCommentReplyParentId("   ")).toBe(false);
+    expect(isValidCommentReplyParentId(undefined)).toBe(false);
+
+    expect(getReplyableCommentId({ id: PARENT_A, kind: "comment" })).toBe(PARENT_A);
+    expect(getReplyableCommentId({ id: PREVIEW_ENTRY_A, kind: "comment" })).toBe(PREVIEW_ENTRY_A);
+    expect(canReplyToDiscussionEntry({ id: PARENT_A, kind: "comment" })).toBe(true);
+
+    expect(canReplyToDiscussionEntry({ id: WORKLOG_A, kind: "worklog" })).toBe(false);
+    expect(canReplyToDiscussionEntry({ id: PREVIEW_ENTRY_A, kind: "worklog" })).toBe(false);
+    expect(canReplyToDiscussionEntry({ id: WORKLOG_A, kind: "comment" })).toBe(false);
+    expect(canReplyToDiscussionEntry({ id: RUN_A, kind: "run" })).toBe(false);
+    expect(canReplyToDiscussionEntry({ id: RUN_A, kind: "comment" })).toBe(false);
+    expect(canReplyToDiscussionEntry({ kind: "comment" })).toBe(false);
+
+    expect(inspectCommentReplyTarget(undefined)).toEqual({ hasParent: false, valid: true });
+    expect(inspectCommentReplyTarget({})).toEqual({ hasParent: false, valid: true });
+    expect(
+      inspectCommentReplyTarget({ parent_id: PARENT_A, parent_kind: "comment" }),
+    ).toEqual({ hasParent: true, valid: true, parentId: PARENT_A });
+    expect(inspectCommentReplyTarget({ reply_to_id: PARENT_A })).toEqual({
+      hasParent: true,
+      valid: true,
+      parentId: PARENT_A,
+    });
+    expect(inspectCommentReplyTarget({ parent_id: WORKLOG_A })).toEqual({
+      hasParent: true,
+      valid: false,
+      error: INVALID_REPLY_PARENT_ERROR,
+    });
+    expect(inspectCommentReplyTarget({ reply_to_id: RUN_A })).toEqual({
+      hasParent: true,
+      valid: false,
+      error: INVALID_REPLY_PARENT_ERROR,
+    });
+    expect(
+      inspectCommentReplyTarget({ parent_id: PREVIEW_ENTRY_A, parent_kind: "worklog" }),
+    ).toEqual({
+      hasParent: true,
+      valid: false,
+      error: INVALID_REPLY_PARENT_ERROR,
+    });
+    expect(
+      inspectCommentReplyTarget({ parent_id: PREVIEW_ENTRY_A, parent_kind: "run" }),
+    ).toEqual({
+      hasParent: true,
+      valid: false,
+      error: INVALID_REPLY_PARENT_ERROR,
+    });
   });
 });

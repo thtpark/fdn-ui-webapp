@@ -8,6 +8,7 @@ import type {
 } from "./types.js";
 import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
 import { queryKey } from "./commands.js";
+import { isValidCommentReplyParentId } from "./discussion.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -1579,8 +1580,45 @@ function encodeUtf8Base64(text: string): string {
       }
       case "commentAdd":
       case "worklog": {
-        const parentId =
-          mutation.kind === "commentAdd" ? (asString(body.parent_id)?.trim() || null) : null;
+        if (mutation.kind === "worklog") {
+          if (
+            (body.parent_id !== undefined && body.parent_id !== null) ||
+            (body.reply_to_id !== undefined && body.reply_to_id !== null)
+          ) {
+            throw {
+              code: "invalid",
+              message: "replies must reference a comment in this task",
+              retryable: false,
+            };
+          }
+        }
+        let parentId: string | null = null;
+        if (mutation.kind === "commentAdd" && body.parent_id !== undefined && body.parent_id !== null) {
+          const candidate = asString(body.parent_id)?.trim() ?? "";
+          if (!candidate || !isValidCommentReplyParentId(candidate)) {
+            throw {
+              code: "invalid",
+              message: "replies must reference a comment in this task",
+              retryable: false,
+            };
+          }
+          const parentEntry = this.entries.find((e) => e.id === candidate);
+          if (!parentEntry) {
+            throw {
+              code: "not-found",
+              message: "Parent comment not found.",
+              retryable: false,
+            };
+          }
+          if (parentEntry.task_id !== mutation.target || parentEntry.kind !== "comment") {
+            throw {
+              code: "invalid",
+              message: "replies must reference a comment in this task",
+              retryable: false,
+            };
+          }
+          parentId = candidate;
+        }
         const entry: JSONObject = {
           id: makeHexId("entry", 50000 + this.seq++),
           task_id: mutation.target ?? "",

@@ -220,6 +220,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Modals / Sheets
   const [editorRequest, setEditorRequest] = useState<EditorRequest | null>(null);
+  const editorSeqRef = useRef(0);
   const [announcementRequest, setAnnouncementRequest] = useState<AnnouncementRequest | null>(null);
   const [showAgentAddition, setShowAgentAddition] = useState(false);
   const [humanHelpRequest, setHumanHelpRequest] = useState<HumanHelpRequest | null>(null);
@@ -869,7 +870,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     sendChatPrompt,
     confirmChatAction,
     editorRequest,
-    openEditor: (req) => setEditorRequest({ ...req, id: `ed_${Date.now()}` }),
+    openEditor: (req) =>
+      setEditorRequest({ ...req, id: `ed_${Date.now()}_${++editorSeqRef.current}` }),
     closeEditor: () => setEditorRequest(null),
     announcementRequest,
     openAnnouncement: (req) => setAnnouncementRequest({ ...req, id: `ann_${Date.now()}` }),

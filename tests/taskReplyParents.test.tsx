@@ -1,7 +1,9 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ConnectionSnapshot, JSONObject, ReadQuery } from "../shared/types";
+import type { ConnectionSnapshot, EditorRequest, JSONObject, ReadQuery } from "../shared/types";
 import { App } from "../src/App";
+import { EditorModal } from "../src/components/EditorModal";
+import { AppProvider } from "../src/state/AppContext";
 
 const FOUNDER_ID = "agent_11111111111111111111111111111111";
 const DELEGATE_ID = "agent_22222222222222222222222222222222";
@@ -16,6 +18,9 @@ const CLI_REPLY_A_ID = "comment_1111aaaa222233334444555566667777";
 const BROWSER_REPLY_B_ID = "comment_2222bbbb888877776666555544443333";
 const OUTSIDE_PARENT_ID = "comment_ffff0000111122223333444455556666";
 const OUTSIDE_REPLY_ID = "comment_3333ffff111122223333444455556666";
+const WORKLOG_MINE_ID = "worklog_eeee1111222233334444555566667777";
+const RUN_ID = "run_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ORDINARY_COMMENT_ID = "comment_4444cccc111122223333444455556666";
 
 function makeSnapshot(): ConnectionSnapshot {
   return {
@@ -57,6 +62,7 @@ function makeTask(): JSONObject {
 
 function setupMockBackend(options: {
   discussionItems: JSONObject[];
+  runItems?: JSONObject[];
   entryById?: Record<string, JSONObject>;
   onMutate?: (payload: { mutation: { kind: string; target?: string; body?: JSONObject } }) => JSONObject;
 }) {
@@ -111,6 +117,9 @@ function setupMockBackend(options: {
           break;
         case "discussion":
           data = { items: options.discussionItems };
+          break;
+        case "runs":
+          data = { items: options.runItems ?? [] };
           break;
         case "entry": {
           const found = q.id ? options.entryById?.[q.id] : undefined;
@@ -525,5 +534,289 @@ describe("TaskWorkspace threaded reply parent links", () => {
     expect(parentRow.textContent).toContain("In reply to");
     expect(parentRow.textContent).toContain("comment_aaaa1111…7777");
     expect(parentRow.textContent).toContain("SimFounder");
+  });
+
+  it("limits replies strictly to comments on a mixed timeline (comments, worklogs, runs) while preserving readable worklogs, single-submit replies, and parentless top-level comments", async () => {
+    const serverEntries: JSONObject[] = [
+      {
+        id: PARENT_A_ID,
+        task_id: TASK_ID,
+        kind: "comment",
+        author_id: DELEGATE_ID,
+        body: "Delegate question comment eligible for Reply",
+        created_at: 1797600100,
+        updated_at: 1797600100,
+        revision: 1,
+        generation: 1,
+        mentions: [],
+      },
+      {
+        id: WORKLOG_ID,
+        task_id: TASK_ID,
+        kind: "worklog",
+        author_id: DELEGATE_ID,
+        body: "Delegate milestone worklog must stay readable without Reply",
+        created_at: 1797600150,
+        updated_at: 1797600150,
+        revision: 1,
+        generation: 1,
+        mentions: [],
+      },
+      {
+        id: WORKLOG_MINE_ID,
+        task_id: TASK_ID,
+        kind: "worklog",
+        author_id: FOUNDER_ID,
+        body: "Founder milestone worklog must also omit Reply and Edit",
+        created_at: 1797600175,
+        updated_at: 1797600175,
+        revision: 1,
+        generation: 1,
+        mentions: [],
+      },
+    ];
+    const runItems: JSONObject[] = [
+      {
+        id: RUN_ID,
+        task_id: TASK_ID,
+        state: "completed",
+        provider: "antigravity",
+        model: "gemini-4-neon-xhigh",
+        summary: "Executed mixed timeline run check",
+        started_at: 1797600180,
+        completed_at: 1797600190,
+      },
+    ];
+
+    const { mutations } = setupMockBackend({
+      discussionItems: serverEntries,
+      runItems,
+      onMutate: (payload) => {
+        if (payload.mutation.kind === "worklog") {
+          const createdWorklog: JSONObject = {
+            id: "worklog_99991111222233334444555566667777",
+            task_id: TASK_ID,
+            kind: "worklog",
+            author_id: FOUNDER_ID,
+            body: payload.mutation.body?.body ?? "",
+            created_at: 1797600550,
+            updated_at: 1797600550,
+            revision: 1,
+            generation: 1,
+            mentions: [],
+          };
+          serverEntries.push(createdWorklog);
+          return createdWorklog;
+        }
+        const hasParent = Boolean(payload.mutation.body?.parent_id);
+        const created: JSONObject = {
+          id: hasParent ? BROWSER_REPLY_B_ID : ORDINARY_COMMENT_ID,
+          task_id: TASK_ID,
+          kind: "comment",
+          author_id: FOUNDER_ID,
+          parent_id: payload.mutation.body?.parent_id ?? null,
+          body: payload.mutation.body?.body ?? "",
+          created_at: hasParent ? 1797600500 : 1797600520,
+          updated_at: hasParent ? 1797600500 : 1797600520,
+          revision: 1,
+          generation: 1,
+          mentions: [],
+        };
+        serverEntries.push(created);
+        return created;
+      },
+    });
+
+    const firstRender = render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Delegate question comment eligible for Reply")).toBeInTheDocument();
+      expect(screen.getByText("Delegate milestone worklog must stay readable without Reply")).toBeInTheDocument();
+      expect(screen.getByText("Founder milestone worklog must also omit Reply and Edit")).toBeInTheDocument();
+      expect(screen.getByText("Executed mixed timeline run check")).toBeInTheDocument();
+    });
+
+    // Worklogs are readable and cannot initiate Reply (or Edit)
+    const delegateWorklogCard = firstRender.container.querySelector(
+      `[data-entry-id="${WORKLOG_ID}"]`,
+    ) as HTMLElement;
+    const mineWorklogCard = firstRender.container.querySelector(
+      `[data-entry-id="${WORKLOG_MINE_ID}"]`,
+    ) as HTMLElement;
+    expect(delegateWorklogCard.getAttribute("data-entry-kind")).toBe("worklog");
+    expect(within(delegateWorklogCard).queryByRole("button", { name: "Reply" })).toBeNull();
+    expect(within(delegateWorklogCard).queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(within(mineWorklogCard).queryByRole("button", { name: "Reply" })).toBeNull();
+    expect(within(mineWorklogCard).queryByRole("button", { name: "Edit" })).toBeNull();
+
+    // Runs are readable and cannot initiate Reply
+    const runCard = firstRender.container.querySelector(`[data-run-id="${RUN_ID}"]`) as HTMLElement;
+    expect(runCard).not.toBeNull();
+    expect(within(runCard).queryByRole("button", { name: "Reply" })).toBeNull();
+
+    // Check Worklogs and Runs filters also expose zero Reply buttons
+    fireEvent.click(screen.getByRole("button", { name: "Worklogs" }));
+    expect(screen.getByText("Delegate milestone worklog must stay readable without Reply")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Runs" }));
+    expect(screen.getByText("Executed mixed timeline run check")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+
+    // Comment offers Reply in connected Manual mode and rapid double-click submits once with exact comment ID
+    const commentCard = firstRender.container.querySelector(
+      `[data-entry-id="${PARENT_A_ID}"]`,
+    ) as HTMLElement;
+    const replyBtn = within(commentCard).getByRole("button", { name: "Reply" });
+    expect(replyBtn).not.toBeDisabled();
+    fireEvent.click(replyBtn);
+
+    const replyTextarea = await screen.findByPlaceholderText("Write Markdown content...");
+    expect(firstRender.container.querySelector(`[data-reply-parent-id="${PARENT_A_ID}"]`)).not.toBeNull();
+    fireEvent.change(replyTextarea, { target: { value: "Single-submit reply to delegate comment" } });
+    const publishReplyBtn = screen.getByRole("button", { name: "Publish" });
+    fireEvent.click(publishReplyBtn);
+    fireEvent.click(publishReplyBtn);
+
+    await waitFor(() => {
+      expect(mutations.length).toBe(1);
+    });
+    expect(mutations[0].mutation).toEqual({
+      kind: "commentAdd",
+      target: TASK_ID,
+      body: {
+        body: "Single-submit reply to delegate comment",
+        attachment_ids: [],
+        parent_id: PARENT_A_ID,
+      },
+    });
+    expect(mutations[0].mutation.body).not.toHaveProperty("reply_to_id");
+
+    // Ordinary top-level comment after replying must remain strictly parentless
+    fireEvent.click(screen.getByRole("button", { name: /Add comment/i }));
+    const topTextarea = await screen.findByPlaceholderText("Write Markdown content...");
+    expect(firstRender.container.querySelector("[data-reply-parent-id]")).toBeNull();
+    fireEvent.change(topTextarea, { target: { value: "Ordinary top-level comment" } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+
+    await waitFor(() => {
+      expect(mutations.length).toBe(2);
+    });
+    expect(mutations[1].mutation).toEqual({
+      kind: "commentAdd",
+      target: TASK_ID,
+      body: {
+        body: "Ordinary top-level comment",
+        attachment_ids: [],
+      },
+    });
+    expect(mutations[1].mutation.body).not.toHaveProperty("parent_id");
+
+    // Adding a worklog also submits without parent_id
+    fireEvent.click(screen.getByRole("button", { name: /Add worklog/i }));
+    const worklogTextarea = await screen.findByPlaceholderText("Write Markdown content...");
+    fireEvent.change(worklogTextarea, { target: { value: "New worklog entry" } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+
+    await waitFor(() => {
+      expect(mutations.length).toBe(3);
+    });
+    expect(mutations[2].mutation).toEqual({
+      kind: "worklog",
+      target: TASK_ID,
+      body: { body: "New worklog entry" },
+    });
+    expect(mutations[2].mutation.body).not.toHaveProperty("parent_id");
+
+    // Reload and confirm parent link persists on reply, ordinary comment stays parentless, and worklogs/runs still omit Reply
+    firstRender.unmount();
+    const reloaded = render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Single-submit reply to delegate comment")).toBeInTheDocument();
+      expect(screen.getByText("Ordinary top-level comment")).toBeInTheDocument();
+      expect(screen.getByText("New worklog entry")).toBeInTheDocument();
+      expect(screen.getByText("Executed mixed timeline run check")).toBeInTheDocument();
+    });
+
+    const reloadedReplyCard = reloaded.container.querySelector(
+      `[data-entry-id="${BROWSER_REPLY_B_ID}"]`,
+    ) as HTMLElement;
+    const reloadedParentRow = reloadedReplyCard.querySelector(
+      `[data-parent-id="${PARENT_A_ID}"]`,
+    ) as HTMLElement;
+    expect(reloadedParentRow).not.toBeNull();
+    expect(reloadedParentRow.textContent).toContain("In reply to");
+    expect(reloadedParentRow.textContent).toContain("comment_aaaa1111…7777");
+    expect(reloadedParentRow.textContent).toContain("SimDelegate");
+
+    const ordinaryCard = reloaded.container.querySelector(
+      `[data-entry-id="${ORDINARY_COMMENT_ID}"]`,
+    ) as HTMLElement;
+    expect(ordinaryCard.querySelector("[data-parent-id]")).toBeNull();
+    expect(ordinaryCard.textContent).not.toContain("In reply to");
+    expect(within(ordinaryCard).getByRole("button", { name: "Reply" })).toBeInTheDocument();
+
+    const newWorklogCard = reloaded.container.querySelector(
+      '[data-entry-id="worklog_99991111222233334444555566667777"]',
+    ) as HTMLElement;
+    expect(newWorklogCard.querySelector("[data-parent-id]")).toBeNull();
+    expect(within(newWorklogCard).queryByRole("button", { name: "Reply" })).toBeNull();
+    expect(
+      within(reloaded.container.querySelector(`[data-run-id="${RUN_ID}"]`) as HTMLElement).queryByRole(
+        "button",
+        { name: "Reply" },
+      ),
+    ).toBeNull();
+  });
+
+  it("blocks commentAdd EditorModal from submitting a worklog or run parent ID", async () => {
+    const invalidRequests: EditorRequest[] = [
+      {
+        id: "ed_invalid_worklog",
+        kind: "commentAdd",
+        target: TASK_ID,
+        initial: { parent_id: WORKLOG_ID },
+        contextTitle: "Reply",
+      },
+      {
+        id: "ed_invalid_run",
+        kind: "commentAdd",
+        target: TASK_ID,
+        initial: { reply_to_id: RUN_ID },
+        contextTitle: "Reply",
+      },
+      {
+        id: "ed_invalid_preview_worklog",
+        kind: "commentAdd",
+        target: TASK_ID,
+        initial: { parent_id: "entry_000000000000000000000000000003e9", parent_kind: "worklog" },
+        contextTitle: "Reply",
+      },
+    ];
+
+    for (const req of invalidRequests) {
+      const { mutations } = setupMockBackend({ discussionItems: [] });
+      const rendered = render(
+        <AppProvider>
+          <EditorModal request={req} />
+        </AppProvider>,
+      );
+
+      await waitFor(() => {
+        expect(
+          screen.getByText("Threaded replies can only target a comment in this task."),
+        ).toBeInTheDocument();
+      });
+
+      const publishBtn = screen.getByRole("button", { name: "Publish" });
+      expect(publishBtn).toBeDisabled();
+      fireEvent.click(publishBtn);
+      expect(mutations).toHaveLength(0);
+
+      rendered.unmount();
+    }
   });
 });

@@ -277,6 +277,13 @@ export function isForbiddenGlobalOrFileFlag(arg: string): boolean {
   return parsed !== null && FORBIDDEN_GLOBAL_OR_FILE_FLAGS.has(parsed.name);
 }
 
+function isAllowedProtectedInstallVersionFlag(args: string[], index: number): boolean {
+  if (index < 2) return false;
+  if (args[0] !== "provider" || args[1] !== "install") return false;
+  const parsed = parseFlagToken(args[index]);
+  return parsed !== null && parsed.name === "version";
+}
+
 export function isIdentityChangingCommand(args: string[]): boolean {
   if (args.length === 0) return false;
   if (IDENTITY_CHANGING_SINGLE_COMMANDS.has(args[0])) return true;
@@ -330,7 +337,11 @@ function scanArgumentList(
       reason: `${label} must begin with a supported subcommand, not a global flag.`,
     };
   }
-  for (const arg of args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (isAllowedProtectedInstallVersionFlag(args, i)) {
+      continue;
+    }
     if (isForbiddenGlobalOrFileFlag(arg)) {
       return {
         ok: false,
@@ -678,7 +689,10 @@ function validateProtectedTerminalArguments(
         return { ok: false, reason: "provider install --provider must be codex, copilot, or antigravity." };
       }
       const version = parsed.values.get("version");
-      if (version !== undefined && version.startsWith("-")) {
+      if (
+        version !== undefined &&
+        (version.startsWith("-") || version.trim() !== version || /\s/.test(version))
+      ) {
         return { ok: false, reason: "provider install --version must be a valid version string." };
       }
       const canonical = ["provider", "install"];

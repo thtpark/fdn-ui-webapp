@@ -307,6 +307,70 @@ describe("CLI commands, policies, and entity references", () => {
       commandKind: "providerLogin",
       args: ["provider", "login", "--provider", "copilot"],
     });
+    expect(
+      checkTerminalLaunchPolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          title: "Install Copilot",
+          args: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
+        },
+      ),
+    ).toMatchObject({
+      allowed: true,
+      commandKind: "providerInstall",
+      args: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
+    });
+    expect(
+      checkTerminalLaunchPolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          title: "Install Copilot inline version",
+          args: ["provider", "install", "--provider", "copilot", "--version=1.2.3"],
+        },
+      ),
+    ).toMatchObject({
+      allowed: true,
+      commandKind: "providerInstall",
+      args: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
+    });
+    expect(
+      checkTerminalLaunchPolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          title: "Global version denied",
+          args: ["--version"],
+        },
+      ),
+    ).toMatchObject({ allowed: false, code: "invalid", status: 400 });
+    expect(
+      checkTerminalLaunchPolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          title: "Unrelated update version denied",
+          args: ["provider", "update", "--provider", "copilot", "--version", "1.2.3"],
+        },
+      ),
+    ).toMatchObject({ allowed: false, code: "invalid", status: 400 });
+    expect(
+      checkWritePolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          kind: "cliCommand",
+          body: { arguments: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"] },
+        },
+      ),
+    ).toMatchObject({
+      allowed: false,
+      code: "invalid",
+      status: 400,
+      requiresProtectedTerminal: true,
+    });
+    expect(
+      classifyChatAction({
+        type: "cli",
+        arguments: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
+      }).decision,
+    ).toBe("protected_human_flow");
 
     // Chat command classification handles generic cliCommand and cli actions consistently
     expect(

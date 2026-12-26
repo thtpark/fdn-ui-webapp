@@ -1490,4 +1490,233 @@ describe("Unified actor authorization for web commands and protected terminal la
     expect(previewProtectedMut.status).toBe(400);
     expect(previewProtectedMut.data.error.code).toBe("invalid");
   });
+
+  it("allows exact --version only on authorized provider install terminal launches while denying global, unrelated, and generic-mutation uses", async () => {
+    const manualFounder = await createHarness(MANUAL_FOUNDER);
+
+    // 1. Authorized Manual Founder version-pinned provider installs reach stub terminal dispatch with exact canonical args
+    const allowedInstalls: Array<{ args: string[]; expectedArgs: string[] }> = [
+      {
+        args: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
+        expectedArgs: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
+      },
+      {
+        args: ["provider", "install", "--provider", "antigravity", "--version=1.6.4"],
+        expectedArgs: ["provider", "install", "--provider", "antigravity", "--version", "1.6.4"],
+      },
+      {
+        args: ["provider", "install", "--version", "0.180.0", "--provider", "codex"],
+        expectedArgs: ["provider", "install", "--provider", "codex", "--version", "0.180.0"],
+      },
+      {
+        args: ["provider", "install", "--version", "1.2.3"],
+        expectedArgs: ["provider", "install", "--version", "1.2.3"],
+      },
+    ];
+
+    for (const tc of allowedInstalls) {
+      const res = await manualFounder.post<{ ok: boolean; session: TerminalSessionInfo }>(
+        "/api/terminal/open",
+        { title: "Install pinned provider", args: tc.args },
+      );
+      expect(res.status).toBe(200);
+      expect(res.data.ok).toBe(true);
+      const last = manualFounder.terminalManager.launches.at(-1)!;
+      expect(last.options.args).toEqual(tc.expectedArgs);
+      expect(last.options.preview).toBe(false);
+    }
+    const allowedLaunchCount = manualFounder.terminalManager.launches.length;
+    expect(allowedLaunchCount).toBe(allowedInstalls.length);
+
+    // 2. Global --version, unrelated commands using --version, and malformed provider install --version stay denied on /api/terminal/open
+    const deniedTerminalCases: Array<{ args: string[]; status: number; code: string }> = [
+      { args: ["--version"], status: 400, code: "invalid" },
+      { args: ["-version"], status: 400, code: "invalid" },
+      {
+        args: ["--version", "provider", "install", "--provider", "copilot"],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: ["provider", "--version", "install", "--provider", "copilot"],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: ["provider", "update", "--provider", "copilot", "--version", "1.2.3"],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: ["provider", "login", "--provider", "copilot", "--version", "1.2.3"],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: ["share", "open", WORKER_ID, "--mode", "tmux", "--version", "1.2.3"],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: ["assistance", "open", GRANT_ID, "--ttl", "300", "--version", "1.2.3"],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: [
+          "agent",
+          "add",
+          "--host",
+          "10.0.0.10",
+          "--user",
+          "ubuntu",
+          "--name",
+          "Vega",
+          "--version",
+          "1.2.3",
+        ],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: ["local-model", "init", "--version", "1.2.3"],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: ["provider", "install", "--provider", "copilot", "--version"],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: ["provider", "install", "--provider", "copilot", "--version="],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: ["provider", "install", "--provider", "copilot", "--version", "-1.2.3"],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: ["provider", "install", "--provider", "copilot", "--version", "1.2.3 --extra"],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: [
+          "provider",
+          "install",
+          "--provider",
+          "copilot",
+          "--version",
+          "1.2.3",
+          "--version",
+          "1.2.4",
+        ],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: ["provider", "install", "--provider", "copilot", "--version", "1.2.3", "--help"],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: [
+          "provider",
+          "install",
+          "--provider",
+          "copilot",
+          "--version",
+          "1.2.3",
+          "--config",
+          "/tmp/other.json",
+        ],
+        status: 403,
+        code: "permission-denied",
+      },
+    ];
+
+    for (const tc of deniedTerminalCases) {
+      const res = await manualFounder.post<{ ok: boolean; error: { code: string } }>(
+        "/api/terminal/open",
+        { title: "Denied version flow", args: tc.args },
+      );
+      expect(res.status).toBe(tc.status);
+      expect(res.data.ok).toBe(false);
+      expect(res.data.error.code).toBe(tc.code);
+    }
+    expect(manualFounder.terminalManager.launches).toHaveLength(allowedLaunchCount);
+
+    // 3. Generic install mutations (including version-pinned), global --version, and unrelated commands using --version stay denied on /api/mutate
+    const deniedMutateArgs: string[][] = [
+      ["provider", "install", "--provider", "copilot"],
+      ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
+      ["provider", "install", "--provider", "copilot", "--version=1.2.3"],
+      ["--version"],
+      ["--version", "provider", "install", "--provider", "copilot"],
+      ["task", "create", "--version"],
+      ["task", "create", "--version", "1.2.3"],
+      ["workspace", "bind", "--path", "/tmp/ws", "--version", "1.2.3"],
+      ["file", "downloaded", FILE_ID, "--version", "1.2.3"],
+    ];
+
+    for (const args of deniedMutateArgs) {
+      const res = await manualFounder.post<{ ok: boolean; error: { code: string } }>(
+        "/api/mutate",
+        {
+          mutation: {
+            kind: "cliCommand",
+            body: { arguments: args },
+          },
+        },
+      );
+      expect(res.status).toBe(400);
+      expect(res.data.ok).toBe(false);
+      expect(res.data.error.code).toBe("invalid");
+    }
+    expect(manualFounder.stubCli.mutations).toHaveLength(0);
+    expect(await manualFounder.listProposals()).toHaveLength(0);
+    expect(listProposalFilesOnDisk(manualFounder.storeRoot)).toHaveLength(0);
+
+    // 4. Version-pinned provider install still enforces Founder role, Manual mode, and connection prerequisites
+    for (const [actor, expectedStatus, expectedCode] of [
+      [AI_FOUNDER, 403, "permission-denied"],
+      [MANUAL_DELEGATE, 403, "permission-denied"],
+    ] as const) {
+      const h = await createHarness(actor);
+      const termRes = await h.post<{ ok: boolean; error: { code: string } }>("/api/terminal/open", {
+        title: "Unauthorized pinned install",
+        args: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
+      });
+      expect(termRes.status).toBe(expectedStatus);
+      expect(termRes.data.ok).toBe(false);
+      expect(termRes.data.error.code).toBe(expectedCode);
+
+      const mutRes = await h.post<{ ok: boolean; error: { code: string } }>("/api/mutate", {
+        mutation: {
+          kind: "cliCommand",
+          body: { arguments: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"] },
+        },
+      });
+      expect(mutRes.status).toBe(expectedStatus);
+      expect(mutRes.data.ok).toBe(false);
+      expect(mutRes.data.error.code).toBe(expectedCode);
+      expect(h.terminalManager.launches).toHaveLength(0);
+      expect(h.stubCli.mutations).toHaveLength(0);
+    }
+
+    const disconnected = await createHarness(MANUAL_FOUNDER, { autoConnect: false });
+    const discRes = await disconnected.post<{ ok: boolean; error: { code: string } }>(
+      "/api/terminal/open",
+      {
+        title: "Disconnected pinned install",
+        args: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
+      },
+    );
+    expect(discRes.status).toBe(400);
+    expect(discRes.data.error.code).toBe("prerequisite");
+    expect(disconnected.terminalManager.launches).toHaveLength(0);
+  });
 });

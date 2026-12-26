@@ -1,5 +1,10 @@
 import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
 import { asArray, asBool, asNumber, asString } from "./types.js";
+import { INVALID_REPLY_PARENT_ERROR, isValidCommentReplyParentId } from "./discussion.js";
+
+function invalidMutationError(message: string): Error & { code: "invalid"; retryable: false } {
+  return Object.assign(new Error(message), { code: "invalid" as const, retryable: false as const });
+}
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
@@ -434,6 +439,23 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
       args.push("--viewer", "browser", "--listen", "127.0.0.1:0", "--assets-dir", assets);
     }
     return { args, usesStdin: false };
+  }
+
+  if (mutation.kind === "commentAdd") {
+    if (body.parent_id !== undefined && body.parent_id !== null) {
+      const parentId = asString(body.parent_id)?.trim();
+      if (!parentId || !isValidCommentReplyParentId(parentId)) {
+        throw invalidMutationError(INVALID_REPLY_PARENT_ERROR);
+      }
+    }
+  }
+  if (mutation.kind === "worklog") {
+    if (
+      (body.parent_id !== undefined && body.parent_id !== null) ||
+      (body.reply_to_id !== undefined && body.reply_to_id !== null)
+    ) {
+      throw invalidMutationError("Worklogs cannot submit a reply parent ID.");
+    }
   }
 
   const table: Partial<Record<Mutation["kind"], { prefix: string[]; needsTarget?: boolean }>> = {

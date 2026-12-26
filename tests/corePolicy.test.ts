@@ -90,6 +90,63 @@ describe("CLI commands, policies, and entity references", () => {
       usesStdin: false,
     });
 
+    expect(
+      buildMutationArguments({
+        kind: "commentAdd",
+        target: "task_55555555555555555555555555555555",
+        body: { body: "Top-level comment", attachment_ids: [] },
+      }),
+    ).toEqual({
+      args: ["comment", "add", "task_55555555555555555555555555555555", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(
+      buildMutationArguments({
+        kind: "commentAdd",
+        target: "task_55555555555555555555555555555555",
+        body: {
+          body: "Reply to comment",
+          attachment_ids: [],
+          parent_id: "comment_aaaa1111222233334444555566667777",
+        },
+      }),
+    ).toEqual({
+      args: ["comment", "add", "task_55555555555555555555555555555555", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(() =>
+      buildMutationArguments({
+        kind: "commentAdd",
+        target: "task_55555555555555555555555555555555",
+        body: {
+          body: "Invalid worklog reply",
+          attachment_ids: [],
+          parent_id: "worklog_dddd1111222233334444555566667777",
+        },
+      }),
+    ).toThrow(/comment/i);
+    expect(() =>
+      buildMutationArguments({
+        kind: "commentAdd",
+        target: "task_55555555555555555555555555555555",
+        body: {
+          body: "Invalid run reply",
+          attachment_ids: [],
+          parent_id: "run_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+      }),
+    ).toThrow(/comment/i);
+    expect(() =>
+      buildMutationArguments({
+        kind: "worklog",
+        target: "task_55555555555555555555555555555555",
+        body: {
+          body: "Worklog with invalid parent",
+          parent_id: "comment_aaaa1111222233334444555566667777",
+        },
+      }),
+    ).toThrow(/parent/i);
+
     expect(queryKey({ kind: "files", archived: false })).toBe(queryKey({ kind: "files" }));
     expect(queryKey({ kind: "roomMessages", id: "room_1", limit: 0 })).toBe(
       queryKey({ kind: "roomMessages", id: "room_1" }),

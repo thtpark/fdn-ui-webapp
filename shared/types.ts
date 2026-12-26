@@ -325,7 +325,7 @@ export interface ChatActionRecord {
   step: number;
   category: string;
   summary: string;
-  state: "running" | "completed" | "failed" | "denied" | "awaiting_confirmation";
+  state: "running" | "completed" | "failed" | "denied" | "uncertain" | "awaiting_confirmation";
   operationId?: string;
   detail?: string;
   result?: string;

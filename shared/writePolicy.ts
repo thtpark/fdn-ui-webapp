@@ -1,9 +1,22 @@
 import type { AgentSnapshot, Mutation } from "./types.js";
 import { asString } from "./types.js";
+import {
+  checkTerminalLaunchPolicy,
+  resolveCliCommand,
+  SUPPORTED_TYPED_MUTATION_KINDS,
+  type PolicyFailureCode,
+  type TerminalPolicyCheckResult,
+} from "./commandPolicy.js";
+
+export { checkTerminalLaunchPolicy, type TerminalPolicyCheckResult };
 
 export interface PolicyCheckResult {
   allowed: boolean;
+  code?: PolicyFailureCode;
+  status?: 400 | 403;
   reason?: string;
+  requiresProtectedTerminal?: boolean;
+  resolvedMutation?: Mutation;
 }
 
 const FOUNDER_ONLY_KINDS = new Set<Mutation["kind"]>([
@@ -38,47 +51,149 @@ const ALLOWED_IN_AI_MODE = new Set<Mutation["kind"]>([
   "mode",
 ]);
 
+const PROTECTED_TERMINAL_MUTATION_KINDS = new Set<Mutation["kind"]>([
+  "agentAdd",
+  "assistanceOpen",
+  "sharingOpen",
+]);
+
 export function checkWritePolicy(
   actor: AgentSnapshot | undefined,
   mutation: Mutation,
 ): PolicyCheckResult {
   if (!actor) {
-    return { allowed: false, reason: "Connect to Foundation before publishing changes." };
-  }
-  if (!actor.active) {
-    return { allowed: false, reason: "The current agent account is not active." };
-  }
-  if (FOUNDER_ONLY_KINDS.has(mutation.kind) && !actor.founder) {
     return {
       allowed: false,
+      code: "prerequisite",
+      status: 400,
+      reason: "Connect to Foundation before publishing changes.",
+    };
+  }
+  if (!actor.active) {
+    return {
+      allowed: false,
+      code: "permission-denied",
+      status: 403,
+      reason: "The current agent account is not active.",
+    };
+  }
+  if (
+    !mutation ||
+    typeof mutation !== "object" ||
+    Array.isArray(mutation) ||
+    typeof mutation.kind !== "string"
+  ) {
+    return {
+      allowed: false,
+      code: "invalid",
+      status: 400,
+      reason: "Mutation payload must be a JSON object with a supported kind.",
+    };
+  }
+
+  let effectiveMutation: Mutation;
+  if (mutation.kind === "cliCommand") {
+    const resolved = resolveCliCommand(mutation);
+    if (resolved.status === "denied") {
+      return {
+        allowed: false,
+        code: resolved.code,
+        status: resolved.httpStatus,
+        reason: resolved.reason,
+      };
+    }
+    if (resolved.status === "protected_terminal") {
+      if (resolved.founderOnly && !actor.founder) {
+        return {
+          allowed: false,
+          code: "permission-denied",
+          status: 403,
+          reason: "Only an authenticated Founder can execute this administrative control.",
+        };
+      }
+      if (!resolved.allowedInAiMode && actor.mode !== "manual") {
+        return {
+          allowed: false,
+          code: "permission-denied",
+          status: 403,
+          reason: "Publishing requires authoritative Manual mode. Switch to Manual mode first.",
+        };
+      }
+      return {
+        allowed: false,
+        code: "invalid",
+        status: 400,
+        requiresProtectedTerminal: true,
+        reason: resolved.reason,
+      };
+    }
+    effectiveMutation = resolved.mutation;
+  } else {
+    if (!SUPPORTED_TYPED_MUTATION_KINDS.has(mutation.kind)) {
+      return {
+        allowed: false,
+        code: "invalid",
+        status: 400,
+        reason: `Unsupported mutation kind: ${String(mutation.kind)}`,
+      };
+    }
+    effectiveMutation = mutation;
+  }
+
+  if (FOUNDER_ONLY_KINDS.has(effectiveMutation.kind) && !actor.founder) {
+    return {
+      allowed: false,
+      code: "permission-denied",
+      status: 403,
       reason: "Only an authenticated Founder can execute this administrative control.",
     };
   }
   const isPauseToManual =
-    mutation.kind === "mode" && asString(mutation.body?.mode) === "manual";
-  if (actor.mode !== "manual" && !isPauseToManual && !ALLOWED_IN_AI_MODE.has(mutation.kind)) {
+    effectiveMutation.kind === "mode" && asString(effectiveMutation.body?.mode) === "manual";
+  if (
+    actor.mode !== "manual" &&
+    !isPauseToManual &&
+    !ALLOWED_IN_AI_MODE.has(effectiveMutation.kind)
+  ) {
     return {
       allowed: false,
+      code: "permission-denied",
+      status: 403,
       reason: "Publishing requires authoritative Manual mode. Switch to Manual mode first.",
     };
   }
-  if (mutation.kind === "messageSend") {
-    const recipient = asString(mutation.body?.to) ?? asString(mutation.body?.recipient_id);
+  if (effectiveMutation.kind === "messageSend") {
+    const recipient =
+      asString(effectiveMutation.body?.to) ?? asString(effectiveMutation.body?.recipient_id);
     if (recipient && recipient === actor.id) {
       return {
         allowed: false,
+        code: "permission-denied",
+        status: 403,
         reason: "Cannot send a private direct message to yourself.",
       };
     }
   }
-  if (mutation.kind === "noteSet") {
-    const scope = asString(mutation.body?.scope);
+  if (effectiveMutation.kind === "noteSet") {
+    const scope = asString(effectiveMutation.body?.scope);
     if (scope === "company" && !actor.founder) {
       return {
         allowed: false,
+        code: "permission-denied",
+        status: 403,
         reason: "Only Founder can edit shared company notes.",
       };
     }
   }
-  return { allowed: true };
+  if (PROTECTED_TERMINAL_MUTATION_KINDS.has(effectiveMutation.kind)) {
+    return {
+      allowed: false,
+      code: "invalid",
+      status: 400,
+      requiresProtectedTerminal: true,
+      reason:
+        "This action requires the app's explicit protected human terminal, never captured JSON.",
+    };
+  }
+  return { allowed: true, resolvedMutation: effectiveMutation };
 }

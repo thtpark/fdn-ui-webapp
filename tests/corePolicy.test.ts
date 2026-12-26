@@ -1,8 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
+import {
+  buildGlobalArgs,
+  buildMutationArguments,
+  buildReadArguments,
+  queryKey,
+  requiresProtectedTerminal,
+} from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
-import { checkWritePolicy } from "../shared/writePolicy";
+import { checkTerminalLaunchPolicy, checkWritePolicy } from "../shared/writePolicy";
 import type { AgentSnapshot } from "../shared/types";
 
 describe("CLI commands, policies, and entity references", () => {
@@ -231,6 +237,111 @@ describe("CLI commands, policies, and entity references", () => {
         body: { recipient_id: manualWorker.id, body: "hi" },
       }).allowed,
     ).toBe(false);
+
+    // cliCommand enforces identical actor role, mode, identity, and protected-terminal rules
+    expect(
+      checkWritePolicy(manualWorker, {
+        kind: "cliCommand",
+        body: {
+          arguments: ["agent", "mode", "agent_22222222222222222222222222222222"],
+          input: { mode: "manual" },
+        },
+      }),
+    ).toMatchObject({ allowed: false, code: "permission-denied", status: 403 });
+    expect(
+      checkWritePolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          kind: "cliCommand",
+          body: {
+            arguments: ["--config", "/tmp/other.json", "task", "create"],
+            input: { title: "Escalated" },
+          },
+        },
+      ),
+    ).toMatchObject({ allowed: false, code: "permission-denied", status: 403 });
+    expect(
+      requiresProtectedTerminal({
+        kind: "cliCommand",
+        body: { arguments: ["provider", "login", "--provider", "copilot"] },
+      }),
+    ).toBe(true);
+    expect(
+      checkWritePolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          kind: "cliCommand",
+          body: { arguments: ["provider", "login", "--provider", "copilot"] },
+        },
+      ),
+    ).toMatchObject({
+      allowed: false,
+      code: "invalid",
+      status: 400,
+      requiresProtectedTerminal: true,
+    });
+    expect(() =>
+      buildGlobalArgs(
+        { executable: "/usr/local/bin/agent-cli", configuration: "/etc/fdn/config.json" },
+        ["--config", "/tmp/other.json", "status"],
+      ),
+    ).toThrow(/--config/i);
+
+    // Terminal launch policy enforces actor role, mode, and protected-flow allowlist
+    expect(
+      checkTerminalLaunchPolicy(manualWorker, {
+        title: "Login",
+        args: ["provider", "login", "--provider", "copilot"],
+      }),
+    ).toMatchObject({ allowed: false, code: "permission-denied", status: 403 });
+    expect(
+      checkTerminalLaunchPolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          title: "Login",
+          args: ["provider", "login", "--provider", "copilot"],
+        },
+      ),
+    ).toMatchObject({
+      allowed: true,
+      commandKind: "providerLogin",
+      args: ["provider", "login", "--provider", "copilot"],
+    });
+
+    // Chat command classification handles generic cliCommand and cli actions consistently
+    expect(
+      classifyChatAction({
+        type: "mutate",
+        mutation: {
+          kind: "cliCommand",
+          body: { arguments: ["--config", "/tmp/other.json", "task", "create"] },
+        },
+      }).decision,
+    ).toBe("forbidden");
+    expect(
+      classifyChatAction({
+        type: "mutate",
+        mutation: {
+          kind: "cliCommand",
+          body: { arguments: ["provider", "login", "--provider", "copilot"] },
+        },
+      }).decision,
+    ).toBe("protected_human_flow");
+    expect(
+      classifyChatAction({
+        type: "mutate",
+        mutation: {
+          kind: "cliCommand",
+          body: { arguments: ["agent", "reset", "agent_22222222222222222222222222222222"] },
+        },
+      }).decision,
+    ).toBe("confirm");
+    expect(
+      classifyChatAction({
+        type: "cli",
+        arguments: ["--config", "/tmp/other.json", "agent", "mode", aiFounder.id],
+      }).decision,
+    ).toBe("forbidden");
   });
 
   it("parses named entity references and foundation://entity URLs", () => {

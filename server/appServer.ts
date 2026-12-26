@@ -19,7 +19,9 @@ import type {
   ReadQuery,
 } from "../shared/types.js";
 import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "../shared/types.js";
-import { checkWritePolicy } from "../shared/writePolicy.js";
+import { buildMutationArguments, validateOperationId } from "../shared/commands.js";
+import { findBodyIdentityOverrideKey } from "../shared/commandPolicy.js";
+import { checkTerminalLaunchPolicy, checkWritePolicy } from "../shared/writePolicy.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
 import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "./cliClient.js";
@@ -30,7 +32,11 @@ import {
   type ChatMutationExecutionOutcome,
   type ChatPolicyDecision,
 } from "./founderChatEngine.js";
-import { TerminalManager } from "./terminalManager.js";
+import {
+  TerminalManager,
+  type TerminalSessionInfo,
+  type TerminalSessionManager,
+} from "./terminalManager.js";
 import { discoverInstalledCLIs, isValidExecutablePath, pickBestInstalledCLI } from "./cliDiscovery.js";
 
 const MIME_TYPES: Record<string, string> = {
@@ -97,12 +103,25 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
     const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
     total += buf.length;
     if (total > 8 * 1024 * 1024) {
-      throw new Error("Request body exceeded 8 MiB limit.");
+      throw {
+        code: "invalid",
+        message: "Request body exceeded 8 MiB limit.",
+        retryable: false,
+      } satisfies CLIFailure;
     }
     chunks.push(buf);
   }
   const text = Buffer.concat(chunks).toString("utf8").trim();
-  return (text ? JSON.parse(text) : {}) as T;
+  if (!text) return {} as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw {
+      code: "invalid",
+      message: "Request body must be valid JSON.",
+      retryable: false,
+    } satisfies CLIFailure;
+  }
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -145,6 +164,7 @@ export interface FoundationServerOptions {
   storeRoot?: string;
   createCliAdapter?: (settings: ConnectionSettings) => AgentCLIAdapter;
   chatService?: FounderChatService;
+  terminalManager?: TerminalSessionManager;
 }
 
 type AuthorizedMutationResult =
@@ -211,7 +231,7 @@ export class FoundationLocalServer {
   private readonly wss: WebSocketServer;
   private readonly clients = new Set<WebSocket>();
   private readonly chatService: FounderChatService;
-  private readonly terminalManager = new TerminalManager();
+  private readonly terminalManager: TerminalSessionManager;
 
   private store: PrivateStore;
   private cli: AgentCLIAdapter | null = null;
@@ -236,6 +256,7 @@ export class FoundationLocalServer {
     this.novncDir = options.novncDir;
     this.embeddedAssets = options.embeddedAssets;
     this.chatService = options.chatService ?? new FounderChatService();
+    this.terminalManager = options.terminalManager ?? new TerminalManager();
     this.store = new PrivateStore({ root: options.storeRoot, preview: false });
     this.settings = this.store.getSettings();
 
@@ -475,6 +496,7 @@ export class FoundationLocalServer {
     this.connectionEpoch += 1;
     this.mutationGate?.close();
     this.mutationGate = null;
+    this.terminalManager.closeAll();
     this.chatService.cancelAllPendingConfirmations("Connection closed before confirmation.");
     if (this.unsubObserver) {
       this.unsubObserver();
@@ -753,10 +775,61 @@ export class FoundationLocalServer {
       if (!policy.allowed) {
         return {
           outcome: "denied",
+          status: policy.status ?? 403,
+          error: {
+            code: policy.code ?? "permission-denied",
+            message: policy.reason ?? "Write policy denied.",
+            retryable: false,
+          },
+          snapshot: this.getConnectionSnapshot(),
+        };
+      }
+
+      const dispatchMutation = policy.resolvedMutation ?? params.mutation;
+      if (params.operationId !== undefined) {
+        try {
+          validateOperationId(params.operationId);
+        } catch (err) {
+          return {
+            outcome: "denied",
+            status: 400,
+            error: {
+              code: "invalid",
+              message: err instanceof Error ? err.message : String(err),
+              retryable: false,
+            },
+            snapshot: this.getConnectionSnapshot(),
+          };
+        }
+      }
+
+      try {
+        buildMutationArguments(dispatchMutation);
+      } catch (err) {
+        const failure = normalizeCliFailure(err);
+        const code =
+          failure.code === "permission-denied" || failure.code === "invalid"
+            ? failure.code
+            : "invalid";
+        return {
+          outcome: "denied",
+          status: code === "permission-denied" ? 403 : 400,
+          error: {
+            code,
+            message: failure.message,
+            retryable: false,
+          },
+          snapshot: this.getConnectionSnapshot(),
+        };
+      }
+
+      if (!this.isCurrentConnection(targetEpoch, cli)) {
+        return {
+          outcome: "denied",
           status: 403,
           error: {
             code: "permission-denied",
-            message: policy.reason ?? "Write policy denied.",
+            message: "Connection changed before execution.",
             retryable: false,
           },
           snapshot: this.getConnectionSnapshot(),
@@ -772,7 +845,7 @@ export class FoundationLocalServer {
         id: opId,
         binding,
         settings,
-        mutation: params.mutation,
+        mutation: dispatchMutation,
         draftKey: params.draftKey,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
@@ -786,7 +859,7 @@ export class FoundationLocalServer {
       }
 
       try {
-        const result = await cli.mutate(params.mutation, opId);
+        const result = await cli.mutate(dispatchMutation, opId);
         proposal.state = "accepted";
         proposal.result = result.data;
         proposal.warnings = result.warnings;
@@ -798,7 +871,7 @@ export class FoundationLocalServer {
         }
         // Refresh actor snapshot after mode/status change only if still on the originating connection
         if (
-          (params.mutation.kind === "mode" || params.mutation.kind === "status") &&
+          (dispatchMutation.kind === "mode" || dispatchMutation.kind === "status") &&
           this.isCurrentConnection(targetEpoch, cli)
         ) {
           try {
@@ -830,6 +903,109 @@ export class FoundationLocalServer {
         }
         return { outcome: nextState, error: failure, proposal, snapshot };
       }
+    } finally {
+      gate.release();
+    }
+  }
+
+  private async executeAuthorizedTerminalLaunch(
+    rawBody: unknown,
+    expectedEpoch?: number,
+  ): Promise<
+    | { ok: true; session: TerminalSessionInfo }
+    | { ok: false; status: number; error: CLIFailure }
+  > {
+    if (!this.connected || !this.cli || !this.binding || !this.actor || !this.mutationGate) {
+      return {
+        ok: false,
+        status: 400,
+        error: {
+          code: "prerequisite",
+          message: "Connect to Foundation before opening a protected terminal.",
+          retryable: false,
+        },
+      };
+    }
+
+    const targetEpoch = expectedEpoch ?? this.connectionEpoch;
+    if (targetEpoch !== this.connectionEpoch) {
+      return {
+        ok: false,
+        status: 403,
+        error: {
+          code: "permission-denied",
+          message: "Connection changed before execution.",
+          retryable: false,
+        },
+      };
+    }
+
+    const gate = this.mutationGate;
+    const acquired = await gate.acquire();
+    if (!acquired) {
+      return {
+        ok: false,
+        status: 403,
+        error: {
+          code: "permission-denied",
+          message: "Connection changed before execution.",
+          retryable: false,
+        },
+      };
+    }
+
+    try {
+      const refreshed = await this.refreshAuthoritativeActor(targetEpoch);
+      if (!refreshed.ok) {
+        return {
+          ok: false,
+          status: refreshed.status,
+          error:
+            refreshed.error.code === "prerequisite"
+              ? {
+                  code: "prerequisite",
+                  message: "Connect to Foundation before opening a protected terminal.",
+                  retryable: false,
+                }
+              : refreshed.error,
+        };
+      }
+
+      const policy = checkTerminalLaunchPolicy(refreshed.actor, rawBody, {
+        preview: this.preview,
+      });
+      if (!policy.allowed) {
+        return {
+          ok: false,
+          status: policy.status,
+          error: {
+            code: policy.code,
+            message: policy.reason,
+            retryable: false,
+          },
+        };
+      }
+
+      if (!this.isCurrentConnection(targetEpoch, refreshed.cli)) {
+        return {
+          ok: false,
+          status: 403,
+          error: {
+            code: "permission-denied",
+            message: "Connection changed before execution.",
+            retryable: false,
+          },
+        };
+      }
+
+      const executable = this.preview ? "agent-cli" : refreshed.settings.executable;
+      const session = this.terminalManager.createSession({
+        title: policy.title,
+        executable,
+        args: policy.args,
+        preview: this.preview,
+      });
+      return { ok: true, session };
     } finally {
       gate.release();
     }
@@ -964,7 +1140,23 @@ export class FoundationLocalServer {
     }
 
     if (p === "/api/query" && method === "POST") {
-      const query = await readJsonBody<ReadQuery>(req);
+      const rawQuery = await readJsonBody<unknown>(req);
+      if (
+        !rawQuery ||
+        typeof rawQuery !== "object" ||
+        Array.isArray(rawQuery) ||
+        typeof (rawQuery as { kind?: unknown }).kind !== "string"
+      ) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "invalid",
+            message: "Query payload must be a JSON object with a query kind.",
+            retryable: false,
+          },
+        });
+      }
+      const query = rawQuery as ReadQuery;
       // Offline guides work even before connect using Preview fallback
       if (!this.cli) {
         if (query.kind === "guides" || query.kind === "guide" || query.kind === "doctor") {
@@ -1011,14 +1203,56 @@ export class FoundationLocalServer {
         });
       }
       const expectedEpoch = this.connectionEpoch;
-      const body = await readJsonBody<{
-        mutation: Mutation;
-        operationId?: string;
-        draftKey?: string;
-      }>(req);
+      const rawBody = await readJsonBody<unknown>(req);
+      if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "invalid",
+            message: "Mutation request body must be a JSON object.",
+            retryable: false,
+          },
+        });
+      }
+      const overrideKey = findBodyIdentityOverrideKey(rawBody);
+      if (overrideKey) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: {
+            code: "permission-denied",
+            message: `Mutation request does not allow '${overrideKey}' overrides outside the connected account.`,
+            retryable: false,
+          },
+        });
+      }
+      const body = rawBody as {
+        mutation?: unknown;
+        operationId?: unknown;
+        draftKey?: unknown;
+      };
+      if (body.operationId !== undefined && typeof body.operationId !== "string") {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "invalid",
+            message: "operationId must be a string.",
+            retryable: false,
+          },
+        });
+      }
+      if (body.draftKey !== undefined && typeof body.draftKey !== "string") {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "invalid",
+            message: "draftKey must be a string.",
+            retryable: false,
+          },
+        });
+      }
 
       const resOutcome = await this.executeAuthorizedMutation({
-        mutation: body.mutation,
+        mutation: body.mutation as Mutation,
         operationId: body.operationId,
         draftKey: body.draftKey,
         expectedEpoch,
@@ -1266,9 +1500,13 @@ export class FoundationLocalServer {
           if (!policy.allowed) {
             const reason = policy.reason ?? "Write policy denied.";
             this.chatService.cancelPendingConfirmation(confirmationId, reason);
-            return sendJson(res, 403, {
+            return sendJson(res, policy.status ?? 403, {
               ok: false,
-              error: { code: "permission-denied", message: reason, retryable: false },
+              error: {
+                code: policy.code ?? "permission-denied",
+                message: reason,
+                retryable: false,
+              },
             });
           }
         }
@@ -1283,20 +1521,35 @@ export class FoundationLocalServer {
 
     // Protected terminal / VNC session management
     if (p === "/api/terminal/open" && method === "POST") {
-      const body = await readJsonBody<{ title: string; args: string[] }>(req);
-      const executable = this.preview ? "agent-cli" : this.settings.executable;
-      const info = this.terminalManager.createSession({
-        title: body.title || "Protected Terminal",
-        executable,
-        args: body.args ?? [],
-        preview: this.preview || !this.connected,
-      });
-      return sendJson(res, 200, { ok: true, session: info });
+      if (!this.connected || !this.cli || !this.binding || !this.actor) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "prerequisite",
+            message: "Connect to Foundation before opening a protected terminal.",
+            retryable: false,
+          },
+        });
+      }
+      const expectedEpoch = this.connectionEpoch;
+      const body = await readJsonBody<unknown>(req);
+      const launch = await this.executeAuthorizedTerminalLaunch(body, expectedEpoch);
+      if (!launch.ok) {
+        return sendJson(res, launch.status, { ok: false, error: launch.error });
+      }
+      return sendJson(res, 200, { ok: true, session: launch.session });
     }
 
     if (p === "/api/terminal/close" && method === "POST") {
-      const body = await readJsonBody<{ id: string }>(req);
-      this.terminalManager.closeSession(body.id);
+      const body = await readJsonBody<unknown>(req);
+      if (
+        body &&
+        typeof body === "object" &&
+        !Array.isArray(body) &&
+        typeof (body as { id?: unknown }).id === "string"
+      ) {
+        this.terminalManager.closeSession((body as { id: string }).id);
+      }
       return sendJson(res, 200, { ok: true });
     }
 

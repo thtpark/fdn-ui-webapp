@@ -8,6 +8,28 @@ export interface TerminalSessionInfo {
   vncUrl?: string;
 }
 
+export interface TerminalSessionOptions {
+  title: string;
+  executable: string;
+  args: string[];
+  preview: boolean;
+}
+
+export type TerminalStreamMessage = {
+  type: "output" | "exit" | "vnc";
+  data?: string;
+  code?: number;
+  url?: string;
+};
+
+export interface TerminalSessionManager {
+  createSession(options: TerminalSessionOptions): TerminalSessionInfo;
+  attach(id: string, listener: (msg: TerminalStreamMessage) => void): () => void;
+  writeInput(id: string, data: string): void;
+  closeSession(id: string): void;
+  closeAll(): void;
+}
+
 interface ActiveTerminal {
   id: string;
   title: string;
@@ -19,15 +41,10 @@ interface ActiveTerminal {
 
 const LOOPBACK_VNC_REGEX = /https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/[^\s"'<>]+/i;
 
-export class TerminalManager {
+export class TerminalManager implements TerminalSessionManager {
   private sessions = new Map<string, ActiveTerminal>();
 
-  public createSession(options: {
-    title: string;
-    executable: string;
-    args: string[];
-    preview: boolean;
-  }): TerminalSessionInfo {
+  public createSession(options: TerminalSessionOptions): TerminalSessionInfo {
     const id = `term_${crypto.randomUUID()}`;
     const session: ActiveTerminal = {
       id,

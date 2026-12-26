@@ -80,6 +80,38 @@ export interface IdentityBinding {
   generation: number;
 }
 
+export interface DiagnosticsSnapshotRecord {
+  agent_id: string;
+  saved_at: number;
+  binding: IdentityBinding;
+  snapshot: JSONValue;
+}
+
+export function isValidIdentityBinding(value: unknown): value is IdentityBinding {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Partial<IdentityBinding>;
+  return (
+    typeof candidate.instance_id === "string" &&
+    candidate.instance_id.trim().length > 0 &&
+    typeof candidate.agent_id === "string" &&
+    candidate.agent_id.trim().length > 0 &&
+    typeof candidate.device_id === "string" &&
+    candidate.device_id.trim().length > 0 &&
+    typeof candidate.generation === "number" &&
+    Number.isInteger(candidate.generation) &&
+    candidate.generation > 0
+  );
+}
+
+export function identityBindingsEqual(a: IdentityBinding, b: IdentityBinding): boolean {
+  return (
+    a.instance_id === b.instance_id &&
+    a.agent_id === b.agent_id &&
+    a.device_id === b.device_id &&
+    a.generation === b.generation
+  );
+}
+
 export interface AgentSnapshot {
   raw: JSONObject;
   id: string;

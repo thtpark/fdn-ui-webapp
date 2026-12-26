@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { AlertTriangle, RefreshCw, RotateCcw, ShieldAlert, Wrench } from "lucide-react";
 import type { JSONObject, MutationKind } from "@shared/types";
 import { asArray, asNumber, asObject, asString } from "@shared/types";
-import { useApp } from "../state/AppContext";
+import { snapshotBindingKey, useApp } from "../state/AppContext";
 import { EntityTimestamp, ErrorNotice, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
 
 export const AgentDiagnosticsView: React.FC = () => {
@@ -31,14 +31,15 @@ export const AgentDiagnosticsView: React.FC = () => {
     }
   }, [diagnosticsAgentId, agents, setDiagnosticsAgentId]);
 
+  const bindingKey = snapshotBindingKey(snapshot);
   const query = { kind: "diagnostics" as const, id: diagnosticsAgentId };
   const state = getResource(query);
 
   useEffect(() => {
-    if (diagnosticsAgentId && snapshot.connected) {
-      void loadResource(query);
+    if (diagnosticsAgentId && snapshot.connected && bindingKey) {
+      void loadResource({ kind: "diagnostics", id: diagnosticsAgentId });
     }
-  }, [diagnosticsAgentId, snapshot.connected]);
+  }, [diagnosticsAgentId, snapshot.connected, bindingKey, loadResource]);
 
   const submitControl = async () => {
     if (!pendingControl || !diagnosticsAgentId || !controlReason.trim() || !controlConfirmed) return;

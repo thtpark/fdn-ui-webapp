@@ -152,7 +152,7 @@ export interface AppContextValue {
 
 const EMPTY_RESOURCE: ResourceState = { loading: false, warnings: [] };
 
-function snapshotBindingKey(snap: ConnectionSnapshot): string | null {
+export function snapshotBindingKey(snap: ConnectionSnapshot): string | null {
   if (!snap.connected || !snap.binding) return null;
   return JSON.stringify([
     snap.preview,
@@ -257,6 +257,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [resources, setResources] = useState<Record<string, ResourceState>>({});
   const [proposals, setProposals] = useState<ProposalRecord[]>([]);
   const bindingKeyRef = useRef<string | null>(null);
+  const connectionSeqRef = useRef(0);
 
   // Founder Chat
   const [chatProviders, setChatProviders] = useState<ChatProviderOption[]>([]);
@@ -321,6 +322,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   }, []);
 
+  const resetBindingScopedState = useCallback(() => {
+    setResources({});
+    setProposals([]);
+    setChats([]);
+    setSavedFilters([]);
+    setHistory([]);
+    setSelectedTaskId(undefined);
+    setSelectedRoomId(undefined);
+    setSelectedChatId(undefined);
+    setSelectedAgentId(undefined);
+    setSelectedProjectId(undefined);
+    setSelectedFileId(undefined);
+    setSelectedReference(null);
+    setUsageAgentId("");
+    setDiagnosticsAgentId("");
+  }, []);
+
   const getResource = useCallback(
     (q: ReadQuery): ResourceState => resources[queryKey(q)] ?? EMPTY_RESOURCE,
     [resources],
@@ -328,6 +346,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loadResource = useCallback(async (q: ReadQuery): Promise<ResourceState> => {
     const key = queryKey(q);
+    const keyAtStart = bindingKeyRef.current;
+    const seqAtStart = connectionSeqRef.current;
     setResources((prev) => ({
       ...prev,
       [key]: { ...(prev[key] ?? EMPTY_RESOURCE), loading: true, failure: undefined },
@@ -340,34 +360,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         value: response.data,
         warnings: response.warnings ?? [],
       };
-      setResources((prev) => ({ ...prev, [key]: next }));
+      if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
+        setResources((prev) => ({ ...prev, [key]: next }));
+      }
       return next;
     } catch (err) {
       const failure = err instanceof Error ? err.message : String(err);
       let nextState: ResourceState = { loading: false, failure, warnings: [] };
-      setResources((prev) => {
-        nextState = {
-          loading: false,
-          value: prev[key]?.value,
-          loadedAt: prev[key]?.loadedAt,
-          failure,
-          warnings: [],
-        };
-        return { ...prev, [key]: nextState };
-      });
+      if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
+        setResources((prev) => {
+          nextState = {
+            loading: false,
+            value: prev[key]?.value,
+            loadedAt: prev[key]?.loadedAt,
+            failure,
+            warnings: [],
+          };
+          return { ...prev, [key]: nextState };
+        });
+      }
       return nextState;
     }
   }, []);
 
   const refreshProposals = useCallback(async () => {
     const keyAtStart = bindingKeyRef.current;
+    const seqAtStart = connectionSeqRef.current;
     if (!keyAtStart) {
       setProposals([]);
       return;
     }
     try {
       const res = await api.listProposals();
-      if (bindingKeyRef.current === keyAtStart) {
+      if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
         setProposals(res.items);
       }
     } catch {
@@ -472,18 +497,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setConnectionError(null);
       try {
         const res = await api.connect(opts);
-        bindingKeyRef.current = snapshotBindingKey(res.snapshot);
+        const nextKey = snapshotBindingKey(res.snapshot);
+        bindingKeyRef.current = nextKey;
+        connectionSeqRef.current += 1;
+        const seqAtConnect = connectionSeqRef.current;
+        resetBindingScopedState();
         setSnapshot(res.snapshot);
-        setResources({});
-        setProposals([]);
-        setChats([]);
         setSection("tasks");
         await refreshCore();
+        if (bindingKeyRef.current !== nextKey || connectionSeqRef.current !== seqAtConnect) {
+          return;
+        }
         const [filtersRes, chatsRes, providersRes] = await Promise.all([
           api.listSavedFilters().catch(() => ({ items: [] })),
           api.listChats().catch(() => ({ items: [] })),
           api.listChatProviders().catch(() => ({ providers: [] })),
         ]);
+        if (bindingKeyRef.current !== nextKey || connectionSeqRef.current !== seqAtConnect) {
+          return;
+        }
         setSavedFilters(filtersRes.items);
         setChats(chatsRes.items);
         setChatProviders(providersRes.providers);
@@ -493,19 +525,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setConnecting(false);
       }
     },
-    [refreshCore],
+    [refreshCore, resetBindingScopedState],
   );
 
   const disconnect = useCallback(async () => {
     if (writing) return;
     const res = await api.disconnect();
     bindingKeyRef.current = null;
+    connectionSeqRef.current += 1;
+    resetBindingScopedState();
     setSnapshot(res.snapshot);
-    setResources({});
-    setProposals([]);
-    setChats([]);
     setSection("connection");
-  }, [writing]);
+  }, [writing, resetBindingScopedState]);
 
   const executeMutation = useCallback(
     async (
@@ -664,18 +695,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const { snapshot: initial } = await api.getConnection();
         if (!active) return;
-        bindingKeyRef.current = snapshotBindingKey(initial);
+        const nextKey = snapshotBindingKey(initial);
+        bindingKeyRef.current = nextKey;
+        const seqAtBoot = connectionSeqRef.current;
         setSnapshot(initial);
         const urlParams = new URLSearchParams(window.location.search);
         if (initial.connected) {
           setSection("tasks");
           await refreshCore();
+          if (
+            !active ||
+            bindingKeyRef.current !== nextKey ||
+            connectionSeqRef.current !== seqAtBoot
+          ) {
+            return;
+          }
           const [f, c, p] = await Promise.all([
             api.listSavedFilters().catch(() => ({ items: [] })),
             api.listChats().catch(() => ({ items: [] })),
             api.listChatProviders().catch(() => ({ providers: [] })),
           ]);
-          if (!active) return;
+          if (
+            !active ||
+            bindingKeyRef.current !== nextKey ||
+            connectionSeqRef.current !== seqAtBoot
+          ) {
+            return;
+          }
           setSavedFilters(f.items);
           setChats(c.items);
           setChatProviders(p.providers);
@@ -701,18 +747,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           bindingKeyRef.current = nextKey;
           setSnapshot(msg.snapshot);
           if (!msg.snapshot.connected) {
-            setProposals([]);
-            setChats([]);
-            setResources({});
-          } else if (prevKey !== nextKey) {
             if (prevKey !== null) {
-              setProposals([]);
-              setChats([]);
-              setResources({});
+              connectionSeqRef.current += 1;
             }
-            void refreshProposals();
+            resetBindingScopedState();
+          } else if (prevKey !== nextKey) {
+            connectionSeqRef.current += 1;
+            const seqAtSwitch = connectionSeqRef.current;
+            resetBindingScopedState();
+            void (async () => {
+              await refreshCore();
+              if (
+                bindingKeyRef.current !== nextKey ||
+                connectionSeqRef.current !== seqAtSwitch
+              ) {
+                return;
+              }
+              const [filtersRes, chatsRes, providersRes] = await Promise.all([
+                api.listSavedFilters().catch(() => ({ items: [] })),
+                api.listChats().catch(() => ({ items: [] })),
+                api.listChatProviders().catch(() => ({ providers: [] })),
+              ]);
+              if (
+                bindingKeyRef.current !== nextKey ||
+                connectionSeqRef.current !== seqAtSwitch
+              ) {
+                return;
+              }
+              setSavedFilters(filtersRes.items);
+              setChats(chatsRes.items);
+              setChatProviders(providersRes.providers);
+            })();
           }
         } else if (msg.type === "observation") {
+          if (!bindingKeyRef.current) return;
           if (msg.event.type === "snapshot") {
             const { queryKey: qk, response } = msg.event;
             setResources((prev) => ({
@@ -728,6 +796,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } else if (msg.type === "proposals_updated") {
           void refreshProposals();
         } else if (msg.type === "chat_update") {
+          if (!bindingKeyRef.current) return;
           setChats((prev) => [
             msg.conversation,
             ...prev.filter((c) => c.id !== msg.conversation.id),
@@ -744,6 +813,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       },
       () => {
+        if (!bindingKeyRef.current) return;
         // Re-sync live observer subscriptions and visible room state after a WS reconnect
         void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
         const roomId = currentRouteRef.current.roomId;
@@ -754,7 +824,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       },
     );
-  }, [navigate, loadResource, refreshProposals]);
+  }, [navigate, loadResource, refreshCore, refreshProposals, resetBindingScopedState]);
 
   // Re-sync subscriptions and visible data when returning to the browser tab
   useEffect(() => {

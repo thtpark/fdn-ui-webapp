@@ -13,7 +13,7 @@ import {
 import type { ChatProviderId } from "@shared/types";
 import { asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import type { WorkspaceSection } from "@shared/navigation";
-import { useApp } from "../state/AppContext";
+import { snapshotBindingKey, useApp } from "../state/AppContext";
 import { EntityTimestamp, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
 import { AgentDiagnosticsView } from "./AgentDiagnosticsView";
@@ -35,6 +35,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
   } = useApp();
 
   const [selectedGuideId, setSelectedGuideId] = useState("");
+  const bindingKey = snapshotBindingKey(snapshot);
 
   const guidesList = extractItems(getResource({ kind: "guides" }).value);
   const resolvedGuideId =
@@ -51,26 +52,36 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
 
   useEffect(() => {
     if (section === "activity") {
-      void loadResource({ kind: "events" });
-      void loadResource({ kind: "mentions" });
+      if (snapshot.connected) {
+        void loadResource({ kind: "events" });
+        void loadResource({ kind: "mentions" });
+      }
     } else if (section === "workspaces") {
-      void loadResource({ kind: "workspaces" });
-      void loadResource({ kind: "inventory" });
+      if (snapshot.connected) {
+        void loadResource({ kind: "workspaces" });
+        void loadResource({ kind: "inventory" });
+      }
     } else if (section === "providers") {
-      void loadResource({ kind: "preferences" });
-      void refreshChatProviders();
+      if (snapshot.connected) {
+        void loadResource({ kind: "preferences" });
+        void refreshChatProviders();
+      }
     } else if (section === "devices") {
-      void loadResource({ kind: "devices" });
+      if (snapshot.connected) {
+        void loadResource({ kind: "devices" });
+      }
     } else if (section === "diagnostics") {
       void loadResource({ kind: "doctor" });
-      void loadResource({ kind: "work" });
-      void loadResource({ kind: "configuration" });
-      void loadResource({ kind: "retention" });
-      void refreshProposals();
+      if (snapshot.connected) {
+        void loadResource({ kind: "work" });
+        void loadResource({ kind: "configuration" });
+        void loadResource({ kind: "retention" });
+        void refreshProposals();
+      }
     } else if (section === "help") {
       void loadResource({ kind: "guides" });
     }
-  }, [section]);
+  }, [section, snapshot.connected, bindingKey, loadResource, refreshProposals, refreshChatProviders]);
 
   useEffect(() => {
     if (section === "help" && resolvedGuideId) {
@@ -276,7 +287,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
             </button>
           </div>
 
-          {snapshot.connected && <AgentDiagnosticsView />}
+          {snapshot.connected && <AgentDiagnosticsView key={bindingKey ?? "connected"} />}
 
           {/* Retained Private Proposals & Exact Reconciliation */}
           <div className="card">

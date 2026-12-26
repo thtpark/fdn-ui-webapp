@@ -13,6 +13,7 @@ import {
 import type { ChatProviderId } from "@shared/types";
 import { asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import type { WorkspaceSection } from "@shared/navigation";
+import { checkWritePolicy } from "@shared/writePolicy";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
@@ -26,6 +27,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
     refreshProposals,
     executeMutation,
     manualAvailable,
+    writing,
     openEditor,
     chatProviders,
     refreshChatProviders,
@@ -308,7 +310,11 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={!manualAvailable}
+                            disabled={
+                              writing ||
+                              !snapshot.connected ||
+                              !checkWritePolicy(snapshot.actor, prop.mutation).allowed
+                            }
                             onClick={() =>
                               void executeMutation(prop.mutation, { operationId: prop.id })
                             }

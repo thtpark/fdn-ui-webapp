@@ -1432,20 +1432,19 @@ function encodeUtf8Base64(text: string): string {
               resolved_at: now - 7200,
             },
           ],
-          operations: Object.values(this.operations).filter((o) => o.agent_id === aid),
           preview: true,
         });
       }
       case "operation": {
         const op = q.id ? this.operations[q.id] : undefined;
-        return ok(
-          op ?? {
-            id: q.id ?? "op_unknown",
-            state: "completed",
-            result_code: "ok",
-            summary: "Preview operation record.",
-          },
-        );
+        if (!op) {
+          throw {
+            code: "not-found",
+            message: `Agent operation '${q.id ?? ""}' not found.`,
+            retryable: false,
+          };
+        }
+        return ok({ ...op, server_observed_at: now });
       }
       case "retention":
         return ok({ message_retention_days: 365, attachment_quota_bytes: 50 * 1024 * 1024 * 1024, used_bytes: 32050 });
@@ -2023,20 +2022,52 @@ function encodeUtf8Base64(text: string): string {
       case "sessionRepair":
       case "runtimeReset":
       case "nativeRestart":
-      case "localModelInit":
-      case "signInRequest": {
-        const opId = `op_preview_${this.seq++}`;
+      case "localModelInit": {
+        const opKindMap: Record<string, string> = {
+          diagnosticRefresh: "diagnostics",
+          sessionRepair: "session-recovery",
+          runtimeReset: "runtime-reset",
+          nativeRestart: "native-restart",
+          localModelInit: "local-model-init",
+        };
+        const opId = `agent_operation_preview_${this.seq++}`;
         const op: JSONObject = {
+          version: 1,
           id: opId,
-          agent_id: mutation.target ?? PREVIEW_IDS.atlas,
-          kind: mutation.kind,
+          revision: 1,
+          kind: opKindMap[mutation.kind] ?? mutation.kind,
+          requester_id: PREVIEW_IDS.mira,
+          target_id: mutation.target ?? PREVIEW_IDS.atlas,
+          requester_generation: 1,
+          target_generation: 1,
           state: "queued",
-          reason: asString(body.reason) || "Founder requested operation",
+          reason:
+            asString(body.reason) ||
+            (mutation.kind === "diagnosticRefresh"
+              ? "Founder requested fresh diagnostics"
+              : "Founder requested operation"),
           created_at: now,
+          expires_at: now + 900,
+          server_observed_at: now,
           preview: true,
         };
         this.operations[opId] = op;
         result = op;
+        break;
+      }
+      case "signInRequest": {
+        const msgId = `message_preview_signin_${this.seq++}`;
+        result = {
+          id: msgId,
+          sender_id: PREVIEW_IDS.mira,
+          recipient_id: mutation.target ?? PREVIEW_IDS.atlas,
+          kind: "authentication-refresh",
+          state: "pending",
+          reason: asString(body.reason) || "Founder requested fresh sign-in",
+          created_at: now,
+          expires_at: now + 900,
+          preview: true,
+        };
         break;
       }
       case "workspaceBind": {

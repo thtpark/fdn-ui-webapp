@@ -12,12 +12,19 @@ import type {
   JSONValue,
   Mutation,
   ProposalRecord,
+  ProposalState,
   ProtectedTerminalRequest,
   ReadQuery,
   ResourceState,
 } from "@shared/types";
 import { asNumber, asString, extractItems } from "@shared/types";
 import { queryKey } from "@shared/commands";
+import {
+  collectTargetOperations,
+  findAcceptedProposalById,
+  findProposalByIdForMutation,
+  isAgentOperationTerminal,
+} from "@shared/agentOperations";
 import {
   DEFAULT_TASK_FILTERS,
   type SavedTaskFilter,
@@ -27,7 +34,7 @@ import {
 } from "@shared/navigation";
 import { parseEntityId, type EntityReference } from "@shared/entityReference";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
-import { api, connectEventSocket } from "../api/client";
+import { api, ApiError, connectEventSocket } from "../api/client";
 
 declare global {
   interface Window {
@@ -101,11 +108,23 @@ export interface AppContextValue {
   refreshCore: () => Promise<void>;
   executeMutation: (
     mutation: Mutation,
-    opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-  ) => Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }>;
+    opts?: {
+      operationId?: string;
+      draftKey?: string;
+      refreshQueries?: ReadQuery[];
+      suppressGlobalNotice?: boolean;
+    },
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    errorCode?: string;
+    proposalState?: ProposalState;
+    operationId?: string;
+    result?: JSONValue;
+  }>;
   acknowledgeRoomRead: (roomId: string, upToMessageId?: string) => Promise<void>;
   proposals: ProposalRecord[];
-  refreshProposals: () => Promise<void>;
+  refreshProposals: () => Promise<ProposalRecord[] | null>;
 
   // Convenience caches
   agents: JSONObject[];
@@ -315,12 +334,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
-  const refreshProposals = useCallback(async () => {
+  const refreshProposals = useCallback(async (): Promise<ProposalRecord[] | null> => {
     try {
       const res = await api.listProposals();
       setProposals(res.items);
+      return res.items;
     } catch {
-      // Ignore
+      return null;
     }
   }, []);
 
@@ -332,6 +352,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // Ignore
     }
   }, []);
+
+  const activeDiagnosticsOpIdsKey = useMemo(() => {
+    if (section !== "diagnostics" || !diagnosticsAgentId) return "";
+    const ops = collectTargetOperations({
+      targetId: diagnosticsAgentId,
+      proposals,
+      getLookupValue: (id) => resources[queryKey({ kind: "operation", id })]?.value,
+    });
+    return ops
+      .filter((op) => !isAgentOperationTerminal(op.state))
+      .slice(0, 5)
+      .map((op) => op.id)
+      .join(",");
+  }, [section, diagnosticsAgentId, proposals, resources]);
 
   const activeSubscriptions = useMemo<ReadQuery[]>(() => {
     const list: ReadQuery[] = [
@@ -365,8 +399,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (selectedFileId) {
       list.push({ kind: "file", id: selectedFileId });
     }
+    if (section === "diagnostics" && diagnosticsAgentId) {
+      list.push({ kind: "diagnostics", id: diagnosticsAgentId });
+      if (activeDiagnosticsOpIdsKey) {
+        for (const id of activeDiagnosticsOpIdsKey.split(",")) {
+          if (id) list.push({ kind: "operation", id });
+        }
+      }
+    }
     return list;
-  }, [selectedRoomId, selectedTaskId, selectedAgentId, selectedProjectId, selectedFileId]);
+  }, [
+    selectedRoomId,
+    selectedTaskId,
+    selectedAgentId,
+    selectedProjectId,
+    selectedFileId,
+    section,
+    diagnosticsAgentId,
+    activeDiagnosticsOpIdsKey,
+  ]);
 
   const activeSubscriptionsRef = useRef<ReadQuery[]>(activeSubscriptions);
   activeSubscriptionsRef.current = activeSubscriptions;
@@ -455,8 +506,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const executeMutation = useCallback(
     async (
       mutation: Mutation,
-      opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-    ): Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }> => {
+      opts?: {
+        operationId?: string;
+        draftKey?: string;
+        refreshQueries?: ReadQuery[];
+        suppressGlobalNotice?: boolean;
+      },
+    ): Promise<{
+      ok: boolean;
+      error?: string;
+      errorCode?: string;
+      proposalState?: ProposalState;
+      operationId?: string;
+      result?: JSONValue;
+    }> => {
       setWriting(true);
       try {
         const res = await api.mutate({
@@ -464,6 +527,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           operationId: opts?.operationId,
           draftKey: opts?.draftKey,
         });
+        setNotice(null);
         setSnapshot(res.snapshot);
         await refreshProposals();
         if (opts?.refreshQueries) {
@@ -475,12 +539,55 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           loadResource({ kind: "tasks", limit: 200 }),
           loadResource({ kind: "taskSummary" }),
         ]);
-        return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
+        return {
+          ok: true,
+          proposalState: res.proposal.state,
+          operationId: res.proposal.id,
+          result: res.proposal.result,
+        };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setNotice(msg);
-        await refreshProposals();
-        return { ok: false, error: msg };
+        const apiErr = err instanceof ApiError ? err : null;
+        if (apiErr?.snapshot) {
+          setSnapshot(apiErr.snapshot);
+        }
+        const refreshedProposals = await refreshProposals();
+        const reconciled =
+          opts?.operationId && refreshedProposals
+            ? findAcceptedProposalById(refreshedProposals, opts.operationId, mutation)
+            : undefined;
+        if (reconciled) {
+          setNotice(null);
+          if (opts?.refreshQueries) {
+            await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
+          }
+          await Promise.all([
+            loadResource({ kind: "agents" }),
+            loadResource({ kind: "rooms" }),
+            loadResource({ kind: "tasks", limit: 200 }),
+            loadResource({ kind: "taskSummary" }),
+          ]);
+          return {
+            ok: true,
+            proposalState: reconciled.state,
+            operationId: reconciled.id,
+            result: reconciled.result,
+          };
+        }
+        if (!opts?.suppressGlobalNotice) {
+          setNotice(msg);
+        }
+        const matchedAfterFail =
+          opts?.operationId && refreshedProposals
+            ? findProposalByIdForMutation(refreshedProposals, opts.operationId, mutation)
+            : undefined;
+        return {
+          ok: false,
+          error: apiErr?.message ?? matchedAfterFail?.failure?.message ?? msg,
+          errorCode: apiErr?.code ?? matchedAfterFail?.failure?.code,
+          proposalState: apiErr?.proposal?.state ?? matchedAfterFail?.state,
+          operationId: apiErr?.proposal?.id ?? matchedAfterFail?.id ?? opts?.operationId,
+        };
       } finally {
         setWriting(false);
       }

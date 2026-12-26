@@ -26,8 +26,10 @@ import {
   type WorkspaceSection,
 } from "@shared/navigation";
 import { parseEntityId, type EntityReference } from "@shared/entityReference";
+import { buildActorScopeKey } from "@shared/imagePreview";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
 import { api, connectEventSocket } from "../api/client";
+import { SharedImagePreviewManager } from "./sharedImagePreview";
 
 declare global {
   interface Window {
@@ -118,6 +120,7 @@ export interface AppContextValue {
   isFounder: boolean;
   resolveEntityLabel: (id: string) => string;
   resolveAgentByName: (name: string) => EntityReference | null;
+  sharedImagePreviews: SharedImagePreviewManager;
 
   // Founder AI Chat
   chatProviders: ChatProviderOption[];
@@ -166,6 +169,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [writing, setWriting] = useState(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const sharedImagePreviewsRef = useRef<SharedImagePreviewManager | null>(null);
+  if (!sharedImagePreviewsRef.current) {
+    sharedImagePreviewsRef.current = new SharedImagePreviewManager();
+  }
+  const sharedImagePreviews = sharedImagePreviewsRef.current;
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const connectingRef = useRef(connecting);
+  connectingRef.current = connecting;
+  const actorScopeKey = buildActorScopeKey(snapshot);
+  const actorScopeRef = useRef(actorScopeKey);
+
+  useEffect(() => {
+    actorScopeRef.current = actorScopeKey;
+    sharedImagePreviews.resetForScope(actorScopeKey);
+  }, [actorScopeKey, sharedImagePreviews]);
+
+  useEffect(() => {
+    return () => {
+      sharedImagePreviews.clearAll();
+    };
+  }, [sharedImagePreviews]);
 
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     try {
@@ -372,6 +398,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   activeSubscriptionsRef.current = activeSubscriptions;
 
   const refreshCore = useCallback(async () => {
+    sharedImagePreviews.revalidateAll(snapshotRef.current);
     const coreQueries: ReadQuery[] = [
       { kind: "agents" },
       { kind: "projects" },
@@ -387,7 +414,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await Promise.all(coreQueries.map((q) => loadResource(q)));
     void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
     await refreshProposals();
-  }, [loadResource, refreshProposals]);
+  }, [loadResource, refreshProposals, sharedImagePreviews]);
 
   // Keep CLI observer subscriptions synced with the active workspace & selection
   useEffect(() => {
@@ -418,9 +445,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const connect = useCallback(
     async (opts: { preview?: boolean; settings?: ConnectionSettings }) => {
       setConnecting(true);
+      connectingRef.current = true;
       setConnectionError(null);
+      actorScopeRef.current = "disconnected";
+      sharedImagePreviews.resetForScope("disconnected");
       try {
         const res = await api.connect(opts);
+        const nextScope = buildActorScopeKey(res.snapshot);
+        actorScopeRef.current = nextScope;
+        sharedImagePreviews.resetForScope(nextScope);
+        snapshotRef.current = res.snapshot;
         setSnapshot(res.snapshot);
         setResources({});
         setSection("tasks");
@@ -436,21 +470,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } catch (err) {
         setConnectionError(err instanceof Error ? err.message : String(err));
       } finally {
+        connectingRef.current = false;
         setConnecting(false);
       }
     },
-    [refreshCore],
+    [refreshCore, sharedImagePreviews],
   );
 
   const disconnect = useCallback(async () => {
     if (writing) return;
+    actorScopeRef.current = "disconnected";
+    sharedImagePreviews.resetForScope("disconnected");
     const res = await api.disconnect();
+    snapshotRef.current = res.snapshot;
     setSnapshot(res.snapshot);
     setResources({});
     setProposals([]);
     setChats([]);
     setSection("connection");
-  }, [writing]);
+  }, [writing, sharedImagePreviews]);
 
   const executeMutation = useCallback(
     async (
@@ -590,6 +628,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const { snapshot: initial } = await api.getConnection();
         if (!active) return;
+        const initialScope = buildActorScopeKey(initial);
+        actorScopeRef.current = initialScope;
+        sharedImagePreviews.resetForScope(initialScope);
+        snapshotRef.current = initial;
         setSnapshot(initial);
         const urlParams = new URLSearchParams(window.location.search);
         if (initial.connected) {
@@ -621,7 +663,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return connectEventSocket(
       (msg) => {
         if (msg.type === "connection_snapshot") {
+          const nextScope = buildActorScopeKey(msg.snapshot);
+          const scopeChanged = nextScope !== actorScopeRef.current;
+          if (scopeChanged) {
+            actorScopeRef.current = nextScope;
+            sharedImagePreviews.resetForScope(nextScope);
+          }
+          snapshotRef.current = msg.snapshot;
           setSnapshot(msg.snapshot);
+          if (scopeChanged && !connectingRef.current) {
+            setResources({});
+            if (msg.snapshot.connected) {
+              void refreshCore();
+            }
+          }
         } else if (msg.type === "observation") {
           if (msg.event.type === "snapshot") {
             const { queryKey: qk, response } = msg.event;
@@ -662,7 +717,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       },
     );
-  }, [navigate, loadResource]);
+  }, [navigate, loadResource, refreshCore, sharedImagePreviews]);
 
   // Re-sync subscriptions and visible data when returning to the browser tab
   useEffect(() => {
@@ -762,10 +817,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     () => extractItems(getResource({ kind: "tasks", limit: 200 }).value),
     [getResource],
   );
+  const filesResource = getResource({ kind: "files" });
   const files = useMemo(
-    () => extractItems(getResource({ kind: "files" }).value),
-    [getResource],
+    () => extractItems(filesResource.value),
+    [filesResource.value],
   );
+
+  useEffect(() => {
+    sharedImagePreviews.syncFilesSnapshot(snapshot, files, filesResource.loadedAt);
+  }, [snapshot, files, filesResource.loadedAt, sharedImagePreviews]);
   const publications = useMemo(
     () => extractItems(getResource({ kind: "publications" }).value),
     [getResource],
@@ -862,6 +922,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     isFounder,
     resolveEntityLabel,
     resolveAgentByName,
+    sharedImagePreviews,
     chatProviders,
     refreshChatProviders,
     chats,

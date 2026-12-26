@@ -22,6 +22,7 @@ import {
   type DiscussionParentContext,
 } from "@shared/discussion";
 import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
+import { extractAttachmentIds } from "@shared/imagePreview";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, formatRelative, JSONInspector, StateBadge } from "../components/Common";
 import { EntityLinkButton } from "../components/EntityLink";
@@ -457,12 +458,18 @@ export const TaskWorkspace: React.FC = () => {
 
               <div className="card">
                 <div className="card-title">Description</div>
-                <MarkdownContent text={asString(selectedTask.description) || "No description supplied."} />
+                <MarkdownContent
+                  text={asString(selectedTask.description) || "No description supplied."}
+                  attachments={extractAttachmentIds(selectedTask.attachments)}
+                />
               </div>
 
               <div className="card">
                 <div className="card-title">Acceptance criteria</div>
-                <MarkdownContent text={asString(selectedTask.acceptance_criteria) || "Not supplied."} />
+                <MarkdownContent
+                  text={asString(selectedTask.acceptance_criteria) || "Not supplied."}
+                  attachments={extractAttachmentIds(selectedTask.attachments)}
+                />
               </div>
 
               {pinnedPubs.length > 0 && (
@@ -724,7 +731,7 @@ export const TaskWorkspace: React.FC = () => {
                         <div style={{ marginTop: 6 }}>
                           <MarkdownContent
                             text={asString(item.data.body) ?? ""}
-                            attachments={(asArray(item.data.attachments) ?? []).map((a) => asString(a) ?? "")}
+                            attachments={extractAttachmentIds(item.data.attachments)}
                           />
                         </div>
                       </div>

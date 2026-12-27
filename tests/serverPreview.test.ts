@@ -178,6 +178,56 @@ describe("PreviewCLI & Localhost REST API", () => {
       const matches = latestEv.response.data.items.filter((i) => i.id === commentId);
       expect(matches).toHaveLength(1);
       expect(matches[0].body).toBe("Server preview live comment EDITED");
+
+      // Editing a comment on page 2 (loaded via Load more cursor) updates page 2 and emits a page-1 snapshot trigger
+      const page1 = await post<{
+        ok: boolean;
+        response: { data: { next_cursor: string; items: Array<{ id: string }> } };
+      }>("/api/query", discussionQ);
+      expect(page1.status).toBe(200);
+      expect(page1.data.response.data.next_cursor).toBeTruthy();
+
+      const page2Before = await post<{
+        ok: boolean;
+        response: { data: { items: Array<{ id: string; kind: string; revision: number; body: string }> } };
+      }>("/api/query", taskDiscussionQuery(PREVIEW_IDS.taskOnboarding, page1.data.response.data.next_cursor));
+      expect(page2Before.status).toBe(200);
+      const page2Comment = page2Before.data.response.data.items.find((i) => i.kind === "comment");
+      expect(page2Comment).toBeDefined();
+
+      const snapshotCountBeforePage2Edit = frames.length;
+      const page2Edited = await post<{
+        ok: boolean;
+        response: { data: { id: string; revision: number; body: string } };
+      }>("/api/mutate", {
+        mutation: {
+          kind: "commentEdit",
+          target: page2Comment!.id,
+          revision: page2Comment!.revision,
+          body: { body: "Page 2 comment edited cleanly" },
+        },
+        operationId: "ui_page2_comment_edit_01",
+      });
+      expect(page2Edited.status).toBe(200);
+      expect(page2Edited.data.response.data.revision).toBe(page2Comment!.revision + 1);
+
+      await new Promise((r) => setTimeout(r, 50));
+      const newPage1Snapshots = frames.slice(snapshotCountBeforePage2Edit).filter((f) => {
+        if (f.type !== "observation") return false;
+        const ev = f.event as Record<string, unknown> | undefined;
+        return ev?.type === "snapshot" && ev.queryKey === expectedKey;
+      });
+      expect(newPage1Snapshots.length).toBeGreaterThanOrEqual(1);
+
+      const page2After = await post<{
+        ok: boolean;
+        response: { data: { items: Array<{ id: string; revision: number; body: string }> } };
+      }>("/api/query", taskDiscussionQuery(PREVIEW_IDS.taskOnboarding, page1.data.response.data.next_cursor));
+      const updatedPage2Entry = page2After.data.response.data.items.find(
+        (i) => i.id === page2Comment!.id,
+      );
+      expect(updatedPage2Entry?.body).toBe("Page 2 comment edited cleanly");
+      expect(updatedPage2Entry?.revision).toBe(page2Comment!.revision + 1);
     } finally {
       ws.close();
     }

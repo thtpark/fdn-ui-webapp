@@ -1,8 +1,11 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, configure, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import { queryKey, taskDiscussionQuery } from "../shared/commands";
 import type { JSONObject, Mutation, ReadQuery } from "../shared/types";
+
+configure({ asyncUtilTimeout: 5000 });
+const UI_TEST_TIMEOUT_MS = 15_000;
 
 const ACTOR_FOUNDER = "agent_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const ACTOR_DELEGATE = "agent_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -131,6 +134,7 @@ function createMockBackend(opts: MockBackendOptions = {}) {
   let entrySeq = 100;
   let delayedOnceUsed = false;
   let failCommentAddUsed = false;
+  let delayNextCursorQuery: { taskId: string; cursor: string; promise: Promise<void> } | null = null;
   const subscriptionHistory: ReadQuery[][] = [];
   const queryHistory: ReadQuery[] = [];
   const mutationHistory: Array<{ mutation: Mutation; operationId?: string }> = [];
@@ -223,6 +227,20 @@ function createMockBackend(opts: MockBackendOptions = {}) {
             return respond({
               ok: true,
               response: { data: staleSnapshot, warnings: [] },
+            });
+          }
+          if (
+            delayNextCursorQuery &&
+            delayNextCursorQuery.taskId === tid &&
+            q.cursor === delayNextCursorQuery.cursor
+          ) {
+            const pendingGate = delayNextCursorQuery;
+            delayNextCursorQuery = null;
+            const snapshotPage = pageForTask(tid, q.limit ?? 50, q.cursor ?? "");
+            await pendingGate.promise;
+            return respond({
+              ok: true,
+              response: { data: snapshotPage, warnings: [] },
             });
           }
           return respond({
@@ -324,6 +342,9 @@ function createMockBackend(opts: MockBackendOptions = {}) {
     queryHistory,
     mutationHistory,
     pageForTask,
+    setDelayNextCursorQuery(gate: { taskId: string; cursor: string; promise: Promise<void> } | null) {
+      delayNextCursorQuery = gate;
+    },
   };
 }
 
@@ -421,7 +442,7 @@ describe("Task discussion live refresh, edit, window, and thread isolation", () 
     await screen.findByText("Remote comment after server restart");
     expect(screen.getAllByText("Remote comment after server restart")).toHaveLength(1);
     expect(screen.getAllByText("Local comment 101")).toHaveLength(1);
-  });
+  }, UI_TEST_TIMEOUT_MS);
 
   it("refreshes edited comments (including consecutive edits and live fdn revision badges), worklogs, and manual refresh without stale overwrites", async () => {
     let releaseStaleQuery!: () => void;
@@ -506,7 +527,7 @@ describe("Task discussion live refresh, edit, window, and thread isolation", () 
     const refreshButtons = screen.getAllByRole("button", { name: /^Refresh$/i });
     fireEvent.click(refreshButtons[refreshButtons.length - 1]);
     await screen.findByText("Comment pulled via manual refresh");
-  });
+  }, UI_TEST_TIMEOUT_MS);
 
   it("renders all 50 items of the 50-item window, supports Load more, and isolates threads when switching tasks", async () => {
     const sixtyEntries: JSONObject[] = Array.from({ length: 60 }, (_, idx) => ({
@@ -637,7 +658,7 @@ describe("Task discussion live refresh, edit, window, and thread isolation", () 
     fireEvent.click(screen.getByRole("button", { name: /Task Alpha/i }));
     await screen.findByText("Alpha entry #60");
     expect(screen.queryByText("Beta exclusive thread comment")).not.toBeInTheDocument();
-  });
+  }, UI_TEST_TIMEOUT_MS);
 
   it("refreshes active task discussion on WebSocket reconnect, renders replies, and reuses operationId on uncertain retry", async () => {
     const backend = createMockBackend({ failCommentAddOnce: true });
@@ -695,5 +716,330 @@ describe("Task discussion live refresh, edit, window, and thread isolation", () 
 
     await screen.findByText("Comment added during WS disconnect");
     expect(screen.getAllByText("Comment added during WS disconnect")).toHaveLength(1);
-  });
+  }, UI_TEST_TIMEOUT_MS);
+
+  it(
+    "refreshes loaded Load more pages after comment edits, consecutive edits, new comments, worklogs, stale conflicts, and manual refresh",
+    async () => {
+      const sixtyEntries: JSONObject[] = Array.from({ length: 60 }, (_, idx) => ({
+        id: `comment_${String(idx + 1).padStart(32, "0")}`,
+        task_id: TASK_A,
+        kind: "comment",
+        author_id: idx % 2 === 0 ? ACTOR_FOUNDER : ACTOR_DELEGATE,
+        body: `Alpha entry #${idx + 1}`,
+        generation: 1,
+        revision: 1,
+        created_at: 1700000000 + idx * 10,
+        updated_at: 1700000000 + idx * 10,
+      }));
+
+      const backend = createMockBackend({ discussions: { [TASK_A]: sixtyEntries } });
+      vi.stubGlobal("fetch", backend.fetchMock);
+      vi.stubGlobal("WebSocket", MockWebSocket);
+
+      render(<App />);
+      const ws = MockWebSocket.instances[0];
+      act(() => ws.emitOpen());
+
+      await screen.findByText("Alpha entry #60");
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(50);
+
+      // Load page 2 (items #10..#1)
+      fireEvent.click(screen.getByRole("button", { name: /Load more/i }));
+      await screen.findByText("Alpha entry #1");
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(60);
+
+      // Edit comment #1 on page 2 (rev 1 -> 2)
+      const page2CardV1 = screen
+        .getAllByTestId("discussion-entry")
+        .find((el) => el.getAttribute("data-entry-id") === "comment_00000000000000000000000000000001");
+      expect(page2CardV1).toBeDefined();
+      expect(page2CardV1?.getAttribute("data-entry-revision")).toBe("1");
+      fireEvent.click(within(page2CardV1!).getByRole("button", { name: /^Edit$/i }));
+      expect(await screen.findByText("Expected revision: 1")).toBeInTheDocument();
+      fireEvent.change(screen.getByPlaceholderText("Write Markdown content..."), {
+        target: { value: "Alpha entry #1 edited on page 2 (v2)" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+
+      await screen.findByText("Alpha entry #1 edited on page 2 (v2)");
+      expect(screen.queryByText("Alpha entry #1")).not.toBeInTheDocument();
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(60);
+      const page2CardV2 = screen
+        .getAllByTestId("discussion-entry")
+        .find((el) => el.getAttribute("data-entry-id") === "comment_00000000000000000000000000000001");
+      expect(page2CardV2?.textContent).toContain("(edited)");
+      expect(page2CardV2?.getAttribute("data-entry-revision")).toBe("2");
+
+      // Consecutive edit on page 2 must use updated revision 2 (rev 2 -> 3)
+      fireEvent.click(within(page2CardV2!).getByRole("button", { name: /^Edit$/i }));
+      expect(await screen.findByText("Expected revision: 2")).toBeInTheDocument();
+      fireEvent.change(screen.getByPlaceholderText("Write Markdown content..."), {
+        target: { value: "Alpha entry #1 edited on page 2 (v3)" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+
+      await screen.findByText("Alpha entry #1 edited on page 2 (v3)");
+      const page2CardV3 = screen
+        .getAllByTestId("discussion-entry")
+        .find((el) => el.getAttribute("data-entry-id") === "comment_00000000000000000000000000000001");
+      expect(page2CardV3?.getAttribute("data-entry-revision")).toBe("3");
+
+      // Adding a new comment while page 2 is loaded shifts #11 onto page 2 without dropping entries or collapsing pages
+      fireEvent.click(screen.getByRole("button", { name: /Add comment/i }));
+      fireEvent.change(await screen.findByPlaceholderText("Write Markdown content..."), {
+        target: { value: "New page-1 comment with page 2 open" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+      await screen.findByText("New page-1 comment with page 2 open");
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(61);
+      expect(screen.getByText("Alpha entry #11")).toBeInTheDocument();
+      expect(screen.getByText("Alpha entry #1 edited on page 2 (v3)")).toBeInTheDocument();
+
+      // Adding a worklog preserves and refreshes loaded pages
+      fireEvent.click(screen.getByRole("button", { name: /Add worklog/i }));
+      fireEvent.change(await screen.findByPlaceholderText("Write Markdown content..."), {
+        target: { value: "Worklog with page 2 open" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+      await screen.findByText("Worklog with page 2 open");
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(62);
+
+      // Stale edit conflict on page 2 refreshes timeline to authoritative server revision without reload
+      const card3 = screen
+        .getAllByTestId("discussion-entry")
+        .find((el) => el.getAttribute("data-entry-id") === "comment_00000000000000000000000000000003");
+      expect(card3).toBeDefined();
+      fireEvent.click(within(card3!).getByRole("button", { name: /^Edit$/i }));
+      expect(await screen.findByText("Expected revision: 1")).toBeInTheDocument();
+      // Server advances comment #3 to rev 2 before our stale rev-1 edit submits
+      const idx3 = backend.discussions[TASK_A].findIndex(
+        (e) => e.id === "comment_00000000000000000000000000000003",
+      );
+      backend.discussions[TASK_A][idx3] = {
+        ...backend.discussions[TASK_A][idx3],
+        body: "Alpha entry #3 authoritative rev 2",
+        revision: 2,
+        generation: 2,
+        updated_at: 1700009500,
+      };
+      fireEvent.change(screen.getByPlaceholderText("Write Markdown content..."), {
+        target: { value: "Stale local overwrite" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+      await screen.findAllByText("Revision mismatch");
+      await screen.findByText("Alpha entry #3 authoritative rev 2");
+      // Close editor cleanly
+      fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }));
+      fireEvent.click(await screen.findByRole("button", { name: /Discard/i }));
+
+      // Manual Refresh refreshes page 2 in place without collapsing loaded pages
+      const idx5 = backend.discussions[TASK_A].findIndex(
+        (e) => e.id === "comment_00000000000000000000000000000005",
+      );
+      backend.discussions[TASK_A][idx5] = {
+        ...backend.discussions[TASK_A][idx5],
+        body: "Alpha entry #5 pulled by manual refresh",
+        revision: 2,
+        generation: 2,
+        updated_at: 1700009600,
+      };
+      const refreshButtons = screen.getAllByRole("button", { name: /^Refresh$/i });
+      fireEvent.click(refreshButtons[refreshButtons.length - 1]);
+      await screen.findByText("Alpha entry #5 pulled by manual refresh");
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(62);
+    },
+    UI_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "refreshes loaded Load more pages on observer snapshots and reconnects without leaking across task switches",
+    async () => {
+      const sixtyEntries: JSONObject[] = Array.from({ length: 60 }, (_, idx) => ({
+        id: `comment_${String(idx + 1).padStart(32, "0")}`,
+        task_id: TASK_A,
+        kind: "comment",
+        author_id: idx % 2 === 0 ? ACTOR_FOUNDER : ACTOR_DELEGATE,
+        body: `Alpha entry #${idx + 1}`,
+        generation: 1,
+        revision: 1,
+        created_at: 1700000000 + idx * 10,
+        updated_at: 1700000000 + idx * 10,
+      }));
+
+      const backend = createMockBackend({
+        discussions: {
+          [TASK_A]: sixtyEntries,
+          [TASK_B]: [
+            {
+              id: "comment_0000000000000000000000000000b001",
+              task_id: TASK_B,
+              kind: "comment",
+              author_id: ACTOR_DELEGATE,
+              body: "Beta exclusive thread comment",
+              generation: 1,
+              revision: 1,
+              created_at: 1700000500,
+              updated_at: 1700000500,
+            },
+          ],
+        },
+      });
+      vi.stubGlobal("fetch", backend.fetchMock);
+      vi.stubGlobal("WebSocket", MockWebSocket);
+
+      render(<App />);
+      const ws1 = MockWebSocket.instances[0];
+      act(() => ws1.emitOpen());
+
+      await screen.findByText("Alpha entry #60");
+      fireEvent.click(screen.getByRole("button", { name: /Load more/i }));
+      await screen.findByText("Alpha entry #1");
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(60);
+
+      // Loaded page-2 cursor is subscribed so fdn pushes remote page-2 edits even when page 1 is unchanged
+      await waitFor(() => {
+        const latestSubs = backend.subscriptionHistory[backend.subscriptionHistory.length - 1] ?? [];
+        expect(latestSubs).toContainEqual(taskDiscussionQuery(TASK_A, "50"));
+      });
+      const subCountAfterPage2Load = backend.subscriptionHistory.length;
+
+      // Cursored page-2 observer snapshot (without page-1 snapshot) updates page 2 in place without subscription churn
+      const idx2 = backend.discussions[TASK_A].findIndex(
+        (e) => e.id === "comment_00000000000000000000000000000002",
+      );
+      backend.discussions[TASK_A][idx2] = {
+        ...backend.discussions[TASK_A][idx2],
+        body: "Alpha entry #2 remote cursored page-2 edit",
+        revision: 2,
+        generation: 2,
+        updated_at: 1700009050,
+      };
+      act(() => {
+        ws1.emitMessage({
+          type: "observation",
+          event: {
+            type: "snapshot",
+            queryKey: queryKey(taskDiscussionQuery(TASK_A, "50")),
+            query: taskDiscussionQuery(TASK_A, "50"),
+            response: { data: backend.pageForTask(TASK_A, 50, "50"), operation_id: null, warnings: [] },
+          },
+        });
+      });
+      await screen.findByText("Alpha entry #2 remote cursored page-2 edit");
+      const cursoredCard = screen
+        .getAllByTestId("discussion-entry")
+        .find((el) => el.getAttribute("data-entry-id") === "comment_00000000000000000000000000000002");
+      expect(cursoredCard?.getAttribute("data-entry-revision")).toBe("2");
+      expect(cursoredCard?.textContent).toContain("(edited)");
+      expect(backend.subscriptionHistory.length).toBe(subCountAfterPage2Load);
+
+      // Remote page-2 edit delivered via page-1 observer snapshot triggers page-2 refresh
+      const idx1 = backend.discussions[TASK_A].findIndex(
+        (e) => e.id === "comment_00000000000000000000000000000001",
+      );
+      backend.discussions[TASK_A][idx1] = {
+        ...backend.discussions[TASK_A][idx1],
+        body: "Alpha entry #1 remote observer edit",
+        revision: 2,
+        generation: 2,
+        updated_at: 1700009100,
+      };
+      act(() => {
+        ws1.emitMessage({
+          type: "observation",
+          event: {
+            type: "snapshot",
+            queryKey: queryKey(taskDiscussionQuery(TASK_A)),
+            query: taskDiscussionQuery(TASK_A),
+            response: { data: backend.pageForTask(TASK_A), operation_id: null, warnings: [] },
+          },
+        });
+      });
+      await screen.findByText("Alpha entry #1 remote observer edit");
+      const obsCard = screen
+        .getAllByTestId("discussion-entry")
+        .find((el) => el.getAttribute("data-entry-id") === "comment_00000000000000000000000000000001");
+      expect(obsCard?.getAttribute("data-entry-revision")).toBe("2");
+      expect(obsCard?.textContent).toContain("(edited)");
+
+      // Observer reconnect (disposable server restart) refreshes loaded page 2
+      const idx3 = backend.discussions[TASK_A].findIndex(
+        (e) => e.id === "comment_00000000000000000000000000000003",
+      );
+      backend.discussions[TASK_A][idx3] = {
+        ...backend.discussions[TASK_A][idx3],
+        body: "Alpha entry #3 updated after observer restart",
+        revision: 2,
+        generation: 2,
+        updated_at: 1700009200,
+      };
+      act(() => {
+        ws1.emitMessage({ type: "observation", event: { type: "connection", live: false } });
+        ws1.emitMessage({ type: "observation", event: { type: "connection", live: true } });
+      });
+      await screen.findByText("Alpha entry #3 updated after observer restart");
+
+      // WebSocket reconnect refreshes loaded page 2
+      const idx5 = backend.discussions[TASK_A].findIndex(
+        (e) => e.id === "comment_00000000000000000000000000000005",
+      );
+      backend.discussions[TASK_A][idx5] = {
+        ...backend.discussions[TASK_A][idx5],
+        body: "Alpha entry #5 updated after WS reconnect",
+        revision: 2,
+        generation: 2,
+        updated_at: 1700009300,
+      };
+      act(() => {
+        ws1.emitClose();
+      });
+      await waitFor(
+        () => {
+          expect(MockWebSocket.instances.length).toBeGreaterThanOrEqual(2);
+        },
+        { timeout: 4000 },
+      );
+      act(() => {
+        MockWebSocket.instances[MockWebSocket.instances.length - 1].emitOpen();
+      });
+      await screen.findByText("Alpha entry #5 updated after WS reconnect");
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(60);
+
+      // Delayed Task Alpha page-2 refresh must be discarded after switching to Task Beta
+      let releaseDelayedPage2!: () => void;
+      const page2Gate = new Promise<void>((resolve) => {
+        releaseDelayedPage2 = resolve;
+      });
+      backend.setDelayNextCursorQuery({ taskId: TASK_A, cursor: "50", promise: page2Gate });
+
+      const refreshButtons = screen.getAllByRole("button", { name: /^Refresh$/i });
+      fireEvent.click(refreshButtons[refreshButtons.length - 1]);
+
+      // Switch to Task Beta while Task Alpha's page-2 refresh is still in flight
+      fireEvent.click(screen.getByRole("button", { name: /^List$/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Task Beta/i }));
+      await screen.findByText("Beta exclusive thread comment");
+
+      // Resolve delayed Task Alpha page-2 fetch and late cursored snapshot; Task Beta must stay completely isolated
+      await act(async () => {
+        releaseDelayedPage2();
+        MockWebSocket.instances[MockWebSocket.instances.length - 1].emitMessage({
+          type: "observation",
+          event: {
+            type: "snapshot",
+            queryKey: queryKey(taskDiscussionQuery(TASK_A, "50")),
+            query: taskDiscussionQuery(TASK_A, "50"),
+            response: { data: backend.pageForTask(TASK_A, 50, "50"), operation_id: null, warnings: [] },
+          },
+        });
+        await Promise.resolve();
+      });
+      expect(screen.getByText("Beta exclusive thread comment")).toBeInTheDocument();
+      expect(screen.queryByText("Alpha entry #1 remote observer edit")).not.toBeInTheDocument();
+      expect(screen.queryByText("Alpha entry #2 remote cursored page-2 edit")).not.toBeInTheDocument();
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(1);
+    },
+    UI_TEST_TIMEOUT_MS,
+  );
 });

@@ -17,18 +17,20 @@ export function formatBytes(bytes: number | undefined | null): string {
   return `${value.toFixed(1)} ${units[i]}`;
 }
 
+const TIMESTAMP_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  timeZoneName: "short",
+});
+
 export function formatTimestamp(seconds: number | undefined | null, label = ""): string {
   if (!seconds || seconds <= 0) {
     return label ? `${label}: Time not recorded` : "Time not recorded";
   }
   const d = new Date(seconds * 1000);
-  const formatted = d.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    timeZoneName: "short",
-  });
+  const formatted = TIMESTAMP_FORMATTER.format(d);
   return label ? `${label}: ${formatted}` : formatted;
 }
 

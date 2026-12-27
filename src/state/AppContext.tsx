@@ -16,8 +16,8 @@ import type {
   ReadQuery,
   ResourceState,
 } from "@shared/types";
-import { asNumber, asString, extractItems } from "@shared/types";
-import { queryKey, taskDiscussionQuery } from "@shared/commands";
+import { asNumber, asObject, asString, extractItems } from "@shared/types";
+import { normalizeDiscussionItems, queryKey, taskDiscussionQuery } from "@shared/commands";
 import {
   DEFAULT_TASK_FILTERS,
   type SavedTaskFilter,
@@ -48,6 +48,22 @@ declare global {
       ): () => void;
     };
   }
+}
+
+export interface DiscussionExtraPage {
+  cursor: string;
+  items: JSONObject[];
+  nextCursor: string;
+}
+
+export interface DiscussionExtraState {
+  taskId: string;
+  pages: DiscussionExtraPage[];
+  items: JSONObject[];
+  nextCursor: string;
+  loadedPages: number;
+  loading: boolean;
+  error: string | null;
 }
 
 export interface AppContextValue {
@@ -98,6 +114,8 @@ export interface AppContextValue {
   disconnect: () => Promise<void>;
   getResource: (query: ReadQuery) => ResourceState;
   loadResource: (query: ReadQuery) => Promise<ResourceState>;
+  discussionExtra: DiscussionExtraState;
+  loadMoreDiscussion: (taskId: string, cursor: string) => Promise<void>;
   refreshCore: () => Promise<void>;
   executeMutation: (
     mutation: Mutation,
@@ -151,6 +169,16 @@ export interface AppContextValue {
 }
 
 const EMPTY_RESOURCE: ResourceState = { loading: false, warnings: [] };
+const MAX_SUBSCRIBED_EXTRA_DISCUSSION_PAGES = 8;
+const EMPTY_DISCUSSION_EXTRA: DiscussionExtraState = {
+  taskId: "",
+  pages: [],
+  items: [],
+  nextCursor: "",
+  loadedPages: 0,
+  loading: false,
+  error: null,
+};
 
 const AppContext = createContext<AppContextValue | null>(null);
 
@@ -196,7 +224,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Navigation state
   const [section, setSection] = useState<WorkspaceSection>("connection");
   const [history, setHistory] = useState<WorkspaceRoute[]>([]);
-  const [selectedTaskId, setSelectedTaskId] = useState<string | undefined>();
+  const [selectedTaskId, setSelectedTaskIdState] = useState<string | undefined>();
   const [selectedRoomId, setSelectedRoomId] = useState<string | undefined>();
   const [selectedChatId, setSelectedChatId] = useState<string | undefined>();
   const [selectedAgentId, setSelectedAgentId] = useState<string | undefined>();
@@ -212,9 +240,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Resources & Proposals
   const [resources, setResources] = useState<Record<string, ResourceState>>({});
+  const [discussionExtra, setDiscussionExtra] = useState<DiscussionExtraState>(EMPTY_DISCUSSION_EXTRA);
   const [proposals, setProposals] = useState<ProposalRecord[]>([]);
   const loadSeqRef = useRef<Map<string, number>>(new Map());
   const connectionEpochRef = useRef(0);
+  const discussionExtraRef = useRef<DiscussionExtraState>(EMPTY_DISCUSSION_EXTRA);
+  const discussionExtraTargetPagesRef = useRef<{ taskId: string; pages: number }>({
+    taskId: "",
+    pages: 0,
+  });
+  const discussionExtraSeqRef = useRef(0);
   const subSyncRunningRef = useRef(false);
   const subSyncDirtyRef = useRef(false);
   const observerLiveRef = useRef<boolean | null>(null);
@@ -246,8 +281,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     roomFilter,
   };
 
+  const commitDiscussionExtra = useCallback((next: DiscussionExtraState) => {
+    discussionExtraRef.current = next;
+    setDiscussionExtra(next);
+  }, []);
+
+  const resetDiscussionExtra = useCallback(
+    (taskId?: string) => {
+      discussionExtraSeqRef.current += 1;
+      const nextTaskId = taskId ?? "";
+      discussionExtraTargetPagesRef.current = { taskId: nextTaskId, pages: 0 };
+      commitDiscussionExtra({
+        ...EMPTY_DISCUSSION_EXTRA,
+        taskId: nextTaskId,
+      });
+    },
+    [commitDiscussionExtra],
+  );
+
+  const setSelectedTaskId = useCallback(
+    (nextId: string | undefined) => {
+      if (currentRouteRef.current.taskId !== nextId) {
+        currentRouteRef.current = { ...currentRouteRef.current, taskId: nextId };
+        resetDiscussionExtra(nextId);
+      }
+      setSelectedTaskIdState(nextId);
+    },
+    [resetDiscussionExtra],
+  );
+
   const navigate = useCallback((nextSection: WorkspaceSection, opts?: Partial<WorkspaceRoute>) => {
-    setHistory((prev) => [...prev.slice(-30), currentRouteRef.current]);
+    const prevRoute = currentRouteRef.current;
+    setHistory((prev) => [...prev.slice(-30), prevRoute]);
     setSection(nextSection);
     if (opts?.taskId !== undefined) setSelectedTaskId(opts.taskId);
     if (opts?.roomId !== undefined) setSelectedRoomId(opts.roomId);
@@ -259,7 +324,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (opts?.roomFilter !== undefined) setRoomFilter(opts.roomFilter);
     if (opts?.usageAgentId !== undefined) setUsageAgentId(opts.usageAgentId);
     if (opts?.diagnosticsAgentId !== undefined) setDiagnosticsAgentId(opts.diagnosticsAgentId);
-  }, []);
+  }, [setSelectedTaskId]);
 
   const goBack = useCallback(() => {
     setHistory((prev) => {
@@ -279,52 +344,233 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (last.referenceId) setSelectedReference(parseEntityId(last.referenceId));
       return prev.slice(0, -1);
     });
-  }, []);
+  }, [setSelectedTaskId]);
+
+  const refreshLoadedDiscussionPages = useCallback(
+    async (taskId: string, page1Data: JSONValue | undefined, epoch: number): Promise<void> => {
+      if (!taskId || currentRouteRef.current.taskId !== taskId) return;
+      const target = discussionExtraTargetPagesRef.current;
+      const currentExtra = discussionExtraRef.current;
+      const targetPages =
+        target.taskId === taskId
+          ? Math.max(target.pages, currentExtra.taskId === taskId ? currentExtra.loadedPages : 0)
+          : currentExtra.taskId === taskId
+            ? currentExtra.loadedPages
+            : 0;
+      if (targetPages <= 0) {
+        if (currentExtra.taskId === taskId && currentExtra.error) {
+          commitDiscussionExtra({
+            ...currentExtra,
+            error: null,
+          });
+        }
+        return;
+      }
+
+      const seq = (discussionExtraSeqRef.current += 1);
+      const isStillValid = () =>
+        connectionEpochRef.current === epoch &&
+        currentRouteRef.current.taskId === taskId &&
+        discussionExtraSeqRef.current === seq;
+
+      let cursor = asString(asObject(page1Data)?.next_cursor) ?? "";
+      if (!cursor) {
+        if (!isStillValid()) return;
+        discussionExtraTargetPagesRef.current = { taskId, pages: 0 };
+        commitDiscussionExtra({
+          taskId,
+          pages: [],
+          items: [],
+          nextCursor: "",
+          loadedPages: 0,
+          loading: false,
+          error: null,
+        });
+        return;
+      }
+
+      commitDiscussionExtra({
+        taskId,
+        pages: currentExtra.taskId === taskId ? currentExtra.pages : [],
+        items: currentExtra.taskId === taskId ? currentExtra.items : [],
+        nextCursor: currentExtra.taskId === taskId ? currentExtra.nextCursor : cursor,
+        loadedPages: currentExtra.taskId === taskId ? currentExtra.loadedPages : 0,
+        loading: true,
+        error: null,
+      });
+
+      const collectedPages: DiscussionExtraPage[] = [];
+      const seenCursors = new Set<string>();
+      let pagesFetched = 0;
+      try {
+        while (cursor && pagesFetched < targetPages && !seenCursors.has(cursor)) {
+          const requestCursor = cursor;
+          seenCursors.add(requestCursor);
+          const { response } = await api.query(taskDiscussionQuery(taskId, requestCursor));
+          if (!isStillValid()) return;
+          const pageItems = normalizeDiscussionItems(extractItems(response.data), taskId);
+          cursor = asString(asObject(response.data)?.next_cursor) ?? "";
+          collectedPages.push({ cursor: requestCursor, items: pageItems, nextCursor: cursor });
+          pagesFetched += 1;
+        }
+        if (!isStillValid()) return;
+        discussionExtraTargetPagesRef.current = { taskId, pages: pagesFetched };
+        commitDiscussionExtra({
+          taskId,
+          pages: collectedPages,
+          items: normalizeDiscussionItems(
+            collectedPages.flatMap((page) => page.items),
+            taskId,
+          ),
+          nextCursor: cursor,
+          loadedPages: pagesFetched,
+          loading: false,
+          error: null,
+        });
+      } catch (err) {
+        if (!isStillValid()) return;
+        const message = err instanceof Error ? err.message : String(err);
+        const prev = discussionExtraRef.current;
+        commitDiscussionExtra({
+          taskId,
+          pages: prev.taskId === taskId ? prev.pages : [],
+          items: prev.taskId === taskId ? prev.items : [],
+          nextCursor: prev.taskId === taskId ? prev.nextCursor : "",
+          loadedPages: prev.taskId === taskId ? prev.loadedPages : 0,
+          loading: false,
+          error: message,
+        });
+      }
+    },
+    [commitDiscussionExtra],
+  );
+
+  const loadMoreDiscussion = useCallback(
+    async (taskId: string, cursor: string): Promise<void> => {
+      if (!taskId || !cursor) return;
+      const epoch = connectionEpochRef.current;
+      const prev = discussionExtraRef.current;
+      const prevPages = prev.taskId === taskId ? prev.pages : [];
+      const prevItems = prev.taskId === taskId ? prev.items : [];
+      const prevLoadedPages = prev.taskId === taskId ? prev.loadedPages : 0;
+      const nextTargetPages = prevLoadedPages + 1;
+      const seq = (discussionExtraSeqRef.current += 1);
+      discussionExtraTargetPagesRef.current = { taskId, pages: nextTargetPages };
+
+      const isStillValid = () =>
+        connectionEpochRef.current === epoch &&
+        currentRouteRef.current.taskId === taskId &&
+        discussionExtraSeqRef.current === seq;
+
+      commitDiscussionExtra({
+        taskId,
+        pages: prevPages,
+        items: prevItems,
+        nextCursor: cursor,
+        loadedPages: prevLoadedPages,
+        loading: true,
+        error: null,
+      });
+
+      try {
+        const { response } = await api.query(taskDiscussionQuery(taskId, cursor));
+        if (!isStillValid()) return;
+        const latest = discussionExtraRef.current;
+        const latestPages = latest.taskId === taskId ? latest.pages : prevPages;
+        const pageItems = normalizeDiscussionItems(extractItems(response.data), taskId);
+        const nextCursor = asString(asObject(response.data)?.next_cursor) ?? "";
+        const existingIndex = latestPages.findIndex((page) => page.cursor === cursor);
+        const nextPages =
+          existingIndex >= 0
+            ? latestPages.map((page, index) =>
+                index === existingIndex ? { cursor, items: pageItems, nextCursor } : page,
+              )
+            : [...latestPages, { cursor, items: pageItems, nextCursor }];
+        const nextEffectiveCursor = nextPages[nextPages.length - 1]?.nextCursor ?? "";
+        discussionExtraTargetPagesRef.current = { taskId, pages: nextPages.length };
+        commitDiscussionExtra({
+          taskId,
+          pages: nextPages,
+          items: normalizeDiscussionItems(
+            nextPages.flatMap((page) => page.items),
+            taskId,
+          ),
+          nextCursor: nextEffectiveCursor,
+          loadedPages: nextPages.length,
+          loading: false,
+          error: null,
+        });
+      } catch (err) {
+        if (!isStillValid()) return;
+        const message = err instanceof Error ? err.message : String(err);
+        const latest = discussionExtraRef.current;
+        const latestPages = latest.taskId === taskId ? latest.pages : prevPages;
+        const latestItems = latest.taskId === taskId ? latest.items : prevItems;
+        discussionExtraTargetPagesRef.current = { taskId, pages: latestPages.length };
+        commitDiscussionExtra({
+          taskId,
+          pages: latestPages,
+          items: latestItems,
+          nextCursor: cursor,
+          loadedPages: latestPages.length,
+          loading: false,
+          error: message,
+        });
+      }
+    },
+    [commitDiscussionExtra],
+  );
 
   const getResource = useCallback(
     (q: ReadQuery): ResourceState => resources[queryKey(q)] ?? EMPTY_RESOURCE,
     [resources],
   );
 
-  const loadResource = useCallback(async (q: ReadQuery): Promise<ResourceState> => {
-    const key = queryKey(q);
-    const epoch = connectionEpochRef.current;
-    const seq = (loadSeqRef.current.get(key) ?? 0) + 1;
-    loadSeqRef.current.set(key, seq);
-    setResources((prev) => ({
-      ...prev,
-      [key]: { ...(prev[key] ?? EMPTY_RESOURCE), loading: true, failure: undefined },
-    }));
-    try {
-      const { response } = await api.query(q);
-      const next: ResourceState = {
-        loading: false,
-        loadedAt: Date.now(),
-        value: response.data,
-        warnings: response.warnings ?? [],
-      };
-      if (connectionEpochRef.current === epoch && loadSeqRef.current.get(key) === seq) {
-        setResources((prev) => ({ ...prev, [key]: next }));
+  const loadResource = useCallback(
+    async (q: ReadQuery): Promise<ResourceState> => {
+      const key = queryKey(q);
+      const epoch = connectionEpochRef.current;
+      const seq = (loadSeqRef.current.get(key) ?? 0) + 1;
+      loadSeqRef.current.set(key, seq);
+      setResources((prev) => ({
+        ...prev,
+        [key]: { ...(prev[key] ?? EMPTY_RESOURCE), loading: true, failure: undefined },
+      }));
+      try {
+        const { response } = await api.query(q);
+        const next: ResourceState = {
+          loading: false,
+          loadedAt: Date.now(),
+          value: response.data,
+          warnings: response.warnings ?? [],
+        };
+        if (connectionEpochRef.current === epoch && loadSeqRef.current.get(key) === seq) {
+          setResources((prev) => ({ ...prev, [key]: next }));
+          if (q.kind === "discussion" && !q.cursor && q.id) {
+            await refreshLoadedDiscussionPages(q.id, response.data, epoch);
+          }
+        }
+        return next;
+      } catch (err) {
+        const failure = err instanceof Error ? err.message : String(err);
+        let nextState: ResourceState = { loading: false, failure, warnings: [] };
+        if (connectionEpochRef.current === epoch && loadSeqRef.current.get(key) === seq) {
+          setResources((prev) => {
+            nextState = {
+              loading: false,
+              value: prev[key]?.value,
+              loadedAt: prev[key]?.loadedAt,
+              failure,
+              warnings: [],
+            };
+            return { ...prev, [key]: nextState };
+          });
+        }
+        return nextState;
       }
-      return next;
-    } catch (err) {
-      const failure = err instanceof Error ? err.message : String(err);
-      let nextState: ResourceState = { loading: false, failure, warnings: [] };
-      if (connectionEpochRef.current === epoch && loadSeqRef.current.get(key) === seq) {
-        setResources((prev) => {
-          nextState = {
-            loading: false,
-            value: prev[key]?.value,
-            loadedAt: prev[key]?.loadedAt,
-            failure,
-            warnings: [],
-          };
-          return { ...prev, [key]: nextState };
-        });
-      }
-      return nextState;
-    }
-  }, []);
+    },
+    [refreshLoadedDiscussionPages],
+  );
 
   const refreshProposals = useCallback(async () => {
     try {
@@ -343,6 +589,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // Ignore
     }
   }, []);
+
+  const extraDiscussionCursorsKey =
+    selectedTaskId && discussionExtra.taskId === selectedTaskId
+      ? discussionExtra.pages
+          .slice(0, MAX_SUBSCRIBED_EXTRA_DISCUSSION_PAGES)
+          .map((page) => page.cursor)
+          .filter(Boolean)
+          .join("\n")
+      : "";
 
   const activeSubscriptions = useMemo<ReadQuery[]>(() => {
     const list: ReadQuery[] = [
@@ -366,6 +621,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       list.push({ kind: "task", id: selectedTaskId });
       list.push(taskDiscussionQuery(selectedTaskId));
       list.push({ kind: "runs", id: selectedTaskId });
+      if (extraDiscussionCursorsKey) {
+        for (const cursor of extraDiscussionCursorsKey.split("\n")) {
+          if (cursor) list.push(taskDiscussionQuery(selectedTaskId, cursor));
+        }
+      }
     }
     if (selectedAgentId) {
       list.push({ kind: "agent", id: selectedAgentId });
@@ -377,7 +637,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       list.push({ kind: "file", id: selectedFileId });
     }
     return list;
-  }, [selectedRoomId, selectedTaskId, selectedAgentId, selectedProjectId, selectedFileId]);
+  }, [
+    selectedRoomId,
+    selectedTaskId,
+    extraDiscussionCursorsKey,
+    selectedAgentId,
+    selectedProjectId,
+    selectedFileId,
+  ]);
 
   const activeSubscriptionsRef = useRef<ReadQuery[]>(activeSubscriptions);
   activeSubscriptionsRef.current = activeSubscriptions;
@@ -461,6 +728,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const res = await api.connect(opts);
         connectionEpochRef.current += 1;
         loadSeqRef.current.clear();
+        resetDiscussionExtra(currentRouteRef.current.taskId);
         observerLiveRef.current = null;
         setSnapshot(res.snapshot);
         setResources({});
@@ -480,7 +748,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setConnecting(false);
       }
     },
-    [refreshCore],
+    [refreshCore, resetDiscussionExtra],
   );
 
   const disconnect = useCallback(async () => {
@@ -488,13 +756,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const res = await api.disconnect();
     connectionEpochRef.current += 1;
     loadSeqRef.current.clear();
+    resetDiscussionExtra("");
     observerLiveRef.current = null;
     setSnapshot(res.snapshot);
     setResources({});
     setProposals([]);
     setChats([]);
     setSection("connection");
-  }, [writing]);
+  }, [writing, resetDiscussionExtra]);
 
   const executeMutation = useCallback(
     async (
@@ -670,6 +939,53 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (msg.event.type === "snapshot") {
             const qk = msg.event.query ? queryKey(msg.event.query) : msg.event.queryKey;
             const { response } = msg.event;
+            const activeTaskId = currentRouteRef.current.taskId;
+            if (msg.event.query?.kind === "discussion" && msg.event.query.cursor) {
+              const eventTaskId = msg.event.query.id;
+              const eventCursor = msg.event.query.cursor;
+              const currentExtra = discussionExtraRef.current;
+              if (
+                activeTaskId &&
+                eventTaskId === activeTaskId &&
+                currentExtra.taskId === activeTaskId
+              ) {
+                const pageIndex = currentExtra.pages.findIndex(
+                  (page) => page.cursor === eventCursor,
+                );
+                if (pageIndex >= 0) {
+                  const pageItems = normalizeDiscussionItems(
+                    extractItems(response.data),
+                    activeTaskId,
+                  );
+                  const nextCursor = asString(asObject(response.data)?.next_cursor) ?? "";
+                  const nextPages = currentExtra.pages.map((page, index) =>
+                    index === pageIndex
+                      ? { cursor: eventCursor, items: pageItems, nextCursor }
+                      : page,
+                  );
+                  const downstreamCursorShifted =
+                    pageIndex < nextPages.length - 1 &&
+                    nextCursor !== nextPages[pageIndex + 1].cursor;
+                  commitDiscussionExtra({
+                    taskId: activeTaskId,
+                    pages: nextPages,
+                    items: normalizeDiscussionItems(
+                      nextPages.flatMap((page) => page.items),
+                      activeTaskId,
+                    ),
+                    nextCursor: nextPages[nextPages.length - 1]?.nextCursor ?? "",
+                    loadedPages: nextPages.length,
+                    loading: currentExtra.loading,
+                    error: null,
+                  });
+                  if (downstreamCursorShifted) {
+                    void loadResource(taskDiscussionQuery(activeTaskId));
+                  }
+                }
+              }
+              return;
+            }
+            loadSeqRef.current.set(qk, (loadSeqRef.current.get(qk) ?? 0) + 1);
             setResources((prev) => ({
               ...prev,
               [qk]: {
@@ -679,11 +995,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 warnings: response.warnings,
               },
             }));
+            if (
+              activeTaskId &&
+              !msg.event.query?.cursor &&
+              qk === queryKey(taskDiscussionQuery(activeTaskId))
+            ) {
+              void refreshLoadedDiscussionPages(
+                activeTaskId,
+                response.data,
+                connectionEpochRef.current,
+              );
+            }
           } else if (msg.event.type === "connection") {
             const wasLive = observerLiveRef.current;
             observerLiveRef.current = msg.event.live;
             if (wasLive === false && msg.event.live) {
               syncSubscriptions();
+              const { roomId, taskId } = currentRouteRef.current;
+              if (roomId) {
+                void loadResource({ kind: "room", id: roomId });
+                void loadResource({ kind: "roomMessages", id: roomId });
+              }
+              if (taskId) {
+                void loadResource({ kind: "task", id: taskId });
+                void loadResource(taskDiscussionQuery(taskId));
+                void loadResource({ kind: "runs", id: taskId });
+              }
             }
           }
         } else if (msg.type === "chat_update") {
@@ -718,7 +1055,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       },
     );
-  }, [navigate, loadResource, syncSubscriptions]);
+  }, [
+    navigate,
+    loadResource,
+    refreshLoadedDiscussionPages,
+    commitDiscussionExtra,
+    syncSubscriptions,
+  ]);
 
   // Re-sync subscriptions and visible data when returning to the browser tab
   useEffect(() => {
@@ -908,6 +1251,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     disconnect,
     getResource,
     loadResource,
+    discussionExtra,
+    loadMoreDiscussion,
     refreshCore,
     executeMutation,
     acknowledgeRoomRead,

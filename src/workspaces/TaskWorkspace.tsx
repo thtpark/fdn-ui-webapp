@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Bookmark,
   CheckCircle2,
@@ -18,7 +18,6 @@ import type { JSONObject, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import { normalizeDiscussionItems, taskDiscussionQuery } from "@shared/commands";
 import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
-import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, formatRelative, JSONInspector, StateBadge } from "../components/Common";
 import { EntityLinkButton } from "../components/EntityLink";
@@ -49,6 +48,8 @@ export const TaskWorkspace: React.FC = () => {
     setSelectedTaskId,
     getResource,
     loadResource,
+    discussionExtra,
+    loadMoreDiscussion,
     openEditor,
     navigate,
     executeMutation,
@@ -59,16 +60,6 @@ export const TaskWorkspace: React.FC = () => {
   const [activityFilter, setActivityFilter] = useState<"all" | "comment" | "worklog" | "run">("all");
   const [newFilterName, setNewFilterName] = useState("");
   const [showSaveFilter, setShowSaveFilter] = useState(false);
-  const [extraDiscussion, setExtraDiscussion] = useState<{
-    taskId: string;
-    items: JSONObject[];
-    nextCursor: string;
-    loadedPages: number;
-    loading: boolean;
-    error: string | null;
-  }>({ taskId: "", items: [], nextCursor: "", loadedPages: 0, loading: false, error: null });
-  const activeTaskIdRef = useRef<string | undefined>(selectedTaskId);
-  activeTaskIdRef.current = selectedTaskId;
 
   const tasksQuery: ReadQuery = {
     kind: "tasks",
@@ -156,14 +147,6 @@ export const TaskWorkspace: React.FC = () => {
   }, [selectedTaskId, getResource, allTasks]);
 
   useEffect(() => {
-    setExtraDiscussion({
-      taskId: selectedTaskId ?? "",
-      items: [],
-      nextCursor: "",
-      loadedPages: 0,
-      loading: false,
-      error: null,
-    });
     if (!selectedTaskId) return;
     void loadResource({ kind: "task", id: selectedTaskId });
     void loadResource(taskDiscussionQuery(selectedTaskId));
@@ -183,7 +166,7 @@ export const TaskWorkspace: React.FC = () => {
     [discussionState?.value],
   );
   const page1NextCursor = asString(asObject(discussionState?.value)?.next_cursor) ?? "";
-  const extraForCurrentTask = extraDiscussion.taskId === selectedTaskId ? extraDiscussion : null;
+  const extraForCurrentTask = discussionExtra.taskId === selectedTaskId ? discussionExtra : null;
   const effectiveNextCursor =
     extraForCurrentTask && extraForCurrentTask.loadedPages > 0
       ? extraForCurrentTask.nextCursor
@@ -201,52 +184,13 @@ export const TaskWorkspace: React.FC = () => {
   );
 
   const handleRefreshDiscussion = (tid: string) => {
-    setExtraDiscussion({
-      taskId: tid,
-      items: [],
-      nextCursor: "",
-      loadedPages: 0,
-      loading: false,
-      error: null,
-    });
     void loadResource({ kind: "task", id: tid });
     void loadResource(taskDiscussionQuery(tid));
     void loadResource({ kind: "runs", id: tid });
   };
 
   const handleLoadMoreDiscussion = async (tid: string, cursor: string) => {
-    if (!tid || !cursor) return;
-    setExtraDiscussion((prev) => ({
-      taskId: tid,
-      items: prev.taskId === tid ? prev.items : [],
-      nextCursor: cursor,
-      loadedPages: prev.taskId === tid ? prev.loadedPages : 0,
-      loading: true,
-      error: null,
-    }));
-    try {
-      const { response } = await api.query(taskDiscussionQuery(tid, cursor));
-      if (activeTaskIdRef.current !== tid) return;
-      const nextItems = extractItems(response.data);
-      const nextCursor = asString(asObject(response.data)?.next_cursor) ?? "";
-      setExtraDiscussion((prev) => {
-        if (prev.taskId !== tid) return prev;
-        return {
-          taskId: tid,
-          items: normalizeDiscussionItems([...prev.items, ...nextItems], tid),
-          nextCursor,
-          loadedPages: prev.loadedPages + 1,
-          loading: false,
-          error: null,
-        };
-      });
-    } catch (err) {
-      if (activeTaskIdRef.current !== tid) return;
-      const message = err instanceof Error ? err.message : String(err);
-      setExtraDiscussion((prev) =>
-        prev.taskId === tid ? { ...prev, loading: false, error: message } : prev,
-      );
-    }
+    await loadMoreDiscussion(tid, cursor);
   };
   const runItems = useMemo(
     () => (selectedTaskId ? extractItems(getResource({ kind: "runs", id: selectedTaskId }).value) : []),
@@ -636,6 +580,7 @@ export const TaskWorkspace: React.FC = () => {
                         key={`${item.kind}:${id}`}
                         data-testid="discussion-entry"
                         data-entry-id={id}
+                        data-entry-revision={asNumber(item.data.revision) ?? 1}
                         data-task-id={tid}
                         style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)" }}
                       >

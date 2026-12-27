@@ -554,6 +554,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         closeEditor();
       } else {
         setError(res.error ?? "Failed to publish change.");
+        if (request.kind === "commentEdit" && refresh.length > 0) {
+          void Promise.all(refresh.map((q) => loadResource(q)));
+        }
       }
     } finally {
       submittingRef.current = false;

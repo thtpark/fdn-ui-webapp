@@ -3,6 +3,7 @@ import {
   buildGlobalArgs,
   buildMutationArguments,
   buildReadArguments,
+  isFresherDiscussionEntry,
   normalizeDiscussionItems,
   queryKey,
   taskDiscussionQuery,
@@ -132,6 +133,18 @@ describe("CLI commands, policies, and entity references", () => {
       "comment_1:v2",
       "worklog_1:progress",
     ]);
+    expect(
+      isFresherDiscussionEntry(
+        { id: "comment_1", revision: 2, generation: 2, updated_at: 20 },
+        { id: "comment_1", revision: 1, generation: 1, updated_at: 30 },
+      ),
+    ).toBe(true);
+    expect(
+      isFresherDiscussionEntry(
+        { id: "comment_1", revision: 1, generation: 1, updated_at: 20 },
+        { id: "comment_1", revision: 1, generation: 1, updated_at: 20 },
+      ),
+    ).toBe(false);
     expect(
       buildGlobalArgs(
         { executable: "/usr/local/bin/agent-cli", configuration: "/etc/fdn/config.json" },

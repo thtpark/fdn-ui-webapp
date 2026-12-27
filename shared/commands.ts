@@ -56,7 +56,7 @@ export function taskDiscussionQuery(taskId: string, cursor?: string): ReadQuery 
   return query;
 }
 
-function isFresherEntry(candidate: JSONObject, existing: JSONObject): boolean {
+export function isFresherDiscussionEntry(candidate: JSONObject, existing: JSONObject): boolean {
   const cRev = asNumber(candidate.revision) ?? 0;
   const eRev = asNumber(existing.revision) ?? 0;
   if (cRev !== eRev) return cRev > eRev;
@@ -82,7 +82,7 @@ export function normalizeDiscussionItems(items: JSONObject[], taskId: string): J
       continue;
     }
     const existing = byId.get(id);
-    if (!existing || isFresherEntry(item, existing)) {
+    if (!existing || isFresherDiscussionEntry(item, existing)) {
       byId.set(id, item);
     }
   }

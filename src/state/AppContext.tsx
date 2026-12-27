@@ -17,7 +17,12 @@ import type {
   ResourceState,
 } from "@shared/types";
 import { asNumber, asObject, asString, extractItems } from "@shared/types";
-import { normalizeDiscussionItems, queryKey, taskDiscussionQuery } from "@shared/commands";
+import {
+  isFresherDiscussionEntry,
+  normalizeDiscussionItems,
+  queryKey,
+  taskDiscussionQuery,
+} from "@shared/commands";
 import {
   DEFAULT_TASK_FILTERS,
   type SavedTaskFilter,
@@ -115,6 +120,7 @@ export interface AppContextValue {
   getResource: (query: ReadQuery) => ResourceState;
   loadResource: (query: ReadQuery) => Promise<ResourceState>;
   discussionExtra: DiscussionExtraState;
+  confirmedDiscussionByTask: Record<string, JSONObject[]>;
   loadMoreDiscussion: (taskId: string, cursor: string) => Promise<void>;
   refreshCore: () => Promise<void>;
   executeMutation: (
@@ -170,6 +176,7 @@ export interface AppContextValue {
 
 const EMPTY_RESOURCE: ResourceState = { loading: false, warnings: [] };
 const MAX_SUBSCRIBED_EXTRA_DISCUSSION_PAGES = 8;
+const MAX_CONFIRMED_DISCUSSION_PER_TASK = 50;
 const EMPTY_DISCUSSION_EXTRA: DiscussionExtraState = {
   taskId: "",
   pages: [],
@@ -179,6 +186,49 @@ const EMPTY_DISCUSSION_EXTRA: DiscussionExtraState = {
   loading: false,
   error: null,
 };
+
+function extractConfirmedDiscussionEntry(
+  mutation: Mutation,
+  result: JSONValue | undefined,
+  existingByTask: Record<string, JSONObject[]>,
+): { taskId: string; entry: JSONObject } | null {
+  if (
+    mutation.kind !== "commentAdd" &&
+    mutation.kind !== "worklog" &&
+    mutation.kind !== "commentEdit"
+  ) {
+    return null;
+  }
+  const obj = asObject(result);
+  if (!obj) return null;
+  const id = asString(obj.id);
+  if (!id) return null;
+
+  let taskId = asString(obj.task_id) ?? "";
+  if (!taskId && (mutation.kind === "commentAdd" || mutation.kind === "worklog")) {
+    taskId = mutation.target ?? "";
+  }
+  if (!taskId && mutation.kind === "commentEdit") {
+    for (const [tid, list] of Object.entries(existingByTask)) {
+      if (list.some((item) => asString(item.id) === id)) {
+        taskId = tid;
+        break;
+      }
+    }
+  }
+  if (!taskId) return null;
+
+  const kind = asString(obj.kind) || (mutation.kind === "worklog" ? "worklog" : "comment");
+  return {
+    taskId,
+    entry: {
+      ...obj,
+      id,
+      task_id: taskId,
+      kind,
+    },
+  };
+}
 
 const AppContext = createContext<AppContextValue | null>(null);
 
@@ -241,10 +291,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Resources & Proposals
   const [resources, setResources] = useState<Record<string, ResourceState>>({});
   const [discussionExtra, setDiscussionExtra] = useState<DiscussionExtraState>(EMPTY_DISCUSSION_EXTRA);
+  const [confirmedDiscussionByTask, setConfirmedDiscussionByTask] = useState<
+    Record<string, JSONObject[]>
+  >({});
   const [proposals, setProposals] = useState<ProposalRecord[]>([]);
   const loadSeqRef = useRef<Map<string, number>>(new Map());
   const connectionEpochRef = useRef(0);
   const discussionExtraRef = useRef<DiscussionExtraState>(EMPTY_DISCUSSION_EXTRA);
+  const confirmedDiscussionByTaskRef = useRef<Record<string, JSONObject[]>>({});
   const discussionExtraTargetPagesRef = useRef<{ taskId: string; pages: number }>({
     taskId: "",
     pages: 0,
@@ -285,6 +339,113 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     discussionExtraRef.current = next;
     setDiscussionExtra(next);
   }, []);
+
+  const commitConfirmedDiscussionByTask = useCallback((next: Record<string, JSONObject[]>) => {
+    confirmedDiscussionByTaskRef.current = next;
+    setConfirmedDiscussionByTask(next);
+  }, []);
+
+  const clearConfirmedDiscussionEntries = useCallback(() => {
+    if (Object.keys(confirmedDiscussionByTaskRef.current).length === 0) return;
+    commitConfirmedDiscussionByTask({});
+  }, [commitConfirmedDiscussionByTask]);
+
+  const upsertConfirmedDiscussionEntry = useCallback(
+    (taskId: string, entry: JSONObject, opts?: { onlyIfPresent?: boolean }) => {
+      const entryId = asString(entry.id);
+      if (!taskId || !entryId) return;
+      const entryTaskId = asString(entry.task_id);
+      if (entryTaskId && entryTaskId !== taskId) return;
+      const prevMap = confirmedDiscussionByTaskRef.current;
+      const prevList = prevMap[taskId] ?? [];
+      const existingIndex = prevList.findIndex((item) => asString(item.id) === entryId);
+      if (existingIndex < 0 && opts?.onlyIfPresent) return;
+
+      let nextList: JSONObject[];
+      if (existingIndex >= 0) {
+        const existing = prevList[existingIndex];
+        if (isFresherDiscussionEntry(existing, entry)) {
+          return;
+        }
+        nextList = prevList.map((item, idx) => (idx === existingIndex ? entry : item));
+      } else {
+        nextList = [...prevList, entry];
+        if (nextList.length > MAX_CONFIRMED_DISCUSSION_PER_TASK) {
+          nextList = nextList.slice(nextList.length - MAX_CONFIRMED_DISCUSSION_PER_TASK);
+        }
+      }
+      commitConfirmedDiscussionByTask({
+        ...prevMap,
+        [taskId]: nextList,
+      });
+    },
+    [commitConfirmedDiscussionByTask],
+  );
+
+  const pruneConfirmedDiscussionEntries = useCallback(
+    (taskId: string, loadedItems: JSONObject[]) => {
+      if (!taskId || loadedItems.length === 0) return;
+      const prevMap = confirmedDiscussionByTaskRef.current;
+      const prevList = prevMap[taskId];
+      if (!prevList || prevList.length === 0) return;
+      const loadedById = new Map<string, JSONObject>();
+      for (const item of normalizeDiscussionItems(loadedItems, taskId)) {
+        const id = asString(item.id);
+        if (id) loadedById.set(id, item);
+      }
+      if (loadedById.size === 0) return;
+      const nextList = prevList.filter((confirmed) => {
+        const id = asString(confirmed.id);
+        if (!id) return false;
+        const loaded = loadedById.get(id);
+        if (!loaded) return true;
+        return isFresherDiscussionEntry(confirmed, loaded);
+      });
+      if (nextList.length === prevList.length) return;
+      const nextMap = { ...prevMap };
+      if (nextList.length === 0) {
+        delete nextMap[taskId];
+      } else {
+        nextMap[taskId] = nextList;
+      }
+      commitConfirmedDiscussionByTask(nextMap);
+    },
+    [commitConfirmedDiscussionByTask],
+  );
+
+  const refreshUnpagedConfirmedEntries = useCallback(
+    async (taskId: string, epoch: number, skipIds?: Set<string>): Promise<void> => {
+      if (!taskId || connectionEpochRef.current !== epoch) return;
+      const pending = (confirmedDiscussionByTaskRef.current[taskId] ?? []).filter((entry) => {
+        const id = asString(entry.id);
+        return Boolean(id) && !skipIds?.has(id!);
+      });
+      if (pending.length === 0) return;
+
+      const settled = await Promise.allSettled(
+        pending.map(async (entry) => {
+          const id = asString(entry.id)!;
+          const { response } = await api.query({ kind: "entry", id });
+          return { id, data: response.data };
+        }),
+      );
+      if (connectionEpochRef.current !== epoch) return;
+      for (const outcome of settled) {
+        if (outcome.status !== "fulfilled") continue;
+        const { id, data } = outcome.value;
+        const obj = asObject(data);
+        if (!obj || asString(obj.id) !== id) continue;
+        const entryTaskId = asString(obj.task_id);
+        if (entryTaskId && entryTaskId !== taskId) continue;
+        upsertConfirmedDiscussionEntry(
+          taskId,
+          { ...obj, id, task_id: taskId },
+          { onlyIfPresent: true },
+        );
+      }
+    },
+    [upsertConfirmedDiscussionEntry],
+  );
 
   const resetDiscussionExtra = useCallback(
     (taskId?: string) => {
@@ -347,8 +508,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [setSelectedTaskId]);
 
   const refreshLoadedDiscussionPages = useCallback(
-    async (taskId: string, page1Data: JSONValue | undefined, epoch: number): Promise<void> => {
-      if (!taskId || currentRouteRef.current.taskId !== taskId) return;
+    async (
+      taskId: string,
+      page1Data: JSONValue | undefined,
+      epoch: number,
+      skipConfirmedEntryIds?: Set<string>,
+    ): Promise<void> => {
+      if (!taskId) return;
+      const page1Items = normalizeDiscussionItems(extractItems(page1Data), taskId);
+      pruneConfirmedDiscussionEntries(taskId, page1Items);
+      if (currentRouteRef.current.taskId !== taskId) return;
+
       const target = discussionExtraTargetPagesRef.current;
       const currentExtra = discussionExtraRef.current;
       const targetPages =
@@ -364,6 +534,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             error: null,
           });
         }
+        await refreshUnpagedConfirmedEntries(taskId, epoch, skipConfirmedEntryIds);
         return;
       }
 
@@ -386,6 +557,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           loading: false,
           error: null,
         });
+        await refreshUnpagedConfirmedEntries(taskId, epoch, skipConfirmedEntryIds);
         return;
       }
 
@@ -414,19 +586,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           pagesFetched += 1;
         }
         if (!isStillValid()) return;
+        const collectedItems = normalizeDiscussionItems(
+          collectedPages.flatMap((page) => page.items),
+          taskId,
+        );
         discussionExtraTargetPagesRef.current = { taskId, pages: pagesFetched };
         commitDiscussionExtra({
           taskId,
           pages: collectedPages,
-          items: normalizeDiscussionItems(
-            collectedPages.flatMap((page) => page.items),
-            taskId,
-          ),
+          items: collectedItems,
           nextCursor: cursor,
           loadedPages: pagesFetched,
           loading: false,
           error: null,
         });
+        pruneConfirmedDiscussionEntries(taskId, collectedItems);
+        await refreshUnpagedConfirmedEntries(taskId, epoch, skipConfirmedEntryIds);
       } catch (err) {
         if (!isStillValid()) return;
         const message = err instanceof Error ? err.message : String(err);
@@ -442,7 +617,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       }
     },
-    [commitDiscussionExtra],
+    [commitDiscussionExtra, pruneConfirmedDiscussionEntries, refreshUnpagedConfirmedEntries],
   );
 
   const loadMoreDiscussion = useCallback(
@@ -500,6 +675,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           loading: false,
           error: null,
         });
+        pruneConfirmedDiscussionEntries(taskId, pageItems);
       } catch (err) {
         if (!isStillValid()) return;
         const message = err instanceof Error ? err.message : String(err);
@@ -518,7 +694,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       }
     },
-    [commitDiscussionExtra],
+    [commitDiscussionExtra, pruneConfirmedDiscussionEntries],
   );
 
   const getResource = useCallback(
@@ -526,8 +702,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [resources],
   );
 
-  const loadResource = useCallback(
-    async (q: ReadQuery): Promise<ResourceState> => {
+  const loadResourceWithOptions = useCallback(
+    async (
+      q: ReadQuery,
+      opts?: { skipConfirmedEntryIds?: Set<string> },
+    ): Promise<ResourceState> => {
       const key = queryKey(q);
       const epoch = connectionEpochRef.current;
       const seq = (loadSeqRef.current.get(key) ?? 0) + 1;
@@ -547,7 +726,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (connectionEpochRef.current === epoch && loadSeqRef.current.get(key) === seq) {
           setResources((prev) => ({ ...prev, [key]: next }));
           if (q.kind === "discussion" && !q.cursor && q.id) {
-            await refreshLoadedDiscussionPages(q.id, response.data, epoch);
+            await refreshLoadedDiscussionPages(
+              q.id,
+              response.data,
+              epoch,
+              opts?.skipConfirmedEntryIds,
+            );
           }
         }
         return next;
@@ -570,6 +754,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
     },
     [refreshLoadedDiscussionPages],
+  );
+
+  const loadResource = useCallback(
+    (q: ReadQuery): Promise<ResourceState> => loadResourceWithOptions(q),
+    [loadResourceWithOptions],
   );
 
   const refreshProposals = useCallback(async () => {
@@ -729,6 +918,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         connectionEpochRef.current += 1;
         loadSeqRef.current.clear();
         resetDiscussionExtra(currentRouteRef.current.taskId);
+        clearConfirmedDiscussionEntries();
         observerLiveRef.current = null;
         setSnapshot(res.snapshot);
         setResources({});
@@ -748,7 +938,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setConnecting(false);
       }
     },
-    [refreshCore, resetDiscussionExtra],
+    [refreshCore, resetDiscussionExtra, clearConfirmedDiscussionEntries],
   );
 
   const disconnect = useCallback(async () => {
@@ -757,19 +947,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     connectionEpochRef.current += 1;
     loadSeqRef.current.clear();
     resetDiscussionExtra("");
+    clearConfirmedDiscussionEntries();
     observerLiveRef.current = null;
     setSnapshot(res.snapshot);
     setResources({});
     setProposals([]);
     setChats([]);
     setSection("connection");
-  }, [writing, resetDiscussionExtra]);
+  }, [writing, resetDiscussionExtra, clearConfirmedDiscussionEntries]);
 
   const executeMutation = useCallback(
     async (
       mutation: Mutation,
       opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
     ): Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }> => {
+      const epoch = connectionEpochRef.current;
       setWriting(true);
       try {
         const res = await api.mutate({
@@ -778,9 +970,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           draftKey: opts?.draftKey,
         });
         setSnapshot(res.snapshot);
+        const confirmed =
+          connectionEpochRef.current === epoch
+            ? extractConfirmedDiscussionEntry(
+                mutation,
+                res.response?.data ?? res.proposal.result,
+                confirmedDiscussionByTaskRef.current,
+              )
+            : null;
+        if (confirmed) {
+          upsertConfirmedDiscussionEntry(confirmed.taskId, confirmed.entry);
+        }
         await refreshProposals();
         if (opts?.refreshQueries) {
-          await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
+          const confirmedId = confirmed ? asString(confirmed.entry.id) : undefined;
+          const skipConfirmedEntryIds = confirmedId ? new Set([confirmedId]) : undefined;
+          await Promise.all(
+            opts.refreshQueries.map((q) =>
+              confirmed &&
+              skipConfirmedEntryIds &&
+              q.kind === "discussion" &&
+              !q.cursor &&
+              q.id === confirmed.taskId
+                ? loadResourceWithOptions(q, { skipConfirmedEntryIds })
+                : loadResource(q),
+            ),
+          );
         }
         await Promise.all([
           loadResource({ kind: "agents" }),
@@ -798,7 +1013,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setWriting(false);
       }
     },
-    [loadResource, refreshProposals],
+    [loadResource, loadResourceWithOptions, refreshProposals, upsertConfirmedDiscussionEntry],
   );
 
   const saveTaskFilter = useCallback(
@@ -978,6 +1193,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                     loading: currentExtra.loading,
                     error: null,
                   });
+                  pruneConfirmedDiscussionEntries(activeTaskId, pageItems);
                   if (downstreamCursorShifted) {
                     void loadResource(taskDiscussionQuery(activeTaskId));
                   }
@@ -995,7 +1211,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 warnings: response.warnings,
               },
             }));
-            if (
+            if (msg.event.query?.kind === "discussion" && !msg.event.query.cursor && msg.event.query.id) {
+              if (activeTaskId && msg.event.query.id === activeTaskId) {
+                void refreshLoadedDiscussionPages(
+                  activeTaskId,
+                  response.data,
+                  connectionEpochRef.current,
+                );
+              } else {
+                pruneConfirmedDiscussionEntries(msg.event.query.id, extractItems(response.data));
+              }
+            } else if (
               activeTaskId &&
               !msg.event.query?.cursor &&
               qk === queryKey(taskDiscussionQuery(activeTaskId))
@@ -1060,6 +1286,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     loadResource,
     refreshLoadedDiscussionPages,
     commitDiscussionExtra,
+    pruneConfirmedDiscussionEntries,
     syncSubscriptions,
   ]);
 
@@ -1252,6 +1479,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     getResource,
     loadResource,
     discussionExtra,
+    confirmedDiscussionByTask,
     loadMoreDiscussion,
     refreshCore,
     executeMutation,

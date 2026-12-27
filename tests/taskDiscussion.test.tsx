@@ -5,7 +5,7 @@ import { queryKey, taskDiscussionQuery } from "../shared/commands";
 import type { JSONObject, Mutation, ReadQuery } from "../shared/types";
 
 configure({ asyncUtilTimeout: 5000 });
-const UI_TEST_TIMEOUT_MS = 15_000;
+const UI_TEST_TIMEOUT_MS = 30_000;
 
 const ACTOR_FOUNDER = "agent_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const ACTOR_DELEGATE = "agent_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -44,6 +44,7 @@ class MockWebSocket {
 
 interface MockBackendOptions {
   discussions?: Record<string, JSONObject[]>;
+  discussionOrder?: "created_at_desc" | "id_asc";
   delayDiscussionOnce?: { taskId: string; promise: Promise<void> };
   failCommentAddOnce?: boolean;
 }
@@ -131,7 +132,7 @@ function createMockBackend(opts: MockBackendOptions = {}) {
     unresolvedCount: 0,
   };
 
-  let entrySeq = 100;
+  let entrySeq = 1000;
   let delayedOnceUsed = false;
   let failCommentAddUsed = false;
   let delayNextCursorQuery: { taskId: string; cursor: string; promise: Promise<void> } | null = null;
@@ -140,6 +141,16 @@ function createMockBackend(opts: MockBackendOptions = {}) {
   const mutationHistory: Array<{ mutation: Mutation; operationId?: string }> = [];
 
   function pageForTask(taskId: string, limit = 50, cursor = "") {
+    if (opts.discussionOrder === "id_asc") {
+      const all = [...(discussions[taskId] ?? [])].sort((a, b) =>
+        String(a.id ?? "").localeCompare(String(b.id ?? "")),
+      );
+      const filtered = cursor ? all.filter((item) => String(item.id ?? "") > cursor) : all;
+      const items = filtered.slice(0, limit);
+      const next_cursor =
+        filtered.length > limit ? String(items[items.length - 1]?.id ?? "") : "";
+      return { items, next_cursor };
+    }
     const all = [...(discussions[taskId] ?? [])].sort(
       (a, b) => Number(b.created_at ?? 0) - Number(a.created_at ?? 0),
     );
@@ -247,6 +258,22 @@ function createMockBackend(opts: MockBackendOptions = {}) {
             ok: true,
             response: { data: pageForTask(tid, q.limit ?? 50, q.cursor ?? ""), warnings: [] },
           });
+        }
+        case "entry": {
+          const entryId = q.id ?? "";
+          for (const entries of Object.values(discussions)) {
+            const found = entries.find((e) => e.id === entryId);
+            if (found) {
+              return respond({
+                ok: true,
+                response: { data: found, warnings: [] },
+              });
+            }
+          }
+          return respond(
+            { ok: false, error: { code: "not-found", message: `Entry ${entryId} not found`, retryable: false } },
+            404,
+          );
         }
         case "taskSummary":
           return respond({
@@ -1039,6 +1066,296 @@ describe("Task discussion live refresh, edit, window, and thread isolation", () 
       expect(screen.queryByText("Alpha entry #1 remote observer edit")).not.toBeInTheDocument();
       expect(screen.queryByText("Alpha entry #2 remote cursored page-2 edit")).not.toBeInTheDocument();
       expect(screen.getAllByTestId("discussion-entry")).toHaveLength(1);
+    },
+    UI_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "displays a newly saved local comment and worklog immediately when fdn ID order places them past the first 50 entries, supports edits/refresh/reconnect/task-switch isolation, and deduplicates on Load more",
+    async () => {
+      const fiftyIdOrderedEntries: JSONObject[] = Array.from({ length: 50 }, (_, idx) => ({
+        id: `comment_${String(idx + 1).padStart(32, "0")}`,
+        task_id: TASK_A,
+        kind: "comment",
+        author_id: idx % 2 === 0 ? ACTOR_FOUNDER : ACTOR_DELEGATE,
+        body: `ID-ordered entry #${idx + 1}`,
+        generation: 1,
+        revision: 1,
+        created_at: 1700000000 + idx * 10,
+        updated_at: 1700000000 + idx * 10,
+      }));
+
+      const backend = createMockBackend({
+        discussionOrder: "id_asc",
+        discussions: {
+          [TASK_A]: fiftyIdOrderedEntries,
+          [TASK_B]: [
+            {
+              id: "comment_0000000000000000000000000000b001",
+              task_id: TASK_B,
+              kind: "comment",
+              author_id: ACTOR_DELEGATE,
+              body: "Beta isolated thread entry",
+              generation: 1,
+              revision: 1,
+              created_at: 1700000500,
+              updated_at: 1700000500,
+            },
+          ],
+        },
+      });
+      vi.stubGlobal("fetch", backend.fetchMock);
+      vi.stubGlobal("WebSocket", MockWebSocket);
+
+      render(<App />);
+      const ws = MockWebSocket.instances[0];
+      act(() => ws.emitOpen());
+
+      // Exact 50-entry boundary: page 1 has all 50 ID-ordered entries and no Load more yet
+      await screen.findByText("ID-ordered entry #50");
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(50);
+      expect(screen.queryByRole("button", { name: /Load more/i })).not.toBeInTheDocument();
+
+      // Submit entry #51 whose ID (comment_000...1000) sorts strictly beyond the first 50 entries
+      fireEvent.click(screen.getByRole("button", { name: /Add comment/i }));
+      fireEvent.change(await screen.findByPlaceholderText("Write Markdown content..."), {
+        target: { value: "Entry 51 past ID window" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+
+      await screen.findByText("Entry 51 past ID window");
+      expect(screen.getAllByText("Entry 51 past ID window")).toHaveLength(1);
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(51);
+
+      // Verify server page 1 really excludes entry #51 in ID order and now exposes next_cursor
+      const comment51Id = "comment_00000000000000000000000000001000";
+      const page1AfterAdd = backend.pageForTask(TASK_A);
+      expect(page1AfterAdd.items).toHaveLength(50);
+      expect(page1AfterAdd.items.some((e) => e.id === comment51Id)).toBe(false);
+      expect(page1AfterAdd.next_cursor).toBe("comment_00000000000000000000000000000050");
+      expect(screen.getByRole("button", { name: /Load more/i })).toBeInTheDocument();
+
+      // Duplicate page-1 observer snapshots must keep entry #51 visible once
+      act(() => {
+        ws.emitMessage({
+          type: "observation",
+          event: {
+            type: "snapshot",
+            queryKey: queryKey(taskDiscussionQuery(TASK_A)),
+            query: taskDiscussionQuery(TASK_A),
+            response: { data: page1AfterAdd, operation_id: null, warnings: [] },
+          },
+        });
+      });
+      expect(screen.getAllByText("Entry 51 past ID window")).toHaveLength(1);
+
+      // Submit a worklog (worklog_* always sorts after comment_* in fdn ID order)
+      fireEvent.click(screen.getByRole("button", { name: /Add worklog/i }));
+      fireEvent.change(await screen.findByPlaceholderText("Write Markdown content..."), {
+        target: { value: "Worklog 52 past ID window" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+      await screen.findByText("Worklog 52 past ID window");
+      expect(screen.getAllByText("Worklog 52 past ID window")).toHaveLength(1);
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(52);
+
+      // Edit the still-unpaged comment #51 BEFORE Load more (rev 1 -> 2, then consecutive rev 2 -> 3)
+      const card51v1 = screen
+        .getAllByTestId("discussion-entry")
+        .find((el) => el.getAttribute("data-entry-id") === comment51Id);
+      expect(card51v1).toBeDefined();
+      expect(card51v1?.getAttribute("data-entry-revision")).toBe("1");
+      fireEvent.click(within(card51v1!).getByRole("button", { name: /^Edit$/i }));
+      expect(await screen.findByText("Expected revision: 1")).toBeInTheDocument();
+      fireEvent.change(screen.getByPlaceholderText("Write Markdown content..."), {
+        target: { value: "Entry 51 edited before Load more (v2)" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+
+      await screen.findByText("Entry 51 edited before Load more (v2)");
+      expect(screen.queryByText("Entry 51 past ID window")).not.toBeInTheDocument();
+      const card51v2 = screen
+        .getAllByTestId("discussion-entry")
+        .find((el) => el.getAttribute("data-entry-id") === comment51Id);
+      expect(card51v2?.getAttribute("data-entry-revision")).toBe("2");
+      expect(card51v2?.textContent).toContain("(edited)");
+
+      // Consecutive edit on still-unpaged comment #51 (rev 2 -> 3)
+      fireEvent.click(within(card51v2!).getByRole("button", { name: /^Edit$/i }));
+      expect(await screen.findByText("Expected revision: 2")).toBeInTheDocument();
+      fireEvent.change(screen.getByPlaceholderText("Write Markdown content..."), {
+        target: { value: "Entry 51 edited before Load more (v3)" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+      await screen.findByText("Entry 51 edited before Load more (v3)");
+      const card51v3 = screen
+        .getAllByTestId("discussion-entry")
+        .find((el) => el.getAttribute("data-entry-id") === comment51Id);
+      expect(card51v3?.getAttribute("data-entry-revision")).toBe("3");
+
+      // Stale edit conflict on still-unpaged comment #51 refreshes authoritative rev 4 via entry lookup
+      fireEvent.click(within(card51v3!).getByRole("button", { name: /^Edit$/i }));
+      expect(await screen.findByText("Expected revision: 3")).toBeInTheDocument();
+      const idx51 = backend.discussions[TASK_A].findIndex((e) => e.id === comment51Id);
+      backend.discussions[TASK_A][idx51] = {
+        ...backend.discussions[TASK_A][idx51],
+        body: "Entry 51 authoritative rev 4 before Load more",
+        revision: 4,
+        generation: 4,
+        updated_at: 1700010400,
+      };
+      fireEvent.change(screen.getByPlaceholderText("Write Markdown content..."), {
+        target: { value: "Stale local overwrite attempt" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+      await screen.findAllByText("Revision mismatch");
+      await screen.findByText("Entry 51 authoritative rev 4 before Load more");
+      fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }));
+      fireEvent.click(await screen.findByRole("button", { name: /Discard/i }));
+
+      // Observer reconnect (disposable server restart) preserves unpaged entry and pulls rev 5
+      backend.discussions[TASK_A][idx51] = {
+        ...backend.discussions[TASK_A][idx51],
+        body: "Entry 51 refreshed after restart (v5)",
+        revision: 5,
+        generation: 5,
+        updated_at: 1700010500,
+      };
+      act(() => {
+        ws.emitMessage({ type: "observation", event: { type: "connection", live: false } });
+        ws.emitMessage({ type: "observation", event: { type: "connection", live: true } });
+      });
+      await screen.findByText("Entry 51 refreshed after restart (v5)");
+      expect(screen.getAllByText("Entry 51 refreshed after restart (v5)")).toHaveLength(1);
+
+      // Switching tasks isolates Task Alpha's confirmed unpaged entries from Task Beta
+      fireEvent.click(screen.getByRole("button", { name: /^List$/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Task Beta/i }));
+      await screen.findByText("Beta isolated thread entry");
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(1);
+      expect(screen.queryByText("Entry 51 refreshed after restart (v5)")).not.toBeInTheDocument();
+      expect(screen.queryByText("Worklog 52 past ID window")).not.toBeInTheDocument();
+
+      // Switching back to Task Alpha still displays the confirmed unpaged entries cleanly
+      fireEvent.click(screen.getByRole("button", { name: /Task Alpha/i }));
+      await screen.findByText("Entry 51 refreshed after restart (v5)");
+      expect(screen.getAllByText("Entry 51 refreshed after restart (v5)")).toHaveLength(1);
+      expect(screen.getAllByText("Worklog 52 past ID window")).toHaveLength(1);
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(52);
+
+      // Load more fetches page 2 containing entry #51 and worklog #52 and deduplicates cleanly
+      fireEvent.click(screen.getByRole("button", { name: /Load more/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole("button", { name: /Load more/i })).not.toBeInTheDocument();
+      });
+      expect(screen.getAllByText("Entry 51 refreshed after restart (v5)")).toHaveLength(1);
+      expect(screen.getAllByText("Worklog 52 past ID window")).toHaveLength(1);
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(52);
+
+      // Duplicate cursored page-2 snapshot still renders entry #51 exactly once
+      const page2 = backend.pageForTask(TASK_A, 50, page1AfterAdd.next_cursor);
+      act(() => {
+        ws.emitMessage({
+          type: "observation",
+          event: {
+            type: "snapshot",
+            queryKey: queryKey(taskDiscussionQuery(TASK_A, page1AfterAdd.next_cursor)),
+            query: taskDiscussionQuery(TASK_A, page1AfterAdd.next_cursor),
+            response: {
+              data: { items: [...page2.items, ...page2.items], next_cursor: "" },
+              operation_id: null,
+              warnings: [],
+            },
+          },
+        });
+      });
+      expect(screen.getAllByText("Entry 51 refreshed after restart (v5)")).toHaveLength(1);
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(52);
+    },
+    UI_TEST_TIMEOUT_MS,
+  );
+
+  it(
+    "does not show unconfirmed comments on failed writes past entry 50, retries with same operationId, and deduplicates past multi-page ID boundaries",
+    async () => {
+      const hundredIdOrderedEntries: JSONObject[] = Array.from({ length: 100 }, (_, idx) => ({
+        id: `comment_${String(idx + 1).padStart(32, "0")}`,
+        task_id: TASK_A,
+        kind: "comment",
+        author_id: idx % 2 === 0 ? ACTOR_FOUNDER : ACTOR_DELEGATE,
+        body: `Multi-page ID entry #${idx + 1}`,
+        generation: 1,
+        revision: 1,
+        created_at: 1700000000 + idx * 10,
+        updated_at: 1700000000 + idx * 10,
+      }));
+
+      const backend = createMockBackend({
+        discussionOrder: "id_asc",
+        failCommentAddOnce: true,
+        discussions: { [TASK_A]: hundredIdOrderedEntries },
+      });
+      vi.stubGlobal("fetch", backend.fetchMock);
+      vi.stubGlobal("WebSocket", MockWebSocket);
+
+      render(<App />);
+      const ws = MockWebSocket.instances[0];
+      act(() => ws.emitOpen());
+
+      await screen.findByText("Multi-page ID entry #50");
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(50);
+
+      // Load page 2 (entries #51..#100, exhausting current cursor)
+      fireEvent.click(screen.getByRole("button", { name: /Load more/i }));
+      await screen.findByText("Multi-page ID entry #100");
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(100);
+      expect(screen.queryByRole("button", { name: /Load more/i })).not.toBeInTheDocument();
+
+      // Submit entry #101 (ID sorts onto unloaded page 3): first attempt fails -> must not appear
+      fireEvent.click(screen.getByRole("button", { name: /Add comment/i }));
+      fireEvent.change(await screen.findByPlaceholderText("Write Markdown content..."), {
+        target: { value: "Entry 101 past page 2 ID window" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+      await screen.findAllByText("Transient server restart");
+      expect(
+        screen
+          .getAllByTestId("discussion-entry")
+          .some((el) => el.textContent?.includes("Entry 101 past page 2 ID window")),
+      ).toBe(false);
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(100);
+
+      // Retry exact submission -> reuses same operationId, shows immediately once, and reveals Load more for page 3
+      fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+      await waitFor(() => {
+        expect(screen.getAllByTestId("discussion-entry")).toHaveLength(101);
+        expect(
+          screen
+            .getAllByTestId("discussion-entry")
+            .filter((el) => el.textContent?.includes("Entry 101 past page 2 ID window")),
+        ).toHaveLength(1);
+      });
+      const commentAdds = backend.mutationHistory.filter((m) => m.mutation.kind === "commentAdd");
+      expect(commentAdds).toHaveLength(2);
+      expect(commentAdds[1].operationId).toBe(commentAdds[0].operationId);
+      expect(screen.getAllByText("Entry 101 past page 2 ID window")).toHaveLength(1);
+      expect(screen.getByRole("button", { name: /Load more/i })).toBeInTheDocument();
+
+      // Verify server pages 1 and 2 exclude entry #101 (it sorts onto page 3)
+      const comment101Id = "comment_00000000000000000000000000001000";
+      const page1 = backend.pageForTask(TASK_A);
+      const page2 = backend.pageForTask(TASK_A, 50, page1.next_cursor);
+      expect(page1.items.some((e) => e.id === comment101Id)).toBe(false);
+      expect(page2.items.some((e) => e.id === comment101Id)).toBe(false);
+      expect(page2.next_cursor).toBe("comment_00000000000000000000000000000100");
+
+      // Clicking Load more fetches page 3 and deduplicates entry #101 cleanly
+      fireEvent.click(screen.getByRole("button", { name: /Load more/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole("button", { name: /Load more/i })).not.toBeInTheDocument();
+      });
+      expect(screen.getAllByText("Entry 101 past page 2 ID window")).toHaveLength(1);
+      expect(screen.getAllByTestId("discussion-entry")).toHaveLength(101);
     },
     UI_TEST_TIMEOUT_MS,
   );

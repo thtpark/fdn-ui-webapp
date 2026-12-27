@@ -49,6 +49,7 @@ export const TaskWorkspace: React.FC = () => {
     getResource,
     loadResource,
     discussionExtra,
+    confirmedDiscussionByTask,
     loadMoreDiscussion,
     openEditor,
     navigate,
@@ -167,6 +168,10 @@ export const TaskWorkspace: React.FC = () => {
   );
   const page1NextCursor = asString(asObject(discussionState?.value)?.next_cursor) ?? "";
   const extraForCurrentTask = discussionExtra.taskId === selectedTaskId ? discussionExtra : null;
+  const confirmedForCurrentTask = useMemo(
+    () => (selectedTaskId ? confirmedDiscussionByTask[selectedTaskId] ?? [] : []),
+    [selectedTaskId, confirmedDiscussionByTask],
+  );
   const effectiveNextCursor =
     extraForCurrentTask && extraForCurrentTask.loadedPages > 0
       ? extraForCurrentTask.nextCursor
@@ -176,11 +181,15 @@ export const TaskWorkspace: React.FC = () => {
     () =>
       selectedTaskId
         ? normalizeDiscussionItems(
-            [...page1DiscussionItems, ...(extraForCurrentTask?.items ?? [])],
+            [
+              ...page1DiscussionItems,
+              ...(extraForCurrentTask?.items ?? []),
+              ...confirmedForCurrentTask,
+            ],
             selectedTaskId,
           )
         : [],
-    [selectedTaskId, page1DiscussionItems, extraForCurrentTask?.items],
+    [selectedTaskId, page1DiscussionItems, extraForCurrentTask?.items, confirmedForCurrentTask],
   );
 
   const handleRefreshDiscussion = (tid: string) => {

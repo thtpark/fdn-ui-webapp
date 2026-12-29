@@ -1,5 +1,6 @@
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 
 const ALLOWED_LOCALHOST_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
@@ -40,7 +41,21 @@ function localhostOnlyGuard(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), localhostOnlyGuard()],
+  plugins: [
+    react(),
+    localhostOnlyGuard(),
+    {
+      name: "foundation-license",
+      generateBundle() {
+        // The standalone CLI embeds the complete web distribution.
+        this.emitFile({
+          type: "asset",
+          fileName: "LICENSE.txt",
+          source: readFileSync(path.resolve(__dirname, "LICENSE")),
+        });
+      },
+    },
+  ],
   resolve: {
     alias: {
       "@shared": path.resolve(__dirname, "shared"),

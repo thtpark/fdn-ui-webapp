@@ -132,4 +132,98 @@ describe("PreviewCLI & Localhost REST API", () => {
       expect(toManual.data.snapshot.actor?.mode).toBe("manual");
     }
   });
+
+  it("persists parent_id for preview discussion replies and leaves worklogs unlinked", async () => {
+    const disc = await post<{
+      ok: boolean;
+      response: { data: { items: Array<Record<string, unknown>> } };
+    }>("/api/query", { kind: "discussion", id: PREVIEW_IDS.taskOnboarding, limit: 60 });
+    expect(disc.status).toBe(200);
+    const items = disc.data.response.data.items;
+    const threadedComments = items.filter((e) => e.kind === "comment" && typeof e.parent_id === "string");
+    expect(threadedComments.length).toBeGreaterThan(0);
+    expect(items.some((e) => e.kind === "worklog" && e.parent_id)).toBe(false);
+
+    const parentComment = items.find((e) => e.kind === "comment" && !e.parent_id);
+    expect(parentComment).toBeDefined();
+    const parentId = String(parentComment!.id);
+
+    const created = await post<{
+      ok: boolean;
+      response: { data: Record<string, unknown> };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "commentAdd",
+        target: PREVIEW_IDS.taskOnboarding,
+        body: { body: "Preview threaded reply", attachment_ids: [], parent_id: parentId },
+      },
+      operationId: "ui_test_preview_reply_parent_01",
+    });
+    expect(created.status).toBe(200);
+    expect(created.data.response.data.parent_id).toBe(parentId);
+    expect(created.data.response.data.reply_to_id).toBeUndefined();
+
+    // Ordinary comment remains parentless
+    const topLevel = await post<{
+      ok: boolean;
+      response: { data: Record<string, unknown> };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "commentAdd",
+        target: PREVIEW_IDS.taskOnboarding,
+        body: { body: "Preview top-level comment", attachment_ids: [] },
+      },
+      operationId: "ui_test_preview_top_level_01",
+    });
+    expect(topLevel.status).toBe(200);
+    expect(topLevel.data.response.data.parent_id).toBeNull();
+
+    // Worklogs and runs cannot be reply parents, and worklogs cannot submit a parent ID
+    const worklogEntry = items.find((e) => e.kind === "worklog");
+    expect(worklogEntry).toBeDefined();
+    const replyToWorklog = await post<{ ok: boolean; error: { code: string; message: string } }>(
+      "/api/mutate",
+      {
+        mutation: {
+          kind: "commentAdd",
+          target: PREVIEW_IDS.taskOnboarding,
+          body: { body: "Invalid worklog reply", attachment_ids: [], parent_id: String(worklogEntry!.id) },
+        },
+        operationId: "ui_test_preview_reply_worklog_01",
+      },
+    );
+    expect(replyToWorklog.status).toBe(400);
+    expect(replyToWorklog.data.ok).toBe(false);
+    expect(replyToWorklog.data.error.code).toBe("invalid");
+
+    const replyToRun = await post<{ ok: boolean; error: { code: string; message: string } }>(
+      "/api/mutate",
+      {
+        mutation: {
+          kind: "commentAdd",
+          target: PREVIEW_IDS.taskOnboarding,
+          body: { body: "Invalid run reply", attachment_ids: [], parent_id: PREVIEW_IDS.run1 },
+        },
+        operationId: "ui_test_preview_reply_run_01",
+      },
+    );
+    expect(replyToRun.status).toBe(400);
+    expect(replyToRun.data.ok).toBe(false);
+    expect(replyToRun.data.error.code).toBe("invalid");
+
+    const worklogWithParent = await post<{ ok: boolean; error: { code: string; message: string } }>(
+      "/api/mutate",
+      {
+        mutation: {
+          kind: "worklog",
+          target: PREVIEW_IDS.taskOnboarding,
+          body: { body: "Worklog with invalid parent", parent_id: parentId },
+        },
+        operationId: "ui_test_preview_worklog_parent_01",
+      },
+    );
+    expect(worklogWithParent.status).toBe(400);
+    expect(worklogWithParent.data.ok).toBe(false);
+    expect(worklogWithParent.data.error.code).toBe("invalid");
+  });
 });

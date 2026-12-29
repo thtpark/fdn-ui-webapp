@@ -1,5 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
+import {
+  formatDiscussionParentId,
+  inspectCommentReplyTarget,
+  INVALID_REPLY_PARENT_ERROR,
+} from "@shared/discussion";
 import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
 import { getManualWriteEligibility } from "@shared/writePolicy";
@@ -68,7 +73,15 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   }, []);
 
   const init = request.initial ?? {};
-  const draftKey = request.draftKey ?? `${request.kind}:${request.target ?? "new"}`;
+  const replyTarget =
+    request.kind === "commentAdd"
+      ? inspectCommentReplyTarget(init)
+      : { hasParent: false, valid: true as const };
+  const draftKey =
+    request.draftKey ??
+    (request.kind === "commentAdd" && replyTarget.hasParent && replyTarget.valid && replyTarget.parentId
+      ? `commentReply:${request.target ?? "new"}:${replyTarget.parentId}`
+      : `${request.kind}:${request.target ?? "new"}`);
 
   const [title, setTitle] = useState(asString(init.title) ?? asString(init.name) ?? "");
   const [body, setBody] = useState(
@@ -328,8 +341,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         };
       case "commentAdd": {
         const fields: Record<string, string | string[]> = { body, attachment_ids: [] };
-        const parentId = asString(init.parent_id) ?? asString(init.reply_to_id);
-        if (parentId) fields.parent_id = parentId;
+        if (replyTarget.hasParent && replyTarget.valid && replyTarget.parentId) {
+          fields.parent_id = replyTarget.parentId;
+        }
         return {
           mutation: {
             kind: "commentAdd",
@@ -525,6 +539,10 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       return;
     }
     setError(null);
+    if (request.kind === "commentAdd" && !replyTarget.valid) {
+      setError(replyTarget.error ?? INVALID_REPLY_PARENT_ERROR);
+      return;
+    }
     if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
       setConfirmClearNote(true);
       return;
@@ -558,6 +576,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         <div className="modal-header">
           <div>
             <strong>{editorTitle(request)}</strong>
+            {request.kind === "commentAdd" && replyTarget.hasParent && replyTarget.valid && replyTarget.parentId && (
+              <div className="small muted" data-reply-parent-id={replyTarget.parentId}>
+                Replying to comment <code className="inline-code">{formatDiscussionParentId(replyTarget.parentId)}</code>
+              </div>
+            )}
             {request.revision !== undefined && (
               <div className="small muted">Expected revision: {request.revision}</div>
             )}
@@ -576,7 +599,16 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           {!writeEligibility.eligible && writeEligibility.reason && (
             <ErrorNotice message={writeEligibility.reason} />
           )}
-          {error && error !== writeEligibility.reason && <ErrorNotice message={error} />}
+          {request.kind === "commentAdd" && !replyTarget.valid && (
+            <ErrorNotice message={replyTarget.error ?? INVALID_REPLY_PARENT_ERROR} />
+          )}
+          {error &&
+            error !== writeEligibility.reason &&
+            !(
+              request.kind === "commentAdd" &&
+              !replyTarget.valid &&
+              error === (replyTarget.error ?? INVALID_REPLY_PARENT_ERROR)
+            ) && <ErrorNotice message={error} />}
 
           {["taskCreate", "taskEdit", "projectCreate", "projectEdit", "knowledgeEdit", "publicationCreate", "publicationEdit", "workspaceBind"].includes(request.kind) && (
             <div className="field-group">
@@ -909,7 +941,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           <button
             type="button"
             className="btn btn-primary"
-            disabled={!writeEligibility.eligible || writing}
+            disabled={!writeEligibility.eligible || writing || !replyTarget.valid}
             aria-busy={writing || undefined}
             onClick={() => void handleSubmit(false)}
           >

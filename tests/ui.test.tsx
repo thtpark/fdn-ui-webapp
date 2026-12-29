@@ -23,12 +23,21 @@ function createDeferred<T>(): Deferred<T> {
 }
 
 function makeSnapshot(overrides?: Partial<ConnectionSnapshot>): ConnectionSnapshot {
+  const connected = overrides?.connected ?? true;
   return {
-    connected: true,
+    connected,
     preview: false,
     settings: { executable: "/usr/local/bin/agent-cli", configuration: "" },
     availableCommands: [],
     unresolvedCount: 0,
+    binding: connected
+      ? {
+          instance_id: "inst_ui_test",
+          agent_id: overrides?.actor?.id ?? "agent_11111111111111111111111111111111",
+          device_id: "dev_ui_test",
+          generation: 1,
+        }
+      : undefined,
     actor: {
       raw: {},
       id: "agent_11111111111111111111111111111111",
@@ -554,12 +563,12 @@ describe("Foundation React UI", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Send to 2 recipient\(s\)/i })).toBeDisabled();
+      expect(screen.getByRole("button", { name: /Send to 0 recipient\(s\)/i })).toBeDisabled();
     });
     expect(
       screen.getByText(/Sending announcements requires a connected Foundation session/i),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Send to 2 recipient\(s\)/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Send to 0 recipient\(s\)/i }));
     expect(mutateRequests).toHaveLength(1);
   });
 
@@ -699,5 +708,103 @@ describe("Foundation React UI", () => {
       "placeholder",
       "Write a message... (Enter to send, Shift+Enter for newline)",
     );
+  });
+
+  it("keeps threaded reply EditorModal free of false Manual mode alerts on delayed rejection and success", async () => {
+    const manualSnapshot = makeSnapshot();
+    const rejectedReply = createDeferred<MockResponse>();
+    const succeededReply = createDeferred<MockResponse>();
+    let attempt = 0;
+    const { mutateRequests } = setupMockApi({
+      snapshot: manualSnapshot,
+      onMutate: () => {
+        attempt += 1;
+        return attempt === 1 ? rejectedReply.promise : succeededReply.promise;
+      },
+    });
+
+    const parentId = "comment_66666666666666666666666666666666";
+    const taskId = "task_77777777777777777777777777777777";
+    render(
+      <AppProvider>
+        <EditorModal
+          request={{
+            id: "ed_reply_delayed",
+            kind: "commentAdd",
+            target: taskId,
+            draftKey: `commentReply:${taskId}:${parentId}`,
+            initial: { parent_id: parentId, parent_kind: "comment" },
+            contextTitle: "Reply",
+          }}
+        />
+      </AppProvider>,
+    );
+
+    const publishBtn = await screen.findByRole("button", { name: /^Publish$/i });
+    await waitFor(() => {
+      expect(publishBtn).toBeEnabled();
+    });
+    const textarea = screen.getByPlaceholderText("Write Markdown content...");
+    fireEvent.change(textarea, { target: { value: "Threaded reply check" } });
+
+    fireEvent.click(publishBtn);
+    fireEvent.click(publishBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
+    });
+    expect(mutateRequests).toHaveLength(1);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByText(/connected Manual mode/i)).not.toBeInTheDocument();
+
+    await act(async () => {
+      rejectedReply.resolve(
+        jsonResponse(
+          {
+            ok: false,
+            error: { code: "conflict", message: "comment parent refreshed", retryable: false },
+            snapshot: manualSnapshot,
+          },
+          400,
+        ),
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^Publish$/i })).toBeEnabled();
+    });
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toHaveTextContent("comment parent refreshed");
+    expect(screen.queryByText(/connected Manual mode/i)).not.toBeInTheDocument();
+
+    const retryPublishBtn = screen.getByRole("button", { name: /^Publish$/i });
+    fireEvent.click(retryPublishBtn);
+    fireEvent.click(retryPublishBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
+    });
+    expect(mutateRequests).toHaveLength(2);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await act(async () => {
+      succeededReply.resolve(
+        jsonResponse({
+          ok: true,
+          response: { data: { id: "comment_88888888888888888888888888888888", parent_id: parentId }, warnings: [] },
+          proposal: { id: "ui_reply_2", state: "accepted", result: { parent_id: parentId } },
+          snapshot: manualSnapshot,
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^Publish$/i })).toBeEnabled();
+    });
+    expect(mutateRequests).toHaveLength(2);
+    expect((mutateRequests[1]?.mutation as JSONObject | undefined)?.body).toMatchObject({
+      body: "Threaded reply check",
+      parent_id: parentId,
+    });
   });
 });

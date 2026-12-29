@@ -5,6 +5,7 @@ import type {
   CLIResponse,
   ConnectionSettings,
   ConnectionSnapshot,
+  DiagnosticsSnapshotRecord,
   JSONValue,
   Mutation,
   ObservationEvent,
@@ -92,7 +93,7 @@ export const api = {
 
   listDiagnosticsCache(): Promise<{
     ok: boolean;
-    items: Array<{ agent_id: string; saved_at: number; snapshot: JSONValue }>;
+    items: DiagnosticsSnapshotRecord[];
   }> {
     return apiFetch("/api/diagnostics-cache");
   },
@@ -189,6 +190,7 @@ export const api = {
 export type ServerWsMessage =
   | { type: "connection_snapshot"; snapshot: ConnectionSnapshot }
   | { type: "observation"; event: ObservationEvent }
+  | { type: "proposals_updated" }
   | { type: "chat_update"; conversation: ChatConversation }
   | { type: "chat_ui_effect"; effect: { type: string; payload: Record<string, unknown> } };
 

@@ -157,6 +157,49 @@ export interface AppContextValue {
 
 const EMPTY_RESOURCE: ResourceState = { loading: false, warnings: [] };
 
+export function snapshotBindingKey(snap: ConnectionSnapshot): string | null {
+  if (!snap.connected || !snap.binding) return null;
+  return JSON.stringify([
+    snap.preview,
+    snap.binding.instance_id,
+    snap.binding.agent_id,
+    snap.binding.device_id,
+    snap.binding.generation,
+  ]);
+}
+
+function shouldAcceptSendAckConversation(
+  existing: ChatConversation | undefined,
+  incoming: ChatConversation,
+): boolean {
+  if (!existing) return true;
+  if (existing.turns.length < incoming.turns.length) return true;
+  if (existing.turns.length > incoming.turns.length) return false;
+  const curTurn = existing.turns[existing.turns.length - 1];
+  const incTurn = incoming.turns[incoming.turns.length - 1];
+  if (!curTurn || !incTurn) return true;
+  if (curTurn.id !== incTurn.id) return incoming.updatedAt >= existing.updatedAt;
+  if (curTurn.state !== "running" && incTurn.state === "running") return false;
+  if (curTurn.actions.length > incTurn.actions.length) return false;
+  if (curTurn.pendingConfirmation && !incTurn.pendingConfirmation) return false;
+  if ((curTurn.reply && !incTurn.reply) || (curTurn.error && !incTurn.error)) return false;
+  if (curTurn.completedAt && !incTurn.completedAt) return false;
+  const curProgressed = curTurn.actions.some((act, idx) => {
+    const incAct = incTurn.actions[idx];
+    return (
+      !incAct ||
+      (incAct.state === "running" && act.state !== "running") ||
+      (incAct.state === "awaiting_confirmation" &&
+        act.state !== "awaiting_confirmation" &&
+        act.state !== "running") ||
+      (Boolean(act.operationId) && !incAct.operationId) ||
+      (Boolean(act.result) && !incAct.result) ||
+      (Boolean(act.detail) && !incAct.detail)
+    );
+  });
+  return !curProgressed;
+}
+
 const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -221,6 +264,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Resources & Proposals
   const [resources, setResources] = useState<Record<string, ResourceState>>({});
   const [proposals, setProposals] = useState<ProposalRecord[]>([]);
+  const bindingKeyRef = useRef<string | null>(null);
+  const connectionSeqRef = useRef(0);
 
   // Founder Chat
   const [chatProviders, setChatProviders] = useState<ChatProviderOption[]>([]);
@@ -228,6 +273,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Modals / Sheets
   const [editorRequest, setEditorRequest] = useState<EditorRequest | null>(null);
+  const editorSeqRef = useRef(0);
   const [announcementRequest, setAnnouncementRequest] = useState<AnnouncementRequest | null>(null);
   const [showAgentAddition, setShowAgentAddition] = useState(false);
   const [humanHelpRequest, setHumanHelpRequest] = useState<HumanHelpRequest | null>(null);
@@ -305,6 +351,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
   }, []);
 
+  const resetBindingScopedState = useCallback(() => {
+    setResources({});
+    setProposals([]);
+    setChats([]);
+    setSavedFilters([]);
+    setHistory([]);
+    setSelectedTaskId(undefined);
+    setSelectedRoomId(undefined);
+    setSelectedChatId(undefined);
+    setSelectedAgentId(undefined);
+    setSelectedProjectId(undefined);
+    setSelectedFileId(undefined);
+    setSelectedNoteScope("company");
+    setSelectedNoteTarget("");
+    setSelectedReference(null);
+    setUsageAgentId("");
+    setDiagnosticsAgentId("");
+  }, []);
+
   const getResource = useCallback(
     (q: ReadQuery): ResourceState => resources[queryKey(q)] ?? EMPTY_RESOURCE,
     [resources],
@@ -312,6 +377,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loadResource = useCallback(async (q: ReadQuery): Promise<ResourceState> => {
     const key = queryKey(q);
+    const keyAtStart = bindingKeyRef.current;
+    const seqAtStart = connectionSeqRef.current;
     setResources((prev) => ({
       ...prev,
       [key]: { ...(prev[key] ?? EMPTY_RESOURCE), loading: true, failure: undefined },
@@ -324,29 +391,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         value: response.data,
         warnings: response.warnings ?? [],
       };
-      setResources((prev) => ({ ...prev, [key]: next }));
+      if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
+        setResources((prev) => ({ ...prev, [key]: next }));
+      }
       return next;
     } catch (err) {
       const failure = err instanceof Error ? err.message : String(err);
       let nextState: ResourceState = { loading: false, failure, warnings: [] };
-      setResources((prev) => {
-        nextState = {
-          loading: false,
-          value: prev[key]?.value,
-          loadedAt: prev[key]?.loadedAt,
-          failure,
-          warnings: [],
-        };
-        return { ...prev, [key]: nextState };
-      });
+      if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
+        setResources((prev) => {
+          nextState = {
+            loading: false,
+            value: prev[key]?.value,
+            loadedAt: prev[key]?.loadedAt,
+            failure,
+            warnings: [],
+          };
+          return { ...prev, [key]: nextState };
+        });
+      }
       return nextState;
     }
   }, []);
 
   const refreshProposals = useCallback(async () => {
+    const keyAtStart = bindingKeyRef.current;
+    const seqAtStart = connectionSeqRef.current;
+    if (!keyAtStart) {
+      setProposals([]);
+      return;
+    }
     try {
       const res = await api.listProposals();
-      setProposals(res.items);
+      if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
+        setProposals(res.items);
+      }
     } catch {
       // Ignore
     }
@@ -449,15 +528,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setConnectionError(null);
       try {
         const res = await api.connect(opts);
+        const nextKey = snapshotBindingKey(res.snapshot);
+        bindingKeyRef.current = nextKey;
+        connectionSeqRef.current += 1;
+        const seqAtConnect = connectionSeqRef.current;
+        resetBindingScopedState();
         setSnapshot(res.snapshot);
-        setResources({});
         setSection("tasks");
         await refreshCore();
+        if (bindingKeyRef.current !== nextKey || connectionSeqRef.current !== seqAtConnect) {
+          return;
+        }
         const [filtersRes, chatsRes, providersRes] = await Promise.all([
           api.listSavedFilters().catch(() => ({ items: [] })),
           api.listChats().catch(() => ({ items: [] })),
           api.listChatProviders().catch(() => ({ providers: [] })),
         ]);
+        if (bindingKeyRef.current !== nextKey || connectionSeqRef.current !== seqAtConnect) {
+          return;
+        }
         setSavedFilters(filtersRes.items);
         setChats(chatsRes.items);
         setChatProviders(providersRes.providers);
@@ -467,26 +556,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setConnecting(false);
       }
     },
-    [refreshCore],
+    [refreshCore, resetBindingScopedState],
   );
 
   const disconnect = useCallback(async () => {
     if (writing) return;
     const res = await api.disconnect();
+    bindingKeyRef.current = null;
+    connectionSeqRef.current += 1;
+    resetBindingScopedState();
     setSnapshot(res.snapshot);
-    setResources({});
-    setProposals([]);
-    setChats([]);
-    setSelectedTaskId(undefined);
-    setSelectedRoomId(undefined);
-    setSelectedAgentId(undefined);
-    setSelectedProjectId(undefined);
-    setSelectedFileId(undefined);
-    setSelectedNoteScope("company");
-    setSelectedNoteTarget("");
-    setSelectedReference(null);
     setSection("connection");
-  }, [writing]);
+  }, [writing, resetBindingScopedState]);
 
   const executeMutation = useCallback(
     async (
@@ -618,15 +699,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       provider: ChatProviderId,
       model: string,
     ) => {
-      const res = await api.sendChatPrompt({ conversationId, prompt, provider, model });
-      setChats((prev) => [res.conversation, ...prev.filter((c) => c.id !== res.conversation.id)]);
+      try {
+        const res = await api.sendChatPrompt({ conversationId, prompt, provider, model });
+        setChats((prev) => {
+          const existing = prev.find((c) => c.id === res.conversation.id);
+          if (!shouldAcceptSendAckConversation(existing, res.conversation)) {
+            return prev;
+          }
+          return [res.conversation, ...prev.filter((c) => c.id !== res.conversation.id)];
+        });
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : String(err));
+      }
     },
     [],
   );
 
-  const confirmChatAction = useCallback(async (confirmationId: string, approved: boolean) => {
-    await api.confirmChatAction(confirmationId, approved);
-  }, []);
+  const confirmChatAction = useCallback(
+    async (confirmationId: string, approved: boolean) => {
+      try {
+        await api.confirmChatAction(confirmationId, approved);
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : String(err));
+      } finally {
+        await refreshProposals();
+      }
+    },
+    [refreshProposals],
+  );
 
   // Boot: check server connection or ?preview=1
   useEffect(() => {
@@ -635,17 +735,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const { snapshot: initial } = await api.getConnection();
         if (!active) return;
+        const nextKey = snapshotBindingKey(initial);
+        bindingKeyRef.current = nextKey;
+        const seqAtBoot = connectionSeqRef.current;
         setSnapshot(initial);
         const urlParams = new URLSearchParams(window.location.search);
         if (initial.connected) {
           setSection("tasks");
           await refreshCore();
+          if (
+            !active ||
+            bindingKeyRef.current !== nextKey ||
+            connectionSeqRef.current !== seqAtBoot
+          ) {
+            return;
+          }
           const [f, c, p] = await Promise.all([
             api.listSavedFilters().catch(() => ({ items: [] })),
             api.listChats().catch(() => ({ items: [] })),
             api.listChatProviders().catch(() => ({ providers: [] })),
           ]);
-          if (!active) return;
+          if (
+            !active ||
+            bindingKeyRef.current !== nextKey ||
+            connectionSeqRef.current !== seqAtBoot
+          ) {
+            return;
+          }
           setSavedFilters(f.items);
           setChats(c.items);
           setChatProviders(p.providers);
@@ -666,8 +782,45 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return connectEventSocket(
       (msg) => {
         if (msg.type === "connection_snapshot") {
+          const prevKey = bindingKeyRef.current;
+          const nextKey = snapshotBindingKey(msg.snapshot);
+          bindingKeyRef.current = nextKey;
           setSnapshot(msg.snapshot);
+          if (!msg.snapshot.connected) {
+            if (prevKey !== null) {
+              connectionSeqRef.current += 1;
+            }
+            resetBindingScopedState();
+          } else if (prevKey !== nextKey) {
+            connectionSeqRef.current += 1;
+            const seqAtSwitch = connectionSeqRef.current;
+            resetBindingScopedState();
+            void (async () => {
+              await refreshCore();
+              if (
+                bindingKeyRef.current !== nextKey ||
+                connectionSeqRef.current !== seqAtSwitch
+              ) {
+                return;
+              }
+              const [filtersRes, chatsRes, providersRes] = await Promise.all([
+                api.listSavedFilters().catch(() => ({ items: [] })),
+                api.listChats().catch(() => ({ items: [] })),
+                api.listChatProviders().catch(() => ({ providers: [] })),
+              ]);
+              if (
+                bindingKeyRef.current !== nextKey ||
+                connectionSeqRef.current !== seqAtSwitch
+              ) {
+                return;
+              }
+              setSavedFilters(filtersRes.items);
+              setChats(chatsRes.items);
+              setChatProviders(providersRes.providers);
+            })();
+          }
         } else if (msg.type === "observation") {
+          if (!bindingKeyRef.current) return;
           if (msg.event.type === "snapshot") {
             const { queryKey: qk, response } = msg.event;
             setResources((prev) => ({
@@ -680,7 +833,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               },
             }));
           }
+        } else if (msg.type === "proposals_updated") {
+          void refreshProposals();
         } else if (msg.type === "chat_update") {
+          if (!bindingKeyRef.current) return;
           setChats((prev) => [
             msg.conversation,
             ...prev.filter((c) => c.id !== msg.conversation.id),
@@ -697,6 +853,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       },
       () => {
+        if (!bindingKeyRef.current) return;
         // Re-sync live observer subscriptions and visible room state after a WS reconnect
         void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
         const roomId = currentRouteRef.current.roomId;
@@ -707,7 +864,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       },
     );
-  }, [navigate, loadResource]);
+  }, [navigate, loadResource, refreshCore, refreshProposals, resetBindingScopedState]);
 
   // Re-sync subscriptions and visible data when returning to the browser tab
   useEffect(() => {
@@ -920,7 +1077,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     sendChatPrompt,
     confirmChatAction,
     editorRequest,
-    openEditor: (req) => setEditorRequest({ ...req, id: `ed_${Date.now()}` }),
+    openEditor: (req) =>
+      setEditorRequest({ ...req, id: `ed_${Date.now()}_${++editorSeqRef.current}` }),
     closeEditor: () => setEditorRequest(null),
     announcementRequest,
     openAnnouncement: (req) => setAnnouncementRequest({ ...req, id: `ann_${Date.now()}` }),

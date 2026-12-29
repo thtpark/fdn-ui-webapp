@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bookmark,
   CheckCircle2,
@@ -15,6 +15,12 @@ import {
 } from "lucide-react";
 import type { JSONObject, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import {
+  getReplyableCommentId,
+  indexDiscussionEntriesById,
+  resolveDiscussionParent,
+  type DiscussionParentContext,
+} from "@shared/discussion";
 import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, formatRelative, JSONInspector, StateBadge } from "../components/Common";
@@ -47,6 +53,7 @@ export const TaskWorkspace: React.FC = () => {
     getResource,
     loadResource,
     openEditor,
+    openEntityReference,
     navigate,
     executeMutation,
     manualAvailable,
@@ -56,6 +63,9 @@ export const TaskWorkspace: React.FC = () => {
   const [activityFilter, setActivityFilter] = useState<"all" | "comment" | "worklog" | "run">("all");
   const [newFilterName, setNewFilterName] = useState("");
   const [showSaveFilter, setShowSaveFilter] = useState(false);
+  const [highlightedEntryId, setHighlightedEntryId] = useState<string | null>(null);
+  const entryRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const highlightTimerRef = useRef<number | null>(null);
 
   const tasksQuery: ReadQuery = {
     kind: "tasks",
@@ -143,6 +153,11 @@ export const TaskWorkspace: React.FC = () => {
   }, [selectedTaskId, getResource, allTasks]);
 
   useEffect(() => {
+    setHighlightedEntryId(null);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
     if (!selectedTaskId) return;
     void loadResource({ kind: "task", id: selectedTaskId });
     void loadResource({ kind: "discussion", id: selectedTaskId, limit: 50 });
@@ -151,6 +166,15 @@ export const TaskWorkspace: React.FC = () => {
     void loadResource({ kind: "taskRecurrence", id: selectedTaskId });
     void loadResource({ kind: "taskOccurrences", id: selectedTaskId });
   }, [selectedTaskId]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const discussionItems = useMemo(
     () =>
@@ -180,7 +204,12 @@ export const TaskWorkspace: React.FC = () => {
   const combinedActivity = useMemo(() => {
     const items: Array<{ kind: "comment" | "worklog" | "run"; ts: number; data: JSONObject }> = [];
     for (const d of discussionItems) {
-      const k = asString(d.kind) === "worklog" ? "worklog" : "comment";
+      const rawKind = asString(d.kind)?.trim();
+      const rawId = asString(d.id)?.trim();
+      const k =
+        rawKind === "worklog" || (rawId !== undefined && rawId.startsWith("worklog_"))
+          ? "worklog"
+          : "comment";
       if (activityFilter === "all" || activityFilter === k) {
         items.push({ kind: k, ts: asNumber(d.created_at) ?? 0, data: d });
       }
@@ -196,6 +225,43 @@ export const TaskWorkspace: React.FC = () => {
     }
     return items.sort((a, b) => b.ts - a.ts);
   }, [discussionItems, runItems, activityFilter]);
+
+  const loadedDiscussionById = useMemo(
+    () => indexDiscussionEntriesById(discussionItems, selectedTaskId),
+    [discussionItems, selectedTaskId],
+  );
+  const visibleActivity = useMemo(() => combinedActivity.slice(0, 30), [combinedActivity]);
+  const visibleEntryIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of visibleActivity) {
+      if (item.kind !== "run") {
+        const entryId = asString(item.data.id)?.trim();
+        if (entryId) ids.add(entryId);
+      }
+    }
+    return ids;
+  }, [visibleActivity]);
+
+  const handleOpenParent = (parent: DiscussionParentContext) => {
+    if (parent.inTimeline) {
+      const targetEl = entryRefs.current.get(parent.parentId);
+      if (targetEl) {
+        targetEl.scrollIntoView?.({ behavior: "smooth", block: "center" });
+        setHighlightedEntryId(parent.parentId);
+        if (highlightTimerRef.current !== null) {
+          window.clearTimeout(highlightTimerRef.current);
+        }
+        highlightTimerRef.current = window.setTimeout(() => {
+          setHighlightedEntryId((cur) => (cur === parent.parentId ? null : cur));
+          highlightTimerRef.current = null;
+        }, 2400);
+        return;
+      }
+    }
+    if (parent.reference) {
+      openEntityReference(parent.reference);
+    }
+  };
 
   const renderTaskRow = (task: JSONObject) => {
     const id = asString(task.id) ?? "";
@@ -505,11 +571,15 @@ export const TaskWorkspace: React.FC = () => {
                 </div>
 
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  {combinedActivity.slice(0, 30).map((item) => {
+                  {visibleActivity.map((item) => {
                     const id = asString(item.data.id) ?? String(item.ts);
                     if (item.kind === "run") {
                       return (
-                        <div key={id} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-elevated)" }}>
+                        <div
+                          key={id}
+                          data-run-id={id}
+                          style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-elevated)" }}
+                        >
                           <div className="row-between">
                             <div className="row">
                               <StateBadge text={`Run · ${asString(item.data.state) ?? "completed"}`} />
@@ -523,8 +593,34 @@ export const TaskWorkspace: React.FC = () => {
                     }
                     const authorId = asString(item.data.author_id) ?? "";
                     const isMine = authorId === snapshot.actor?.id;
+                    const replyTargetId =
+                      item.kind === "comment" ? getReplyableCommentId(item.data) : undefined;
+                    const canEditComment = isMine && item.kind === "comment";
+                    const parentContext = resolveDiscussionParent(
+                      item.data,
+                      loadedDiscussionById,
+                      visibleEntryIds,
+                    );
+                    const isHighlighted = highlightedEntryId === id;
                     return (
-                      <div key={id} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)" }}>
+                      <div
+                        key={id}
+                        data-entry-id={id}
+                        data-entry-kind={item.kind}
+                        data-highlighted={isHighlighted ? "true" : undefined}
+                        ref={(el) => {
+                          if (el) entryRefs.current.set(id, el);
+                          else entryRefs.current.delete(id);
+                        }}
+                        style={{
+                          padding: 10,
+                          borderRadius: 8,
+                          border: isHighlighted
+                            ? "1px solid var(--accent)"
+                            : "1px solid var(--border)",
+                          boxShadow: isHighlighted ? "0 0 0 2px var(--accent-soft)" : undefined,
+                        }}
+                      >
                         <div className="row-between">
                           <div className="row">
                             <strong>{resolveEntityLabel(authorId)}</strong>
@@ -532,44 +628,97 @@ export const TaskWorkspace: React.FC = () => {
                             <EntityTimestamp seconds={item.ts} />
                             {asNumber(item.data.edited_at) && <span className="small muted">(edited)</span>}
                           </div>
-                          <div className="row">
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              disabled={!manualAvailable}
-                              onClick={() =>
-                                openEditor({
-                                  kind: "commentAdd",
-                                  target: tid,
-                                  initial: { reply_to_id: id },
-                                  contextTitle: "Reply",
-                                })
-                              }
-                            >
-                              Reply
-                            </button>
-                            {isMine && item.kind === "comment" && (
+                          {(replyTargetId || canEditComment) && (
+                            <div className="row">
+                              {replyTargetId && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  disabled={!manualAvailable}
+                                  onClick={() =>
+                                    openEditor({
+                                      kind: "commentAdd",
+                                      target: tid,
+                                      draftKey: `commentReply:${tid}:${replyTargetId}`,
+                                      initial: { parent_id: replyTargetId, parent_kind: "comment" },
+                                      contextTitle: "Reply",
+                                    })
+                                  }
+                                >
+                                  Reply
+                                </button>
+                              )}
+                              {canEditComment && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  disabled={!manualAvailable}
+                                  onClick={() =>
+                                    openEditor({
+                                      kind: "commentEdit",
+                                      target: id,
+                                      revision: asNumber(item.data.revision) ?? 1,
+                                      initial: { body: asString(item.data.body) ?? "", task_id: tid },
+                                    })
+                                  }
+                                >
+                                  Edit
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        {parentContext && (
+                          <div
+                            className="small muted row wrap"
+                            data-parent-id={parentContext.parentId}
+                            style={{ marginTop: 4, gap: 6 }}
+                          >
+                            <span>In reply to</span>
+                            {parentContext.inTimeline || parentContext.reference ? (
                               <button
                                 type="button"
-                                className="btn btn-sm btn-ghost"
-                                disabled={!manualAvailable}
-                                onClick={() =>
-                                  openEditor({
-                                    kind: "commentEdit",
-                                    target: id,
-                                    revision: asNumber(item.data.revision) ?? 1,
-                                    initial: { body: asString(item.data.body) ?? "", task_id: tid },
-                                  })
+                                className="entity-link mono"
+                                title={
+                                  parentContext.inTimeline
+                                    ? `Jump to parent comment ${parentContext.parentId}`
+                                    : `Open parent comment ${parentContext.parentId}`
                                 }
+                                aria-label={
+                                  parentContext.inTimeline
+                                    ? `Jump to parent comment ${parentContext.parentId}`
+                                    : `Open parent comment ${parentContext.parentId}`
+                                }
+                                onClick={() => handleOpenParent(parentContext)}
                               >
-                                Edit
+                                {parentContext.shortId}
                               </button>
+                            ) : (
+                              <code className="inline-code" title={parentContext.parentId}>
+                                {parentContext.shortId}
+                              </code>
                             )}
-                          </div>
-                        </div>
-                        {asString(item.data.reply_to_id) && (
-                          <div className="small muted" style={{ marginTop: 4 }}>
-                            In reply to <code className="inline-code">{asString(item.data.reply_to_id)?.slice(0, 14)}</code>
+                            {parentContext.inLoadedPage ? (
+                              <>
+                                {parentContext.authorId && (
+                                  <span>· {resolveEntityLabel(parentContext.authorId)}</span>
+                                )}
+                                {parentContext.excerpt && (
+                                  <span
+                                    style={{
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                      maxWidth: "100%",
+                                    }}
+                                  >
+                                    &ldquo;{parentContext.excerpt}&rdquo;
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <span>(outside loaded page)</span>
+                            )}
                           </div>
                         )}
                         <div style={{ marginTop: 6 }}>

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { buildGlobalArgs, buildMutationArguments, buildReadArguments, queryKey } from "../shared/commands";
+import {
+  buildGlobalArgs,
+  buildMutationArguments,
+  buildReadArguments,
+  queryKey,
+  requiresProtectedTerminal,
+} from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import {
   entityReferenceToQuery,
@@ -9,7 +15,7 @@ import {
   tokenizeEntityReferences,
 } from "../shared/entityReference";
 import { resolveEntityTitleFromCache } from "../shared/previewData";
-import { checkWritePolicy } from "../shared/writePolicy";
+import { checkTerminalLaunchPolicy, checkWritePolicy } from "../shared/writePolicy";
 import type { AgentSnapshot } from "../shared/types";
 
 describe("CLI commands, policies, and entity references", () => {
@@ -97,6 +103,63 @@ describe("CLI commands, policies, and entity references", () => {
       usesStdin: false,
     });
 
+    expect(
+      buildMutationArguments({
+        kind: "commentAdd",
+        target: "task_55555555555555555555555555555555",
+        body: { body: "Top-level comment", attachment_ids: [] },
+      }),
+    ).toEqual({
+      args: ["comment", "add", "task_55555555555555555555555555555555", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(
+      buildMutationArguments({
+        kind: "commentAdd",
+        target: "task_55555555555555555555555555555555",
+        body: {
+          body: "Reply to comment",
+          attachment_ids: [],
+          parent_id: "comment_aaaa1111222233334444555566667777",
+        },
+      }),
+    ).toEqual({
+      args: ["comment", "add", "task_55555555555555555555555555555555", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(() =>
+      buildMutationArguments({
+        kind: "commentAdd",
+        target: "task_55555555555555555555555555555555",
+        body: {
+          body: "Invalid worklog reply",
+          attachment_ids: [],
+          parent_id: "worklog_dddd1111222233334444555566667777",
+        },
+      }),
+    ).toThrow(/comment/i);
+    expect(() =>
+      buildMutationArguments({
+        kind: "commentAdd",
+        target: "task_55555555555555555555555555555555",
+        body: {
+          body: "Invalid run reply",
+          attachment_ids: [],
+          parent_id: "run_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+      }),
+    ).toThrow(/comment/i);
+    expect(() =>
+      buildMutationArguments({
+        kind: "worklog",
+        target: "task_55555555555555555555555555555555",
+        body: {
+          body: "Worklog with invalid parent",
+          parent_id: "comment_aaaa1111222233334444555566667777",
+        },
+      }),
+    ).toThrow(/parent/i);
+
     expect(queryKey({ kind: "files", archived: false })).toBe(queryKey({ kind: "files" }));
     expect(queryKey({ kind: "roomMessages", id: "room_1", limit: 0 })).toBe(
       queryKey({ kind: "roomMessages", id: "room_1" }),
@@ -181,6 +244,175 @@ describe("CLI commands, policies, and entity references", () => {
         body: { recipient_id: manualWorker.id, body: "hi" },
       }).allowed,
     ).toBe(false);
+
+    // cliCommand enforces identical actor role, mode, identity, and protected-terminal rules
+    expect(
+      checkWritePolicy(manualWorker, {
+        kind: "cliCommand",
+        body: {
+          arguments: ["agent", "mode", "agent_22222222222222222222222222222222"],
+          input: { mode: "manual" },
+        },
+      }),
+    ).toMatchObject({ allowed: false, code: "permission-denied", status: 403 });
+    expect(
+      checkWritePolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          kind: "cliCommand",
+          body: {
+            arguments: ["--config", "/tmp/other.json", "task", "create"],
+            input: { title: "Escalated" },
+          },
+        },
+      ),
+    ).toMatchObject({ allowed: false, code: "permission-denied", status: 403 });
+    expect(
+      requiresProtectedTerminal({
+        kind: "cliCommand",
+        body: { arguments: ["provider", "login", "--provider", "copilot"] },
+      }),
+    ).toBe(true);
+    expect(
+      checkWritePolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          kind: "cliCommand",
+          body: { arguments: ["provider", "login", "--provider", "copilot"] },
+        },
+      ),
+    ).toMatchObject({
+      allowed: false,
+      code: "invalid",
+      status: 400,
+      requiresProtectedTerminal: true,
+    });
+    expect(() =>
+      buildGlobalArgs(
+        { executable: "/usr/local/bin/agent-cli", configuration: "/etc/fdn/config.json" },
+        ["--config", "/tmp/other.json", "status"],
+      ),
+    ).toThrow(/--config/i);
+
+    // Terminal launch policy enforces actor role, mode, and protected-flow allowlist
+    expect(
+      checkTerminalLaunchPolicy(manualWorker, {
+        title: "Login",
+        args: ["provider", "login", "--provider", "copilot"],
+      }),
+    ).toMatchObject({ allowed: false, code: "permission-denied", status: 403 });
+    expect(
+      checkTerminalLaunchPolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          title: "Login",
+          args: ["provider", "login", "--provider", "copilot"],
+        },
+      ),
+    ).toMatchObject({
+      allowed: true,
+      commandKind: "providerLogin",
+      args: ["provider", "login", "--provider", "copilot"],
+    });
+    expect(
+      checkTerminalLaunchPolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          title: "Install Copilot",
+          args: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
+        },
+      ),
+    ).toMatchObject({
+      allowed: true,
+      commandKind: "providerInstall",
+      args: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
+    });
+    expect(
+      checkTerminalLaunchPolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          title: "Install Copilot inline version",
+          args: ["provider", "install", "--provider", "copilot", "--version=1.2.3"],
+        },
+      ),
+    ).toMatchObject({
+      allowed: true,
+      commandKind: "providerInstall",
+      args: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
+    });
+    expect(
+      checkTerminalLaunchPolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          title: "Global version denied",
+          args: ["--version"],
+        },
+      ),
+    ).toMatchObject({ allowed: false, code: "invalid", status: 400 });
+    expect(
+      checkTerminalLaunchPolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          title: "Unrelated update version denied",
+          args: ["provider", "update", "--provider", "copilot", "--version", "1.2.3"],
+        },
+      ),
+    ).toMatchObject({ allowed: false, code: "invalid", status: 400 });
+    expect(
+      checkWritePolicy(
+        { ...aiFounder, mode: "manual" },
+        {
+          kind: "cliCommand",
+          body: { arguments: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"] },
+        },
+      ),
+    ).toMatchObject({
+      allowed: false,
+      code: "invalid",
+      status: 400,
+      requiresProtectedTerminal: true,
+    });
+    expect(
+      classifyChatAction({
+        type: "cli",
+        arguments: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
+      }).decision,
+    ).toBe("protected_human_flow");
+
+    // Chat command classification handles generic cliCommand and cli actions consistently
+    expect(
+      classifyChatAction({
+        type: "mutate",
+        mutation: {
+          kind: "cliCommand",
+          body: { arguments: ["--config", "/tmp/other.json", "task", "create"] },
+        },
+      }).decision,
+    ).toBe("forbidden");
+    expect(
+      classifyChatAction({
+        type: "mutate",
+        mutation: {
+          kind: "cliCommand",
+          body: { arguments: ["provider", "login", "--provider", "copilot"] },
+        },
+      }).decision,
+    ).toBe("protected_human_flow");
+    expect(
+      classifyChatAction({
+        type: "mutate",
+        mutation: {
+          kind: "cliCommand",
+          body: { arguments: ["agent", "reset", "agent_22222222222222222222222222222222"] },
+        },
+      }).decision,
+    ).toBe("confirm");
+    expect(
+      classifyChatAction({
+        type: "cli",
+        arguments: ["--config", "/tmp/other.json", "agent", "mode", aiFounder.id],
+      }).decision,
+    ).toBe("forbidden");
   });
 
   it("parses named entity references and foundation://entity URLs", () => {

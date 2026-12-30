@@ -110,6 +110,8 @@ export interface AppContextValue {
   ) => Promise<{
     ok: boolean;
     error?: string;
+    code?: string;
+    retryable?: boolean;
     operationId?: string;
     result?: JSONValue;
     ignoredBusy?: boolean;
@@ -669,6 +671,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ): Promise<{
       ok: boolean;
       error?: string;
+      code?: string;
+      retryable?: boolean;
       operationId?: string;
       result?: JSONValue;
       ignoredBusy?: boolean;
@@ -734,11 +738,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           applyMutationSnapshot(err.snapshot);
         }
         const msg = formatErrorMessage(err, "Mutation failed.");
+        const code = err instanceof ApiError ? err.code : undefined;
+        const retryable = err instanceof ApiError ? err.retryable : undefined;
         setNotice(msg);
         if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
           await refreshProposals();
+          if (code === "conflict" && opts?.refreshQueries?.length) {
+            await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
+          }
         }
-        return { ok: false, error: msg };
+        return { ok: false, error: msg, code, retryable };
       } finally {
         writingRef.current = false;
         setWriting(false);

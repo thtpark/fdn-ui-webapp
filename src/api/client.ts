@@ -17,17 +17,24 @@ import type { SavedTaskFilter } from "@shared/navigation";
 
 export class ApiError extends Error {
   public readonly status: number;
-  public readonly code?: string;
+  public readonly code: string;
+  public readonly retryable: boolean;
   public readonly snapshot?: ConnectionSnapshot;
 
   constructor(
     message: string,
-    opts: { status: number; code?: string; snapshot?: ConnectionSnapshot },
+    opts: {
+      status: number;
+      code?: string;
+      retryable?: boolean;
+      snapshot?: ConnectionSnapshot;
+    },
   ) {
     super(message);
     this.name = "ApiError";
     this.status = opts.status;
-    this.code = opts.code;
+    this.code = opts.code ?? "internal";
+    this.retryable = opts.retryable ?? false;
     this.snapshot = opts.snapshot;
   }
 }
@@ -69,20 +76,25 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     const fallback = rawText || `HTTP ${res.status}`;
     const msg = formatErrorMessage(data?.error ?? data, fallback);
-    const errCode =
-      data?.error &&
-      typeof data.error === "object" &&
-      typeof (data.error as { code?: unknown }).code === "string"
-        ? (data.error as { code: string }).code
+    const errObj =
+      data?.error && typeof data.error === "object"
+        ? (data.error as { code?: unknown; retryable?: unknown })
         : undefined;
+    const errCode = typeof errObj?.code === "string" ? errObj.code : undefined;
+    const errRetryable =
+      typeof errObj?.retryable === "boolean" ? errObj.retryable : res.status >= 500;
     throw new ApiError(msg, {
       status: res.status,
       code: errCode,
+      retryable: errRetryable,
       snapshot: data?.snapshot,
     });
   }
   if (data === undefined) {
-    throw new ApiError(`Invalid JSON response (HTTP ${res.status}).`, { status: res.status });
+    throw new ApiError(`Invalid JSON response (HTTP ${res.status}).`, {
+      status: res.status,
+      retryable: false,
+    });
   }
   return data;
 }

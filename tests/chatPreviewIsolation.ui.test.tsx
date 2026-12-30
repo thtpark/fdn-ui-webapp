@@ -1,9 +1,24 @@
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import NodeWebSocket from "ws";
+import { FoundationLocalServer } from "../server/appServer";
+import type { AgentCLIAdapter } from "../server/cliClient";
+import { FounderChatService } from "../server/founderChatEngine";
 import type {
   ChatConversation,
   ChatProviderOption,
+  CLIFailure,
+  CLIResponse,
   ConnectionSnapshot,
+  IdentityBinding,
+  JSONObject,
+  Mutation,
+  ObservationEvent,
+  ReadQuery,
 } from "../shared/types";
 import { App } from "../src/App";
 
@@ -553,4 +568,398 @@ describe("Founder Chat UI provider readiness, preview isolation, and error rende
     expect(composer.value).toBe("Retry prompt");
     expect(document.body.textContent).not.toContain("[object Object]");
   });
+});
+
+class LiveUiFixtureCLIAdapter implements AgentCLIAdapter {
+  public readonly queries: ReadQuery[] = [];
+  public readonly mutations: Array<{ mutation: Mutation; operationId: string }> = [];
+  private listeners = new Set<(event: ObservationEvent) => void>();
+
+  constructor(
+    private readonly options: {
+      tasks?: JSONObject[];
+      onMutate?: (mutation: Mutation, operationId: string) => Promise<CLIResponse>;
+    } = {},
+  ) {}
+
+  public async query(q: ReadQuery): Promise<CLIResponse> {
+    this.queries.push(q);
+    switch (q.kind) {
+      case "version":
+        return { data: { api_version: 2, schema_version: 2, version: "0.3.99" }, warnings: [] };
+      case "help":
+        return { data: { commands: ["task", "agent", "status", "provider"] }, warnings: [] };
+      case "identity":
+        return {
+          data: {
+            instance_id: "inst_ui_live_01",
+            agent_id: FOUNDER_ID,
+            device_id: "dev_ui_live_01",
+            generation: 1,
+          } satisfies IdentityBinding as unknown as JSONObject,
+          warnings: [],
+        };
+      case "status":
+        return {
+          data: {
+            agent: {
+              id: FOUNDER_ID,
+              name: "SimFounder",
+              mode: "manual",
+              revision: 1,
+              founder: true,
+              active: true,
+            },
+          },
+          warnings: [],
+        };
+      case "provider":
+        if (q.id === "local") {
+          return {
+            data: {
+              provider: "local",
+              authentication: "authenticated",
+              models: ["qwen-stub:latest"],
+            },
+            warnings: [],
+          };
+        }
+        return {
+          data: {
+            provider: q.id ?? "unknown",
+            authentication: "login-required",
+            models: [],
+          },
+          warnings: [],
+        };
+      case "tasks":
+        return { data: { items: this.options.tasks ?? [] }, warnings: [] };
+      case "agents":
+        return {
+          data: {
+            items: [{ id: FOUNDER_ID, name: "SimFounder", mode: "manual", active: true, founder: true }],
+          },
+          warnings: [],
+        };
+      default:
+        return { data: { items: [] }, warnings: [] };
+    }
+  }
+
+  public async mutate(mutation: Mutation, operationId: string): Promise<CLIResponse> {
+    this.mutations.push({ mutation, operationId });
+    if (this.options.onMutate) {
+      return this.options.onMutate(mutation, operationId);
+    }
+    return { data: { id: `res_${operationId}` }, operation_id: operationId, warnings: [] };
+  }
+
+  public async setSubscriptions(): Promise<void> {}
+
+  public onObservation(listener: (event: ObservationEvent) => void): () => void {
+    this.listeners.add(listener);
+    listener({ type: "connection", live: true });
+    return () => this.listeners.delete(listener);
+  }
+
+  public async close(): Promise<void> {
+    this.listeners.clear();
+  }
+}
+
+describe("Founder Chat live server-to-DOM regressions for read grounding and uncertain write halt", () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!;
+      await fn();
+    }
+  });
+
+  async function mountLiveApp(options: {
+    ollamaHandler: (
+      req: { model: string; messages: Array<{ role: string; content: string }> },
+      callIndex: number,
+    ) => { status?: number; body: unknown };
+    adapter?: LiveUiFixtureCLIAdapter;
+  }) {
+    const ollamaRequests: Array<{ model: string; messages: Array<{ role: string; content: string }> }> = [];
+    const ollamaServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          model: string;
+          messages: Array<{ role: string; content: string }>;
+        };
+        const callIndex = ollamaRequests.length;
+        ollamaRequests.push(parsed);
+        const reply = options.ollamaHandler(parsed, callIndex);
+        res.statusCode = reply.status ?? 200;
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.end(JSON.stringify(reply.body));
+      });
+    });
+    await new Promise<void>((resolve) => ollamaServer.listen(0, "127.0.0.1", () => resolve()));
+    const ollamaAddr = ollamaServer.address();
+    const ollamaPort = typeof ollamaAddr === "object" && ollamaAddr ? ollamaAddr.port : 0;
+    const ollamaUrl = `http://127.0.0.1:${ollamaPort}`;
+
+    const adapter = options.adapter ?? new LiveUiFixtureCLIAdapter({ tasks: [] });
+    const storeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-chat-ui-live-"));
+    const server = new FoundationLocalServer({
+      port: 0,
+      storeRoot,
+      createCliAdapter: () => adapter,
+      chatService: new FounderChatService({ ollamaBaseUrl: ollamaUrl }),
+    });
+    const started = await server.start();
+    await server.connect({
+      preview: false,
+      settings: { executable: "/usr/bin/agent-cli", configuration: "" },
+    });
+
+    const nativeFetch = globalThis.fetch.bind(globalThis);
+    const openSockets = new Set<NodeWebSocket>();
+
+    class BridgedWebSocket {
+      public onopen: (() => void) | null = null;
+      public onmessage: ((ev: { data: string }) => void) | null = null;
+      public onclose: (() => void) | null = null;
+      private readonly sock: NodeWebSocket;
+
+      constructor(_url: string) {
+        const wsUrl = started.url.replace(/^http:/, "ws:") + "/ws";
+        this.sock = new NodeWebSocket(wsUrl);
+        openSockets.add(this.sock);
+        this.sock.on("open", () => this.onopen?.());
+        this.sock.on("message", (data) => {
+          this.onmessage?.({ data: data.toString("utf8") });
+        });
+        this.sock.on("close", () => {
+          openSockets.delete(this.sock);
+          this.onclose?.();
+        });
+      }
+
+      public close(): void {
+        this.sock.close();
+      }
+    }
+
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const target = url.startsWith("/") ? `${started.url}${url}` : input;
+      const { signal: _jsdomSignal, ...rest } = init ?? {};
+      const headers = new Headers(rest.headers);
+      headers.set("Connection", "close");
+      return nativeFetch(target, { ...rest, headers });
+    });
+    vi.stubGlobal("WebSocket", BridgedWebSocket as unknown as typeof WebSocket);
+
+    cleanups.push(async () => {
+      for (const sock of openSockets) {
+        sock.terminate();
+      }
+      openSockets.clear();
+      await server.stop();
+      ollamaServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => ollamaServer.close(() => resolve()));
+      fs.rmSync(storeRoot, { recursive: true, force: true });
+    });
+
+    render(<App />);
+    await screen.findByText("SimFounder");
+    fireEvent.click(screen.getByTestId("sidebar-messages"));
+    const aiEntry = await screen.findByText(/AI assistant/i);
+    fireEvent.click(aiEntry);
+    const composer = (await screen.findByPlaceholderText(/Ask Founder AI/i)) as HTMLTextAreaElement;
+    const providerSelect = screen.getByLabelText("Chat provider") as HTMLSelectElement;
+    await waitFor(() => {
+      expect(providerSelect.value).toBe("local");
+      expect(screen.queryByTestId("chat-provider-status")).toBeNull();
+    });
+
+    return { adapter, ollamaRequests, composer };
+  }
+
+  it("grounds connected browser replies in completed reads for done:true, omitted done, and round-limit fallback", async () => {
+    const cases: Array<{
+      label: string;
+      firstRound: Record<string, unknown>;
+      repeatForever?: boolean;
+      expectedCalls: number;
+      expectedCompletedBadges: number;
+      expectedText: RegExp;
+    }> = [
+      {
+        label: "done:true pre-read guess",
+        firstRound: {
+          reply: "There are 7 tasks open right now.",
+          done: true,
+          actions: [{ type: "read", summary: "List tasks", query: { kind: "tasks", limit: 50 } }],
+        },
+        expectedCalls: 2,
+        expectedCompletedBadges: 2,
+        expectedText: /Grounded result: 0 tasks\./i,
+      },
+      {
+        label: "omitted done pre-read guess",
+        firstRound: {
+          reply: "There are 7 tasks open right now.",
+          actions: [{ type: "read", summary: "List tasks", query: { kind: "tasks", limit: 50 } }],
+        },
+        expectedCalls: 2,
+        expectedCompletedBadges: 2,
+        expectedText: /Grounded result: 0 tasks\./i,
+      },
+      {
+        label: "round-limit fallback",
+        firstRound: {
+          reply: "There are 7 tasks open right now.",
+          done: true,
+          actions: [{ type: "read", summary: "List tasks", query: { kind: "tasks", limit: 50 } }],
+        },
+        repeatForever: true,
+        expectedCalls: 4,
+        expectedCompletedBadges: 5,
+        expectedText: /Loaded 0 tasks record\(s\)\./i,
+      },
+    ];
+
+    for (const c of cases) {
+      const live = await mountLiveApp({
+        ollamaHandler: (req, callIndex) => {
+          if (callIndex === 0 || c.repeatForever) {
+            return {
+              body: {
+                message: {
+                  content: JSON.stringify(c.firstRound),
+                },
+              },
+            };
+          }
+          const lastUser = req.messages[req.messages.length - 1]?.content ?? "{}";
+          const obs = JSON.parse(lastUser) as {
+            results: Array<{ data?: { items?: unknown[] } }>;
+          };
+          const count = obs.results[0]?.data?.items?.length ?? -1;
+          return {
+            body: {
+              message: {
+                content: JSON.stringify({
+                  reply: `Grounded result: ${count} tasks.`,
+                  actions: [],
+                  done: true,
+                }),
+              },
+            },
+          };
+        },
+      });
+
+      fireEvent.change(live.composer, { target: { value: `Check tasks (${c.label})` } });
+      fireEvent.keyDown(live.composer, { key: "Enter", shiftKey: false });
+
+      await waitFor(
+        () => {
+          const replyBubble = document.querySelector(".msg-bubble:not(.mine)");
+          expect(replyBubble?.textContent ?? "").toMatch(c.expectedText);
+          expect(screen.getAllByText(/^completed$/i)).toHaveLength(c.expectedCompletedBadges);
+        },
+        { timeout: 8000 },
+      );
+
+      const replyBubble = document.querySelector(".msg-bubble:not(.mine)");
+      expect(replyBubble?.textContent ?? "").not.toContain("7 tasks");
+      expect(live.ollamaRequests).toHaveLength(c.expectedCalls);
+      expect(document.body.textContent).not.toContain("7 tasks");
+      expect(live.adapter.mutations).toHaveLength(0);
+
+      cleanup();
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+      while (cleanups.length > 0) {
+        const fn = cleanups.pop()!;
+        await fn();
+      }
+    }
+  }, 25000);
+
+  it("halts after an uncertain write in connected browser chat with one dispatch, one retained proposal, and an unresolved turn", async () => {
+    const adapter = new LiveUiFixtureCLIAdapter({
+      tasks: [],
+      onMutate: async () => {
+        throw {
+          code: "unavailable",
+          message: "Backend acknowledgement dropped mid-write.",
+          retryable: true,
+        } satisfies CLIFailure;
+      },
+    });
+
+    const live = await mountLiveApp({
+      adapter,
+      ollamaHandler: () => ({
+        body: {
+          message: {
+            content: JSON.stringify({
+              reply: "Created your follow-up task.",
+              done: false,
+              actions: [
+                {
+                  type: "mutate",
+                  summary: "Create follow-up task",
+                  mutation: {
+                    kind: "taskCreate",
+                    body: {
+                      title: "Uncertain UI write check",
+                      project_id: "project_ui_01",
+                      description: "Must not dispatch twice.",
+                    },
+                  },
+                },
+              ],
+            }),
+          },
+        },
+      }),
+    });
+
+    fireEvent.change(live.composer, { target: { value: "Create follow-up task" } });
+    fireEvent.keyDown(live.composer, { key: "Enter", shiftKey: false });
+
+    await waitFor(
+      () => {
+        expect(screen.getByRole("status")).toBeTruthy();
+        expect(screen.getByText(/1 unconfirmed/i)).toBeTruthy();
+      },
+      { timeout: 5000 },
+    );
+
+    expect(live.ollamaRequests).toHaveLength(1);
+    expect(adapter.mutations).toHaveLength(1);
+    const opId = adapter.mutations[0].operationId;
+    expect(opId).toMatch(/^ui_/);
+
+    // Action card + turn status are both visibly uncertain, never completed or running
+    expect(screen.getByText(`Proposal: ${opId}`)).toBeTruthy();
+    expect(screen.getAllByText(/^uncertain$/i)).toHaveLength(2);
+    expect(screen.queryByText(/^completed$/i)).toBeNull();
+    expect(screen.queryByText(/^running$/i)).toBeNull();
+    expect(document.body.textContent).not.toContain("Created your follow-up task.");
+    expect(document.body.textContent).toContain("Backend acknowledgement dropped mid-write.");
+
+    // Clicking "Reconcile in Diagnostics" opens Diagnostics with the single retained proposal
+    fireEvent.click(screen.getByRole("button", { name: /Reconcile in Diagnostics/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Retained operation proposals \(1\)/i)).toBeTruthy();
+      expect(screen.getByText(opId)).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Reconcile exact op/i })).toBeTruthy();
+    });
+  }, 15000);
 });

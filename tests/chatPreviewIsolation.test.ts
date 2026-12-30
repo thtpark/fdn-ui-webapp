@@ -674,6 +674,307 @@ describe("Founder Chat preview isolation, connected readiness, fixture grounding
     assertNoPreviewLeakage(settledPop.reply);
   });
 
+  it("consumes completed read results before accepting a pre-read reply for done:true, omitted done, and round-limit paths", async () => {
+    const scenarios: Array<{
+      name: string;
+      firstRoundPayload: Record<string, unknown>;
+      alwaysRepeatRead?: boolean;
+      expectedCalls: number;
+      expectedReply: string;
+    }> = [
+      {
+        name: "done:true with pre-read 7-task guess",
+        firstRoundPayload: {
+          reply: "There are 7 tasks waiting in this workspace.",
+          done: true,
+          actions: [{ type: "read", summary: "List tasks", query: { kind: "tasks", limit: 50 } }],
+        },
+        expectedCalls: 2,
+        expectedReply: "Found 0 tasks in this workspace.",
+      },
+      {
+        name: "omitted done with pre-read 7-task guess",
+        firstRoundPayload: {
+          reply: "There are 7 tasks waiting in this workspace.",
+          actions: [{ type: "read", summary: "List tasks", query: { kind: "tasks", limit: 50 } }],
+        },
+        expectedCalls: 2,
+        expectedReply: "Found 0 tasks in this workspace.",
+      },
+      {
+        name: "round-limit fallback when every round emits reads and a pre-read guess",
+        firstRoundPayload: {
+          reply: "There are 7 tasks waiting in this workspace.",
+          done: true,
+          actions: [{ type: "read", summary: "List tasks", query: { kind: "tasks", limit: 50 } }],
+        },
+        alwaysRepeatRead: true,
+        expectedCalls: 4,
+        expectedReply: "Loaded 0 tasks record(s).",
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const ollama = await startStubOllamaServer((req, callIndex) => {
+        if (callIndex === 0 || scenario.alwaysRepeatRead) {
+          return {
+            body: {
+              message: {
+                content: JSON.stringify(scenario.firstRoundPayload),
+              },
+            },
+          };
+        }
+        const lastUser = req.messages[req.messages.length - 1]?.content ?? "{}";
+        const obs = JSON.parse(lastUser) as {
+          type: string;
+          results: Array<{ type: string; summary: string; count?: number; data?: { items?: unknown[] } }>;
+        };
+        expect(obs.type).toBe("action_results");
+        const tasksObs = obs.results.find((r) => r.summary === "List tasks");
+        const count = tasksObs?.data?.items?.length ?? -1;
+        return {
+          body: {
+            message: {
+              content: JSON.stringify({
+                reply: `Found ${count} tasks in this workspace.`,
+                actions: [],
+                done: true,
+              }),
+            },
+          },
+        };
+      });
+      cleanups.push(ollama.close);
+
+      const adapter = new FixtureCLIAdapter({
+        providers: {
+          local: {
+            data: {
+              provider: "local",
+              authentication: "authenticated",
+              models: ["qwen-fixture:latest"],
+            },
+          },
+        },
+        tasks: [],
+      });
+      const ctx = await startServer({
+        adapter,
+        chatService: new FounderChatService({ ollamaBaseUrl: ollama.url }),
+      });
+      await ctx.post("/api/connect", {
+        preview: false,
+        settings: { executable: "/usr/bin/agent-cli", configuration: "" },
+      });
+
+      const send = await ctx.post<{ ok: boolean; conversation: ChatConversation }>("/api/chat/send", {
+        conversationId: "",
+        prompt: `Summarize tasks (${scenario.name})`,
+        provider: "local",
+        model: "qwen-fixture:latest",
+      });
+      expect(send.status).toBe(202);
+
+      const settled = await waitForCondition(async () => {
+        const list = await ctx.get<{ ok: boolean; items: ChatConversation[] }>("/api/chat/conversations");
+        const conv = list.data.items.find((c) => c.id === send.data.conversation.id);
+        const t = conv?.turns[0];
+        return t && t.state !== "running" ? t : undefined;
+      });
+
+      expect(settled.state).toBe("completed");
+      expect(settled.error).toBeUndefined();
+      expect(ollama.requests).toHaveLength(scenario.expectedCalls);
+      expect(settled.actions.length).toBeGreaterThanOrEqual(1);
+      expect(settled.actions.every((a) => a.state === "completed")).toBe(true);
+      expect(settled.actions[0].result).toBe("Loaded 0 tasks record(s).");
+      expect(settled.reply).toContain(scenario.expectedReply);
+      expect(settled.reply).not.toContain("7 tasks");
+      assertNoPreviewLeakage(settled.reply);
+      expect(adapter.mutations).toEqual([]);
+    }
+  });
+
+  it("stops further action batches and model rounds after an uncertain write and retains one proposal with an unresolved turn", async () => {
+    const repeatedMutationAction = {
+      type: "mutate" as const,
+      summary: "Create follow-up task",
+      mutation: {
+        kind: "taskCreate" as const,
+        body: {
+          title: "Verify uncertain write halt",
+          project_id: "project_real_01",
+          description: "Must dispatch once and never auto-retry.",
+          acceptance_criteria: "Single retained proposal",
+        },
+      },
+    };
+
+    // 1. Multi-round stub would repeat the exact same taskCreate on round 2 if called again
+    {
+      const ollama = await startStubOllamaServer((_req, callIndex) => ({
+        body: {
+          message: {
+            content: JSON.stringify({
+              reply: callIndex === 0 ? "Creating the task now." : "Retried creating the task.",
+              done: false,
+              actions: [repeatedMutationAction],
+            }),
+          },
+        },
+      }));
+      cleanups.push(ollama.close);
+
+      const adapter = new FixtureCLIAdapter({
+        providers: {
+          local: {
+            data: {
+              provider: "local",
+              authentication: "authenticated",
+              models: ["qwen-fixture:latest"],
+            },
+          },
+        },
+        onMutate: async () => {
+          throw {
+            code: "unavailable",
+            message: "Backend acknowledgement lost after dispatch.",
+            retryable: true,
+          } satisfies CLIFailure;
+        },
+      });
+      const ctx = await startServer({
+        adapter,
+        chatService: new FounderChatService({ ollamaBaseUrl: ollama.url }),
+      });
+      await ctx.post("/api/connect", {
+        preview: false,
+        settings: { executable: "/usr/bin/agent-cli", configuration: "" },
+      });
+
+      const send = await ctx.post<{ ok: boolean; conversation: ChatConversation }>("/api/chat/send", {
+        conversationId: "",
+        prompt: "Create a follow-up task",
+        provider: "local",
+        model: "qwen-fixture:latest",
+      });
+      expect(send.status).toBe(202);
+
+      const settled = await waitForCondition(async () => {
+        const list = await ctx.get<{ ok: boolean; items: ChatConversation[] }>("/api/chat/conversations");
+        const conv = list.data.items.find((c) => c.id === send.data.conversation.id);
+        const t = conv?.turns[0];
+        return t && t.state !== "running" ? t : undefined;
+      });
+
+      // Exactly one model call, one dispatch, one uncertain card, one retained proposal, unresolved turn state
+      expect(ollama.requests).toHaveLength(1);
+      expect(adapter.mutations).toHaveLength(1);
+      expect(settled.state).toBe("uncertain");
+      expect(settled.completedAt).toBeUndefined();
+      expect(settled.actions).toHaveLength(1);
+      expect(settled.actions[0].state).toBe("uncertain");
+      expect(settled.actions[0].operationId).toBe(adapter.mutations[0].operationId);
+      expect(settled.actions[0].operationId).toMatch(/^ui_/);
+      expect(settled.reply).not.toContain("Creating the task now.");
+      expect(settled.reply).not.toContain("Retried creating the task.");
+      expect(settled.reply).toContain(adapter.mutations[0].operationId);
+      expect(settled.reply).toContain("Backend acknowledgement lost after dispatch.");
+      expect(settled.reply).not.toContain("[object Object]");
+
+      const proposals = await ctx.get<{ ok: boolean; items: ProposalRecord[] }>("/api/proposals");
+      expect(proposals.data.items).toHaveLength(1);
+      expect(proposals.data.items[0].id).toBe(adapter.mutations[0].operationId);
+      expect(proposals.data.items[0].state).toBe("uncertain");
+      expect(proposals.data.items[0].failure?.code).toBe("unavailable");
+
+      const conn = await ctx.get<{ ok: boolean; snapshot: { unresolvedCount: number } }>("/api/connection");
+      expect(conn.data.snapshot.unresolvedCount).toBe(1);
+    }
+
+    // 2. Same-batch halt: a second action queued after an uncertain write in the same batch must not run
+    {
+      const ollama = await startStubOllamaServer(() => ({
+        body: {
+          message: {
+            content: JSON.stringify({
+              reply: "Created both tasks.",
+              done: true,
+              actions: [
+                repeatedMutationAction,
+                {
+                  type: "mutate",
+                  summary: "Second task that must not run after uncertainty",
+                  mutation: {
+                    kind: "taskCreate",
+                    body: {
+                      title: "Must never dispatch",
+                      project_id: "project_real_01",
+                    },
+                  },
+                },
+              ],
+            }),
+          },
+        },
+      }));
+      cleanups.push(ollama.close);
+
+      const adapter = new FixtureCLIAdapter({
+        providers: {
+          local: {
+            data: {
+              provider: "local",
+              authentication: "authenticated",
+              models: ["qwen-fixture:latest"],
+            },
+          },
+        },
+        onMutate: async () => {
+          throw {
+            code: "unavailable",
+            message: "Stream closed before confirmation.",
+            retryable: true,
+          } satisfies CLIFailure;
+        },
+      });
+      const ctx = await startServer({
+        adapter,
+        chatService: new FounderChatService({ ollamaBaseUrl: ollama.url }),
+      });
+      await ctx.post("/api/connect", {
+        preview: false,
+        settings: { executable: "/usr/bin/agent-cli", configuration: "" },
+      });
+
+      const send = await ctx.post<{ ok: boolean; conversation: ChatConversation }>("/api/chat/send", {
+        conversationId: "",
+        prompt: "Create two tasks",
+        provider: "local",
+        model: "qwen-fixture:latest",
+      });
+      expect(send.status).toBe(202);
+
+      const settled = await waitForCondition(async () => {
+        const list = await ctx.get<{ ok: boolean; items: ChatConversation[] }>("/api/chat/conversations");
+        const conv = list.data.items.find((c) => c.id === send.data.conversation.id);
+        const t = conv?.turns[0];
+        return t && t.state !== "running" ? t : undefined;
+      });
+
+      expect(ollama.requests).toHaveLength(1);
+      expect(adapter.mutations).toHaveLength(1);
+      expect(settled.state).toBe("uncertain");
+      expect(settled.actions).toHaveLength(1);
+      expect(settled.actions[0].state).toBe("uncertain");
+      expect(settled.reply).not.toContain("Created both tasks.");
+      const proposals = await ctx.get<{ ok: boolean; items: ProposalRecord[] }>("/api/proposals");
+      expect(proposals.data.items).toHaveLength(1);
+      expect(proposals.data.items[0].id).toBe(adapter.mutations[0].operationId);
+    }
+  });
+
   it("keeps preview planning functional in preview mode while still blocking unready preview providers", async () => {
     const ctx = await startServer({ initialPreview: true });
 

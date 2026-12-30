@@ -433,10 +433,12 @@ function parseEnvelope(raw: string): ParsedModelEnvelope {
       if (typeof obj === "object" && obj !== null && !Array.isArray(obj) && ("reply" in obj || "actions" in obj)) {
         const reply = typeof obj.reply === "string" ? obj.reply : "";
         const actions = sanitizeParsedActions(obj.actions);
-        const done =
-          typeof obj.done === "boolean"
+        const hasReadAction = actions.some((a) => a.type === "read");
+        const done = hasReadAction
+          ? false
+          : typeof obj.done === "boolean"
             ? obj.done
-            : !(actions.some((a) => a.type === "read") && !reply.trim());
+            : !(actions.length > 0 && !reply.trim());
         return { reply, actions, done };
       }
       return null;
@@ -696,14 +698,26 @@ export class FounderChatService {
       let finalReply = "";
       let replyGeneratedBeforeRoundActions = false;
       let finalRoundHadBlockedOrFailed = false;
+      let finalRoundNeedsObservationSummary = false;
+      let haltedOnUncertainty = false;
 
       const executeActionBatch = async (
         batch: ChatAction[],
-      ): Promise<{ observations: ActionObservationForModel[]; hadBlockedOrFailed: boolean }> => {
+      ): Promise<{
+        observations: ActionObservationForModel[];
+        hadBlockedOrFailed: boolean;
+        hadReadActions: boolean;
+        hadUncertainMutation: boolean;
+      }> => {
         const roundObservations: ActionObservationForModel[] = [];
         let batchBlockedOrFailed = false;
+        let batchReadActions = false;
+        let batchUncertainMutation = false;
 
         for (const action of batch) {
+          if (action.type === "read") {
+            batchReadActions = true;
+          }
           const classification = classifyChatAction(action);
           const record: ChatActionRecord = {
             id: `act_${crypto.randomUUID()}`,
@@ -907,6 +921,7 @@ export class FounderChatService {
               record.detail = errMsg;
               record.result = `Uncertain outcome (${outcome.error.code}): ${errMsg} Retained proposal ${outcome.proposal.id} for exact reconciliation without automatic retry.`;
               batchBlockedOrFailed = true;
+              batchUncertainMutation = true;
               observationSummaries.push(record.result);
               roundObservations.push({
                 step: record.step,
@@ -917,6 +932,8 @@ export class FounderChatService {
                 operationId: outcome.proposal.id,
                 result: record.result,
               });
+              options.onUpdate(options.conversation);
+              break;
             } else {
               const errMsg = formatErrorMessage(outcome.error, "Mutation rejected.");
               record.state = "failed";
@@ -967,7 +984,12 @@ export class FounderChatService {
           options.onUpdate(options.conversation);
         }
 
-        return { observations: roundObservations, hadBlockedOrFailed: batchBlockedOrFailed };
+        return {
+          observations: roundObservations,
+          hadBlockedOrFailed: batchBlockedOrFailed,
+          hadReadActions: batchReadActions,
+          hadUncertainMutation: batchUncertainMutation,
+        };
       };
 
       if (this.planner) {
@@ -982,17 +1004,20 @@ export class FounderChatService {
         replyGeneratedBeforeRoundActions = plan.actions.length > 0;
         const batchResult = await executeActionBatch(plan.actions);
         finalRoundHadBlockedOrFailed = batchResult.hadBlockedOrFailed;
+        haltedOnUncertainty = batchResult.hadUncertainMutation;
       } else if (options.preview) {
         const plan = this.buildPreviewPlan(options.prompt, options.preview);
         finalReply = plan.reply;
         replyGeneratedBeforeRoundActions = plan.actions.length > 0;
         const batchResult = await executeActionBatch(plan.actions);
         finalRoundHadBlockedOrFailed = batchResult.hadBlockedOrFailed;
+        haltedOnUncertainty = batchResult.hadUncertainMutation;
       } else if (isConnectedChatProviderSupported(options.provider)) {
         const systemPrompt = [
           `You are Foundation Founder AI Assistant for ${options.actor.name} (mode: ${options.actor.mode}).`,
           `Respond ONLY with JSON: {"reply": string, "actions": Array<ChatAction>, "done": boolean}.`,
           `Never invent or fabricate tasks, agents, projects, IDs, or counts. Run read actions with "done": false first, then summarize the exact observed results (including 0 items when lists are empty) with "done": true and "actions": [].`,
+          `When action_results are returned, base your final reply strictly on those completed observations and replace any earlier unverified assumptions.`,
           `Supported action types: read, mutate, ui_navigate, ui_open_sheet, shell.`,
           `Never attempt sudo or credential extraction. Protected flows (agent add, assistance open, share open, provider login) must use ui_open_sheet.`,
         ].join("\n");
@@ -1013,6 +1038,7 @@ export class FounderChatService {
           if (envelope.actions.length === 0) {
             replyGeneratedBeforeRoundActions = false;
             finalRoundHadBlockedOrFailed = false;
+            finalRoundNeedsObservationSummary = false;
             break;
           }
 
@@ -1020,7 +1046,20 @@ export class FounderChatService {
           const batchResult = await executeActionBatch(envelope.actions);
           finalRoundHadBlockedOrFailed = batchResult.hadBlockedOrFailed;
 
-          if (envelope.done || round === MAX_LOCAL_MODEL_ROUNDS) {
+          if (batchResult.hadUncertainMutation) {
+            haltedOnUncertainty = true;
+            finalRoundNeedsObservationSummary = true;
+            break;
+          }
+
+          const mustConsumeObservations = batchResult.hadReadActions || !envelope.done;
+          if (!mustConsumeObservations) {
+            finalRoundNeedsObservationSummary = false;
+            break;
+          }
+
+          if (round === MAX_LOCAL_MODEL_ROUNDS) {
+            finalRoundNeedsObservationSummary = true;
             break;
           }
 
@@ -1041,16 +1080,28 @@ export class FounderChatService {
       }
 
       const suppressPreExecutionReply =
-        replyGeneratedBeforeRoundActions && finalRoundHadBlockedOrFailed;
+        haltedOnUncertainty ||
+        (replyGeneratedBeforeRoundActions &&
+          (finalRoundHadBlockedOrFailed || finalRoundNeedsObservationSummary));
+      const uniqueObservations = Array.from(new Set(observationSummaries));
       turn.reply =
         !suppressPreExecutionReply && finalReply.trim()
           ? finalReply
-          : observationSummaries.length > 0
-            ? observationSummaries.join("\n\n")
-            : finalReply || "Done.";
-      turn.state = "completed";
-      turn.completedAt = Math.floor(Date.now() / 1000);
-      options.conversation.updatedAt = turn.completedAt;
+          : uniqueObservations.length > 0
+            ? uniqueObservations.join("\n\n")
+            : suppressPreExecutionReply
+              ? haltedOnUncertainty
+                ? "Execution stopped after an uncertain write. Reconcile the retained proposal in Diagnostics before retrying."
+                : "Completed observed actions."
+              : finalReply || "Done.";
+      const settledAt = Math.floor(Date.now() / 1000);
+      if (haltedOnUncertainty) {
+        turn.state = "uncertain";
+      } else {
+        turn.state = "completed";
+        turn.completedAt = settledAt;
+      }
+      options.conversation.updatedAt = settledAt;
       options.onUpdate(options.conversation);
       return turn;
     } catch (err) {

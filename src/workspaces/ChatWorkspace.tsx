@@ -461,6 +461,38 @@ export const ChatWorkspace: React.FC = () => {
                     </div>
                     <ErrorNotice message={formatErrorMessage(turn.error, "Turn failed.")} />
                   </div>
+                ) : turn.state === "uncertain" ? (
+                  <div
+                    className="msg-bubble"
+                    role="status"
+                    style={{
+                      maxWidth: "85%",
+                      borderColor: "var(--orange)",
+                      background: "var(--orange-soft)",
+                    }}
+                  >
+                    <div className="row-between small muted">
+                      <strong className="row">
+                        <Bot size={13} /> {turn.provider} · <span className="mono">{turn.model}</span>
+                      </strong>
+                      <StateBadge text="uncertain" />
+                    </div>
+                    <MarkdownContent
+                      text={
+                        turn.reply ||
+                        "Execution stopped after an uncertain write. Reconcile the retained proposal in Diagnostics before retrying."
+                      }
+                    />
+                    <div className="row" style={{ marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => navigate("diagnostics")}
+                      >
+                        Reconcile in Diagnostics
+                      </button>
+                    </div>
+                  </div>
                 ) : turn.reply ? (
                   <div className="msg-bubble" style={{ maxWidth: "85%" }}>
                     <div className="row-between small muted">

@@ -416,7 +416,7 @@ export interface ChatTurn {
   model: string;
   createdAt: number;
   completedAt?: number;
-  state: "running" | "completed" | "failed" | "cancelled";
+  state: "running" | "completed" | "uncertain" | "failed" | "cancelled";
   actions: ChatActionRecord[];
   reply: string;
   error?: string;

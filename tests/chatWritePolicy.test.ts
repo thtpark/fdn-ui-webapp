@@ -841,6 +841,8 @@ describe("Founder Chat write policy, confirmation authority, and durable proposa
       const t = c?.turns[2];
       return t && t.state !== "running" ? t : undefined;
     });
+    expect(turnUncertain.state).toBe("uncertain");
+    expect(turnUncertain.completedAt).toBeUndefined();
     expect(turnUncertain.actions[0].state).toBe("uncertain");
     expect(turnUncertain.actions[0].operationId).toMatch(/^ui_/);
     expect(turnUncertain.actions[0].result).toContain("Transport interrupted");
@@ -975,6 +977,8 @@ describe("Founder Chat write policy, confirmation authority, and durable proposa
       const t = (await ctx.getChat(chat.id))?.turns[2];
       return t && t.state !== "running" ? t : undefined;
     });
+    expect(turn3.state).toBe("uncertain");
+    expect(turn3.completedAt).toBeUndefined();
     expect(turn3.actions[0].state).toBe("uncertain");
     expect(turn3.actions[0].operationId).toMatch(/^ui_/);
 

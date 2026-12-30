@@ -84,6 +84,25 @@ class StubCLIAdapter implements AgentCLIAdapter {
         return { data: { items: [{ id: "task_0001", title: "Disposable task" }] }, warnings: [] };
       case "agents":
         return { data: { items: [{ id: this.actor.id, name: this.actor.name }] }, warnings: [] };
+      case "provider":
+        if (q.id === "local") {
+          return {
+            data: {
+              provider: "local",
+              authentication: "authenticated",
+              models: ["stub"],
+            },
+            warnings: [],
+          };
+        }
+        return {
+          data: {
+            provider: q.id ?? "unknown",
+            authentication: "login-required",
+            models: [],
+          },
+          warnings: [],
+        };
       default:
         return { data: { items: [] }, warnings: [] };
     }
@@ -822,6 +841,8 @@ describe("Founder Chat write policy, confirmation authority, and durable proposa
       const t = c?.turns[2];
       return t && t.state !== "running" ? t : undefined;
     });
+    expect(turnUncertain.state).toBe("uncertain");
+    expect(turnUncertain.completedAt).toBeUndefined();
     expect(turnUncertain.actions[0].state).toBe("uncertain");
     expect(turnUncertain.actions[0].operationId).toMatch(/^ui_/);
     expect(turnUncertain.actions[0].result).toContain("Transport interrupted");
@@ -956,6 +977,8 @@ describe("Founder Chat write policy, confirmation authority, and durable proposa
       const t = (await ctx.getChat(chat.id))?.turns[2];
       return t && t.state !== "running" ? t : undefined;
     });
+    expect(turn3.state).toBe("uncertain");
+    expect(turn3.completedAt).toBeUndefined();
     expect(turn3.actions[0].state).toBe("uncertain");
     expect(turn3.actions[0].operationId).toMatch(/^ui_/);
 
@@ -1053,6 +1076,15 @@ if (clean[0] === "agent" && clean[1] === "identity") {
 }
 if (clean[0] === "status") {
   process.stdout.write(JSON.stringify({ ok: true, data: { agent: st.agent }, warnings: [] }));
+  process.exit(0);
+}
+if (clean[0] === "provider" && clean[1] === "status") {
+  const providerIdx = clean.indexOf("--provider");
+  const pid = providerIdx >= 0 ? clean[providerIdx + 1] : "local";
+  const data = pid === "local"
+    ? { provider: "local", authentication: "authenticated", models: ["stub"] }
+    : { provider: pid, authentication: "login-required", models: [] };
+  process.stdout.write(JSON.stringify({ ok: true, data, warnings: [] }));
   process.exit(0);
 }
 let stdinText = "";
@@ -1499,6 +1531,15 @@ if (clean[0] === "--version") { process.stdout.write(JSON.stringify({ ok: true, 
 if (clean[0] === "help") { process.stdout.write(JSON.stringify({ ok: true, data: { commands: ["task", "agent"] }, warnings: [] })); process.exit(0); }
 if (clean[0] === "agent" && clean[1] === "identity") { process.stdout.write(JSON.stringify({ ok: true, data: { instance_id: "inst_serial_cli", agent_id: st.agent.id, device_id: "dev_1", generation: 1 }, warnings: [] })); process.exit(0); }
 if (clean[0] === "status") { process.stdout.write(JSON.stringify({ ok: true, data: { agent: st.agent }, warnings: [] })); process.exit(0); }
+if (clean[0] === "provider" && clean[1] === "status") {
+  const providerIdx = clean.indexOf("--provider");
+  const pid = providerIdx >= 0 ? clean[providerIdx + 1] : "local";
+  const data = pid === "local"
+    ? { provider: "local", authentication: "authenticated", models: ["stub"] }
+    : { provider: pid, authentication: "login-required", models: [] };
+  process.stdout.write(JSON.stringify({ ok: true, data, warnings: [] }));
+  process.exit(0);
+}
 let stdinText = "";
 process.stdin.on("data", (c) => { stdinText += c.toString("utf8"); });
 process.stdin.on("end", () => {

@@ -12,6 +12,7 @@ import type {
   ProposalRecord,
   ReadQuery,
 } from "@shared/types";
+import { formatErrorMessage } from "@shared/types";
 import type { SavedTaskFilter } from "@shared/navigation";
 
 export class ApiError extends Error {
@@ -46,38 +47,53 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  let data:
-    | (T & {
-        ok?: boolean;
-        error?: { code?: string; message?: string; retryable?: boolean };
-        snapshot?: ConnectionSnapshot;
-      })
-    | null = null;
-  try {
-    data = (await res.json()) as T & {
-      ok?: boolean;
-      error?: { code?: string; message?: string; retryable?: boolean };
-      snapshot?: ConnectionSnapshot;
-    };
-  } catch {
-    if (!res.ok) {
-      throw new ApiError(`HTTP ${res.status}`, {
-        status: res.status,
-        retryable: res.status >= 500,
-      });
+  let data: (T & { ok?: boolean; error?: unknown; snapshot?: ConnectionSnapshot }) | undefined;
+  let rawText = "";
+  if (typeof res.text === "function") {
+    try {
+      rawText = (await res.text()).trim();
+      if (rawText) {
+        data = JSON.parse(rawText) as T & {
+          ok?: boolean;
+          error?: unknown;
+          snapshot?: ConnectionSnapshot;
+        };
+      }
+    } catch {
+      // Non-JSON body; handled below via rawText
     }
-    throw new ApiError("Invalid JSON response from local server.", {
-      status: res.status,
-      retryable: false,
-    });
+  } else if (typeof res.json === "function") {
+    try {
+      data = (await res.json()) as T & {
+        ok?: boolean;
+        error?: unknown;
+        snapshot?: ConnectionSnapshot;
+      };
+    } catch {
+      // Unreadable JSON body
+    }
   }
   if (!res.ok) {
-    const msg = data?.error?.message ?? `HTTP ${res.status}`;
+    const fallback = rawText || `HTTP ${res.status}`;
+    const msg = formatErrorMessage(data?.error ?? data, fallback);
+    const errObj =
+      data?.error && typeof data.error === "object"
+        ? (data.error as { code?: unknown; retryable?: unknown })
+        : undefined;
+    const errCode = typeof errObj?.code === "string" ? errObj.code : undefined;
+    const errRetryable =
+      typeof errObj?.retryable === "boolean" ? errObj.retryable : res.status >= 500;
     throw new ApiError(msg, {
       status: res.status,
-      code: data?.error?.code,
-      retryable: data?.error?.retryable ?? res.status >= 500,
+      code: errCode,
+      retryable: errRetryable,
       snapshot: data?.snapshot,
+    });
+  }
+  if (data === undefined) {
+    throw new ApiError(`Invalid JSON response (HTTP ${res.status}).`, {
+      status: res.status,
+      retryable: false,
     });
   }
   return data;

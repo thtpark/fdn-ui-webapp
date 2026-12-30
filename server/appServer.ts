@@ -18,7 +18,15 @@ import type {
   ProposalRecord,
   ReadQuery,
 } from "../shared/types.js";
-import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "../shared/types.js";
+import {
+  asArray,
+  asBool,
+  asNumber,
+  asObject,
+  asString,
+  formatErrorMessage,
+  isOutcomeUnknown,
+} from "../shared/types.js";
 import {
   buildMutationArguments,
   validateNoteChangeReason,
@@ -31,8 +39,10 @@ import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
 import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "./cliClient.js";
 import { PrivateStore } from "./privateStore.js";
 import {
+  checkChatProviderReadiness,
   discoverChatProviders,
   FounderChatService,
+  isChatProviderId,
   type ChatMutationExecutionOutcome,
   type ChatPolicyDecision,
 } from "./founderChatEngine.js";
@@ -145,18 +155,16 @@ function normalizeCliFailure(err: unknown): CLIFailure {
   if (err && typeof err === "object") {
     const obj = err as Partial<CLIFailure>;
     const code = typeof obj.code === "string" && obj.code ? obj.code : "internal";
-    const message =
-      typeof obj.message === "string" && obj.message
-        ? obj.message
-        : err instanceof Error && err.message
-          ? err.message
-          : "CLI command failed.";
     const retryable = typeof obj.retryable === "boolean" ? obj.retryable : false;
-    return { code, message, retryable };
+    return {
+      code,
+      message: formatErrorMessage(err, "CLI command failed."),
+      retryable,
+    };
   }
   return {
     code: "internal",
-    message: typeof err === "string" && err ? err : String(err),
+    message: formatErrorMessage(err, "CLI command failed."),
     retryable: false,
   };
 }
@@ -397,7 +405,6 @@ export class FoundationLocalServer {
     await this.disconnect();
     const connectEpoch = this.connectionEpoch;
     const preview = params.preview === true;
-    this.preview = preview;
     if (params.settings && !preview) {
       let nextSettings = { ...params.settings };
       if (!isValidExecutablePath(nextSettings.executable)) {
@@ -471,6 +478,7 @@ export class FoundationLocalServer {
       this.binding = binding;
       this.actor = actor;
       this.availableCommands = commands;
+      this.preview = preview;
       this.connected = true;
 
       this.unsubObserver = adapter.onObservation((event: ObservationEvent) => {
@@ -495,6 +503,7 @@ export class FoundationLocalServer {
       await adapter.close();
       if (this.connectionEpoch === connectEpoch) {
         this.connected = false;
+        this.preview = false;
         this.cli = null;
         this.mutationGate?.close();
         this.mutationGate = null;
@@ -516,6 +525,7 @@ export class FoundationLocalServer {
     const prevCli = this.cli;
     this.cli = null;
     this.connected = false;
+    this.preview = false;
     this.binding = undefined;
     this.actor = undefined;
     this.version = undefined;
@@ -817,7 +827,7 @@ export class FoundationLocalServer {
             status: 400,
             error: {
               code: "invalid",
-              message: err instanceof Error ? err.message : String(err),
+              message: formatErrorMessage(err, "Invalid operationId."),
               retryable: false,
             },
             snapshot: this.getConnectionSnapshot(),
@@ -1111,24 +1121,20 @@ export class FoundationLocalServer {
         connection: this.getConnectionSnapshot(),
       });
     } catch (err) {
-      const failure = err as Partial<CLIFailure>;
+      const failure = normalizeCliFailure(err);
       const status =
-        failure?.code === "not-found"
+        failure.code === "not-found"
           ? 404
-          : failure?.code === "permission-denied"
+          : failure.code === "permission-denied"
             ? 403
-            : failure?.code === "conflict"
+            : failure.code === "conflict"
               ? 409
-              : failure?.code === "invalid"
+              : failure.code === "invalid"
                 ? 400
                 : 500;
       sendJson(res, status, {
         ok: false,
-        error: {
-          code: failure?.code ?? "internal",
-          message: failure?.message ?? (err instanceof Error ? err.message : String(err)),
-          retryable: failure?.retryable ?? false,
-        },
+        error: failure,
       });
     }
   }
@@ -1409,7 +1415,13 @@ export class FoundationLocalServer {
 
     // Founder AI Chat endpoints
     if (p === "/api/chat/providers" && method === "GET") {
-      const providers = await discoverChatProviders(this.preview || !this.connected, this.cli);
+      const preview = this.connected && this.preview;
+      const cli = this.connected ? this.cli : null;
+      const epoch = this.connectionEpoch;
+      const providers = await discoverChatProviders(preview, cli);
+      if (!preview && cli && !this.isCurrentConnection(epoch, cli)) {
+        return sendJson(res, 200, { ok: true, providers: await discoverChatProviders(false, null) });
+      }
       return sendJson(res, 200, { ok: true, providers });
     }
 
@@ -1422,7 +1434,11 @@ export class FoundationLocalServer {
     }
 
     if (p === "/api/chat/conversations" && method === "POST") {
-      const body = await readJsonBody<{ provider?: ChatProviderId; model?: string }>(req);
+      const rawBody = await readJsonBody<unknown>(req);
+      const body =
+        rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+          ? (rawBody as { provider?: unknown; model?: unknown })
+          : {};
       const auth = await this.requireConnectedFounder(
         undefined,
         "Founder AI Chat requires an authenticated Founder.",
@@ -1430,12 +1446,18 @@ export class FoundationLocalServer {
       if (!auth.ok) {
         return sendJson(res, auth.status, { ok: false, error: auth.error });
       }
+      const defaultProvider: ChatProviderId = this.preview ? "copilot" : "local";
+      const defaultModel = this.preview ? "claude-sonnet-4.5" : "";
+      const provider: ChatProviderId = isChatProviderId(body.provider)
+        ? body.provider
+        : defaultProvider;
+      const model = typeof body.model === "string" ? body.model : defaultModel;
       const now = Math.floor(Date.now() / 1000);
       const chat: ChatConversation = {
         id: `chat_${crypto.randomUUID()}`,
         title: "New chat",
-        provider: body.provider ?? "copilot",
-        model: body.model ?? "claude-sonnet-4.5",
+        provider,
+        model,
         modelPinned: false,
         createdAt: now,
         updatedAt: now,
@@ -1459,12 +1481,55 @@ export class FoundationLocalServer {
     }
 
     if (p === "/api/chat/send" && method === "POST") {
-      const body = await readJsonBody<{
-        conversationId: string;
-        prompt: string;
-        provider: ChatProviderId;
-        model: string;
-      }>(req);
+      const rawBody = await readJsonBody<unknown>(req);
+      if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "invalid",
+            message: "Chat send request body must be a JSON object.",
+            retryable: false,
+          },
+        });
+      }
+      const body = rawBody as {
+        conversationId?: unknown;
+        prompt?: unknown;
+        provider?: unknown;
+        model?: unknown;
+      };
+      const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+      if (!prompt) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "invalid",
+            message: "Prompt must be a non-empty string.",
+            retryable: false,
+          },
+        });
+      }
+      if (body.conversationId !== undefined && typeof body.conversationId !== "string") {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "invalid",
+            message: "conversationId must be a string.",
+            retryable: false,
+          },
+        });
+      }
+      if (body.model !== undefined && typeof body.model !== "string") {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "invalid",
+            message: "model must be a string.",
+            retryable: false,
+          },
+        });
+      }
+
       const auth = await this.requireConnectedFounder(
         undefined,
         "Founder AI Chat requires connected Founder authority.",
@@ -1475,30 +1540,55 @@ export class FoundationLocalServer {
       const { binding, settings, actor, cli, store, epoch } = auth;
       const preview = this.preview;
 
-      const existing = store
-        .listChats(binding, settings)
-        .find((c) => c.id === body.conversationId);
-      const now = Math.floor(Date.now() / 1000);
-      const conversation: ChatConversation = existing ?? {
-        id: body.conversationId || `chat_${crypto.randomUUID()}`,
-        title: "New chat",
+      const readiness = await checkChatProviderReadiness({
+        preview,
+        cli,
         provider: body.provider,
         model: body.model,
+      });
+      if (!readiness.ok) {
+        return sendJson(res, readiness.status, { ok: false, error: readiness.error });
+      }
+      if (!this.isCurrentConnection(epoch, cli)) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: {
+            code: "permission-denied",
+            message: "Connection changed before chat execution.",
+            retryable: false,
+          },
+        });
+      }
+
+      const provider = readiness.provider.id;
+      const model = readiness.model;
+      const requestedConversationId =
+        typeof body.conversationId === "string" ? body.conversationId.trim() : "";
+
+      const existing = requestedConversationId
+        ? store.listChats(binding, settings).find((c) => c.id === requestedConversationId)
+        : undefined;
+      const now = Math.floor(Date.now() / 1000);
+      const conversation: ChatConversation = existing ?? {
+        id: requestedConversationId || `chat_${crypto.randomUUID()}`,
+        title: "New chat",
+        provider,
+        model,
         modelPinned: true,
         createdAt: now,
         updatedAt: now,
         turns: [],
       };
-      conversation.provider = body.provider;
-      conversation.model = body.model;
+      conversation.provider = provider;
+      conversation.model = model;
       store.saveChat(binding, settings, conversation);
 
       // Run asynchronously so pending confirmations stream immediately over WebSocket
       void this.chatService.executeTurn({
         conversation,
-        prompt: body.prompt,
-        provider: body.provider,
-        model: body.model,
+        prompt,
+        provider,
+        model,
         preview,
         actor,
         sessionEpoch: epoch,

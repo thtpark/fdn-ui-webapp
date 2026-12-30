@@ -7,7 +7,14 @@ import {
   requiresProtectedTerminal,
 } from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
-import { parseEntityId, parseEntityUrl, tokenizeEntityReferences } from "../shared/entityReference";
+import {
+  entityReferenceToQuery,
+  parseEntityId,
+  parseEntityUrl,
+  parseNoteReference,
+  tokenizeEntityReferences,
+} from "../shared/entityReference";
+import { resolveEntityTitleFromCache } from "../shared/previewData";
 import { checkTerminalLaunchPolicy, checkWritePolicy } from "../shared/writePolicy";
 import type { AgentSnapshot } from "../shared/types";
 
@@ -430,5 +437,313 @@ describe("CLI commands, policies, and entity references", () => {
     expect(entities).toHaveLength(2);
     expect(entities[0].ref.kind).toBe("agent");
     expect(entities[1].ref.kind).toBe("task");
+  });
+
+  it("parses, maps, and tokenizes real fdn room messages, publication versions, notes, Adhoc, rooms, and projects", () => {
+    const roomMessageId = "room_message_0196a1b2c3d4e5f60123456789abcdef";
+    const pubVersionId = "publication_version_11223344556677889900aabbccddeeff";
+    const helpMessageId = "message_help_fedcba98765432100123456789abcdef";
+    const roomId = "room_abcdef0123456789abcdef0123456789";
+    const projectId = "project_0123456789abcdef0123456789abcdef";
+    const agentId = "agent_aabbccddeeff00112233445566778899";
+    const previewDmRoom =
+      "room_dm_11111111111111111111111111111111_22222222222222222222222222222222";
+    const previewProjectRoom = "room_project_44444444444444444444444444444444";
+
+    expect(parseEntityId(roomMessageId)).toEqual({ kind: "roomMessage", id: roomMessageId });
+    expect(parseEntityId(roomMessageId)?.kind).not.toBe("room");
+    expect(entityReferenceToQuery({ kind: "roomMessage", id: roomMessageId })).toEqual({
+      kind: "roomMessage",
+      id: roomMessageId,
+    });
+
+    expect(parseEntityId(pubVersionId)).toEqual({ kind: "publicationVersion", id: pubVersionId });
+    expect(entityReferenceToQuery({ kind: "publicationVersion", id: pubVersionId })).toEqual({
+      kind: "publicationVersion",
+      id: pubVersionId,
+    });
+
+    expect(parseEntityId(helpMessageId)).toEqual({ kind: "message", id: helpMessageId });
+    expect(parseEntityId("project_adhoc")).toEqual({ kind: "project", id: "project_adhoc" });
+    expect(parseEntityId("project_foundation")).toEqual({
+      kind: "project",
+      id: "project_foundation",
+    });
+    expect(parseEntityId(projectId)).toEqual({ kind: "project", id: projectId });
+    expect(parseEntityId(roomId)).toEqual({ kind: "room", id: roomId });
+    expect(parseEntityId(previewDmRoom)).toEqual({ kind: "room", id: previewDmRoom });
+    expect(parseEntityId(previewProjectRoom)).toEqual({ kind: "room", id: previewProjectRoom });
+
+    const noteCases: Array<{
+      id: string;
+      parsed: ReturnType<typeof parseNoteReference>;
+      query: ReturnType<typeof entityReferenceToQuery>;
+    }> = [
+      {
+        id: "note_company",
+        parsed: { scope: "company" },
+        query: { kind: "note", scope: "company" },
+      },
+      {
+        id: "note:company",
+        parsed: { scope: "company" },
+        query: { kind: "note", scope: "company" },
+      },
+      {
+        id: `note_${projectId}`,
+        parsed: { scope: "project", targetId: projectId },
+        query: { kind: "note", scope: "project", id: projectId },
+      },
+      {
+        id: "note_project_foundation",
+        parsed: { scope: "project", targetId: "project_foundation" },
+        query: { kind: "note", scope: "project", id: "project_foundation" },
+      },
+      {
+        id: "note_project_adhoc",
+        parsed: { scope: "project", targetId: "project_adhoc" },
+        query: { kind: "note", scope: "project", id: "project_adhoc" },
+      },
+      {
+        id: `note:project:${projectId}`,
+        parsed: { scope: "project", targetId: projectId },
+        query: { kind: "note", scope: "project", id: projectId },
+      },
+      {
+        id: "note:project:project_adhoc",
+        parsed: { scope: "project", targetId: "project_adhoc" },
+        query: { kind: "note", scope: "project", id: "project_adhoc" },
+      },
+      {
+        id: `note_${agentId}`,
+        parsed: { scope: "agent", targetId: agentId },
+        query: { kind: "note", scope: "agent", id: agentId },
+      },
+      {
+        id: `note:agent:${agentId}`,
+        parsed: { scope: "agent", targetId: agentId },
+        query: { kind: "note", scope: "agent", id: agentId },
+      },
+    ];
+    for (const tc of noteCases) {
+      const ref = parseEntityId(tc.id);
+      expect(ref).toEqual({ kind: "note", id: tc.id });
+      expect(parseNoteReference(tc.id)).toEqual(tc.parsed);
+      expect(entityReferenceToQuery(ref!)).toEqual(tc.query);
+      expect(parseEntityUrl(`foundation://entity/${encodeURIComponent(tc.id)}`)).toEqual(ref);
+    }
+
+    const text = [
+      `Msg @${roomMessageId}, bare ${roomMessageId}.`,
+      `Version @{${pubVersionId}} and ${pubVersionId}:`,
+      `Notes @note_company, note_${projectId}, @note_project_adhoc, and @{note_${agentId}}!`,
+      `Projects (@project_adhoc) and @${projectId}; room @${roomId}.`,
+    ].join(" ");
+    const tokens = tokenizeEntityReferences(text).filter((s) => s.type === "entity");
+    expect(tokens.map((t) => t.ref)).toEqual([
+      { kind: "roomMessage", id: roomMessageId },
+      { kind: "roomMessage", id: roomMessageId },
+      { kind: "publicationVersion", id: pubVersionId },
+      { kind: "publicationVersion", id: pubVersionId },
+      { kind: "note", id: "note_company" },
+      { kind: "note", id: `note_${projectId}` },
+      { kind: "note", id: "note_project_adhoc" },
+      { kind: "note", id: `note_${agentId}` },
+      { kind: "project", id: "project_adhoc" },
+      { kind: "project", id: projectId },
+      { kind: "room", id: roomId },
+    ]);
+
+    expect(
+      resolveEntityTitleFromCache(
+        "note_company",
+        [{ id: agentId, name: "SimWorker" }],
+        [{ id: projectId, name: "Alpha" }, { id: "project_adhoc", name: "Adhoc" }],
+        [],
+        [],
+        [{ id: "publication_11111111111111111111111111111111", title: "Spec", version_id: pubVersionId }],
+        [{ id: roomId, kind: "project", project_id: projectId }],
+      ),
+    ).toBe("Company note");
+    expect(
+      resolveEntityTitleFromCache(
+        `note_${projectId}`,
+        [{ id: agentId, name: "SimWorker" }],
+        [{ id: projectId, name: "Alpha" }],
+        [],
+        [],
+        [],
+        [],
+      ),
+    ).toBe("Project note: Alpha");
+    expect(
+      resolveEntityTitleFromCache(
+        `note_${agentId}`,
+        [{ id: agentId, name: "SimWorker" }],
+        [],
+        [],
+        [],
+        [],
+        [],
+      ),
+    ).toBe("Agent note: SimWorker");
+    expect(
+      resolveEntityTitleFromCache(
+        pubVersionId,
+        [],
+        [],
+        [],
+        [],
+        [{ id: "publication_11111111111111111111111111111111", title: "Spec", version_id: pubVersionId }],
+        [],
+      ),
+    ).toBe("Spec (version)");
+    expect(
+      resolveEntityTitleFromCache(
+        roomId,
+        [],
+        [{ id: projectId, name: "Alpha" }],
+        [],
+        [],
+        [],
+        [{ id: roomId, kind: "project", project_id: projectId }],
+      ),
+    ).toBe("#Alpha");
+  });
+
+  it("rejects malformed IDs and keeps them as plain text so room messages never fall through to rooms", () => {
+    const malformedIds = [
+      "room_message",
+      "room_message_",
+      "room_message_bad",
+      "room_message_0196a1b2c3d4e5f6",
+      "room_message_0196a1b2c3d4e5f60123456789abcdef0",
+      "room_message_0196A1B2C3D4E5F60123456789ABCDEF",
+      "room_bad",
+      "room_project_bad",
+      "room_project_adhoc",
+      "room_dm_1111_2222",
+      "publication_version_bad",
+      "publication_version_11223344",
+      "publication_version_11223344556677889900aabbccddeeff0",
+      "note_company_extra",
+      "note_project_bad",
+      "note_project_project_0123456789abcdef0123456789abcdef",
+      "note_agent_bad",
+      "note_agent_foundation",
+      "note:ubuntu-packaging",
+      "note:project:bad",
+      "note:agent:bad",
+      "note:",
+      "project_adhoc_extra",
+      "project_bad",
+      "project_0123456789abcdef0123456789abcde",
+      "project_0123456789abcdef0123456789abcdef0",
+    ];
+    for (const bad of malformedIds) {
+      expect(parseEntityId(bad)).toBeNull();
+      expect(parseEntityUrl(`foundation://entity/${encodeURIComponent(bad)}`)).toBeNull();
+    }
+
+    expect(parseEntityUrl("foundation://entity//project_adhoc")).toBeNull();
+    expect(parseEntityUrl("foundation://entity/project_adhoc/extra")).toBeNull();
+    expect(parseEntityUrl("foundation://entity/note_company%2Fextra")).toBeNull();
+    expect(parseEntityUrl("foundation://entity/%20project_adhoc")).toBeNull();
+    expect(parseEntityUrl("foundation://entity/project_adhoc?x=1")).toBeNull();
+    expect(parseEntityUrl("foundation://entity/project_adhoc#frag")).toBeNull();
+
+    const roomMsgId = "room_message_0196a1b2c3d4e5f60123456789abcdef";
+    const pubVerId = "publication_version_11223344556677889900aabbccddeeff";
+    const projId = "project_0123456789abcdef0123456789abcdef";
+    const agentId = "agent_aabbccddeeff00112233445566778899";
+
+    const plainTextSamples = [
+      "@room_message_bad @room_message_0196a1b2c3d4e5f60123456789abcdef0 @{room_message_bad}",
+      "@publication_version_short publication_version_11223344556677889900aabbccddeeff0",
+      "@note_company_extra note_company.md @note_project_bad @note_agent_bad note:ubuntu-packaging",
+      "@project_adhoc_extra project_adhoc.json project_adhoc-v2 foo-project_adhoc",
+      "user@project_adhoc https://example.com/project_adhoc https://example.com/@project_adhoc /tmp/note_company",
+      "https://example.com/?id=project_adhoc HTTPS://example.com/#note_company foundation://entity/project_adhoc/extra",
+      "note:bad:project_adhoc x_project_adhoc task_55555555555555555555555555555555extra",
+      "@room_bad @room_project_adhoc room_message_1234:extra",
+      // Path suffixes in @ and bare forms must remain entirely plain text
+      `@${roomMsgId}/extra`,
+      `${roomMsgId}/extra`,
+      `@${roomMsgId}/`,
+      `@${pubVerId}/extra`,
+      `${pubVerId}/extra`,
+      "@note_company/extra",
+      "note_company/extra",
+      `@note_${projId}/extra`,
+      `note_${projId}/extra`,
+      "@note_project_adhoc/extra",
+      "note_project_adhoc/extra",
+      `@note_${agentId}/extra`,
+      `note_${agentId}/extra`,
+      "@project_adhoc/extra",
+      "project_adhoc/extra",
+      `@${projId}/extra`,
+      "@note:company/extra",
+      "note:project:project_adhoc/extra",
+      `@${roomMsgId}?raw=1`,
+      "@project_adhoc?x=1",
+      "@project_adhoc#frag",
+      "@project_adhoc\\extra",
+      // Invalid or unfinished braced references must never fall back to interior bare/@ matches
+      "@{project_adhoc",
+      `@{${roomMsgId}`,
+      `@{${pubVerId}`,
+      "@{note_company",
+      `@{note_${projId}`,
+      "@{note_project_adhoc",
+      `@{note_${agentId}`,
+      "@{ project_adhoc",
+      "@{ project_adhoc }",
+      "@{note_company/extra}",
+      "@{project_adhoc/extra}",
+      `@{${roomMsgId}/extra}`,
+      `@{${pubVerId}/extra}`,
+      `@{note_${projId}/extra}`,
+      `@{note_${agentId}/extra}`,
+      "@{project_adhoc}/extra",
+      "@{note_company}/extra",
+      "@{project_adhoc}extra",
+      "@{project_adhoc}}",
+      "@{{project_adhoc}}",
+      "@{@{project_adhoc}}",
+      "@{@project_adhoc}",
+      "@{project_adhoc extra}",
+      "@{extra project_adhoc}",
+      "foo@{project_adhoc}",
+      "{project_adhoc}",
+      "{@project_adhoc}",
+      "project_adhoc}",
+      "@project_adhoc}",
+      "@@project_adhoc",
+      "@@{project_adhoc}",
+    ];
+    for (const sample of plainTextSamples) {
+      const segs = tokenizeEntityReferences(sample, (name) =>
+        name === "Atlas" ? { kind: "agent", id: agentId } : null,
+      );
+      expect(segs.filter((s) => s.type === "entity"), sample).toEqual([]);
+      expect(segs.map((s) => (s.type === "text" ? s.value : "")).join(""), sample).toBe(sample);
+    }
+
+    // Valid references alongside malformed path-suffix and unfinished/invalid braced tokens still resolve
+    const mixedText = [
+      `Bad @${roomMsgId}/extra and @{project_adhoc and @{note_company/extra}`,
+      `Good @${roomMsgId}? @{${pubVerId}}, @note_company, @{project_adhoc}, and @{Atlas}.`,
+    ].join(" ");
+    const mixedEntities = tokenizeEntityReferences(mixedText, (name) =>
+      name === "Atlas" ? { kind: "agent", id: agentId } : null,
+    ).filter((s) => s.type === "entity");
+    expect(mixedEntities.map((e) => e.ref)).toEqual([
+      { kind: "roomMessage", id: roomMsgId },
+      { kind: "publicationVersion", id: pubVerId },
+      { kind: "note", id: "note_company" },
+      { kind: "project", id: "project_adhoc" },
+      { kind: "agent", id: agentId },
+    ]);
   });
 });

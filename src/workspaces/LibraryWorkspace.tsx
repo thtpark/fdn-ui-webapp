@@ -3,7 +3,7 @@ import { Activity, Book, Folder, Lock, Plus } from "lucide-react";
 import { LIBRARY_SECTIONS, type LibrarySection } from "@shared/navigation";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import { useApp } from "../state/AppContext";
-import { EntityTimestamp, JSONInspector, StateBadge } from "../components/Common";
+import { EntityTimestamp, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
 import { FilesWorkspace } from "./FilesWorkspace";
 import { InformationWorkspace } from "./InformationWorkspace";
@@ -82,6 +82,10 @@ const NotesView: React.FC = () => {
   const {
     agents,
     projects,
+    selectedNoteScope: scope,
+    setSelectedNoteScope: setScope,
+    selectedNoteTarget: targetId,
+    setSelectedNoteTarget: setTargetId,
     getResource,
     loadResource,
     openEditor,
@@ -91,18 +95,15 @@ const NotesView: React.FC = () => {
     resolveEntityLabel,
   } = useApp();
 
-  const [scope, setScope] = useState<"company" | "project" | "agent">("company");
-  const [targetId, setTargetId] = useState<string>("");
-
   useEffect(() => {
     if (scope === "project" && !targetId && projects[0]) {
       setTargetId(asString(projects[0].id) ?? "");
     } else if (scope === "agent" && !targetId && agents[0]) {
       setTargetId(asString(agents[0].id) ?? "");
-    } else if (scope === "company") {
+    } else if (scope === "company" && targetId) {
       setTargetId("");
     }
-  }, [scope, projects, agents, targetId]);
+  }, [scope, projects, agents, targetId, setTargetId]);
 
   const query = { kind: "note" as const, scope, id: scope === "company" ? undefined : targetId };
   const histQuery = {
@@ -116,12 +117,17 @@ const NotesView: React.FC = () => {
       void loadResource(query);
       void loadResource(histQuery);
     }
-  }, [scope, targetId]);
+  }, [scope, targetId, loadResource]);
 
-  const noteObj = asObject(getResource(query).value);
+  const noteState = getResource(query);
+  const noteObj = asObject(noteState.value);
+  const noteId =
+    asString(noteObj?.id) ??
+    (scope === "company" ? "note_company" : targetId ? `note_${targetId}` : "");
   const history = extractItems(getResource(histQuery).value);
   const canEdit =
     manualAvailable &&
+    !noteState.failure &&
     (scope === "company" ? isFounder : Boolean(targetId));
 
   return (
@@ -177,7 +183,16 @@ const NotesView: React.FC = () => {
             ))}
           </div>
           {scope === "project" && (
-            <select className="select" style={{ width: 220 }} value={targetId} onChange={(e) => setTargetId(e.target.value)}>
+            <select
+              aria-label="Project note target"
+              className="select"
+              style={{ width: 220 }}
+              value={targetId}
+              onChange={(e) => setTargetId(e.target.value)}
+            >
+              {targetId && !projects.some((p) => asString(p.id) === targetId) && (
+                <option value={targetId}>{resolveEntityLabel(targetId)}</option>
+              )}
               {projects.map((p) => (
                 <option key={asString(p.id)} value={asString(p.id)}>
                   {asString(p.name)}
@@ -186,7 +201,16 @@ const NotesView: React.FC = () => {
             </select>
           )}
           {scope === "agent" && (
-            <select className="select" style={{ width: 220 }} value={targetId} onChange={(e) => setTargetId(e.target.value)}>
+            <select
+              aria-label="Agent note target"
+              className="select"
+              style={{ width: 220 }}
+              value={targetId}
+              onChange={(e) => setTargetId(e.target.value)}
+            >
+              {targetId && !agents.some((a) => asString(a.id) === targetId) && (
+                <option value={targetId}>{resolveEntityLabel(targetId)}</option>
+              )}
               {agents.map((a) => (
                 <option key={asString(a.id)} value={asString(a.id)}>
                   {asString(a.name)}
@@ -198,15 +222,21 @@ const NotesView: React.FC = () => {
 
         <div className="card">
           <div className="row-between" style={{ marginBottom: 10 }}>
-            <div className="row">
+            <div className="row wrap">
               <strong>
                 {scope === "company" ? "Company Note" : `${scope}: ${resolveEntityLabel(targetId)}`}
               </strong>
+              {noteId && <span className="small muted mono">{noteId}</span>}
               <span className="badge badge-neutral">Rev {asNumber(noteObj?.revision) ?? 0}</span>
             </div>
             <EntityTimestamp seconds={asNumber(noteObj?.updated_at)} label="Updated" />
           </div>
-          <MarkdownContent text={asString(noteObj?.content) || "Explicitly empty."} />
+          <ResourceContent state={noteState}>
+            {(value) => {
+              const obj = asObject(value);
+              return <MarkdownContent text={asString(obj?.content) || "Explicitly empty."} />;
+            }}
+          </ResourceContent>
         </div>
 
         {history.length > 0 && (

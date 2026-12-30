@@ -38,6 +38,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     setRoomFilter,
     selectedRoomId,
     setSelectedRoomId,
+    roomNavigationSeq,
     getResource,
     loadResource,
     executeMutation,
@@ -74,6 +75,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   const lastAckedReadRef = useRef<Map<string, string>>(new Map());
   const sendingRef = useRef(false);
   const creatingRoomRef = useRef(false);
+  const prevRoomNavSeqRef = useRef(roomNavigationSeq);
   const [tabVisible, setTabVisible] = useState(
     () => typeof document === "undefined" || document.visibilityState === "visible",
   );
@@ -95,6 +97,13 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   useEffect(() => {
     setShowingAssistant(initialAssistant);
   }, [initialAssistant]);
+
+  useEffect(() => {
+    if (roomNavigationSeq !== prevRoomNavSeqRef.current) {
+      prevRoomNavSeqRef.current = roomNavigationSeq;
+      setShowingAssistant(false);
+    }
+  }, [roomNavigationSeq]);
 
   useEffect(() => {
     void loadResource({ kind: "rooms" });
@@ -805,8 +814,23 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
           </div>
         </div>
       ) : (
-        <div className="scroll-page" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
-          <span className="muted">Select a room or start a new conversation.</span>
+        <div className="split-detail">
+          <div className="scroll-page">
+            <div className="page-container">
+              {selectedRoomId && singleRoomState?.failure ? (
+                <div className="card">
+                  <div className="page-subtitle mono" style={{ marginBottom: 8 }}>
+                    {selectedRoomId}
+                  </div>
+                  <ErrorNotice message={singleRoomState.failure} />
+                </div>
+              ) : selectedRoomId && singleRoomState?.loading ? (
+                <span className="muted">Loading...</span>
+              ) : (
+                <span className="muted">Select a room or start a new conversation.</span>
+              )}
+            </div>
+          </div>
         </div>
       )}
 

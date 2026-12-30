@@ -144,7 +144,13 @@ export function parseEntityUrl(urlString: string): EntityReference | null {
       return null;
     }
     const rawPath = parsed.pathname.startsWith("/") ? parsed.pathname.slice(1) : parsed.pathname;
+    if (!rawPath || rawPath.includes("/")) {
+      return null;
+    }
     const id = decodeURIComponent(rawPath);
+    if (!id || id !== id.trim() || /\s/.test(id)) {
+      return null;
+    }
     return parseEntityId(id);
   } catch {
     return null;
@@ -213,12 +219,30 @@ const HEX_ENTITY_PATTERN =
 const ENTITY_ID_PATTERN =
   `(?:${NOTE_ID_PATTERN}|${PREVIEW_ROOM_PATTERN}|${HEX_ENTITY_PATTERN}|${SPECIAL_PROJECT_PATTERN})`;
 
-const INLINE_REF_REGEX = new RegExp(
-  `(?<![A-Za-z0-9_/])@\\{([A-Za-z0-9_.: -]{2,128})\\}` +
-    `|(?<![A-Za-z0-9_/])@(${ENTITY_ID_PATTERN})(?![A-Za-z0-9_-]|[:.][A-Za-z0-9_])` +
-    `|(?<![A-Za-z0-9_/@:-])(${ENTITY_ID_PATTERN})(?![A-Za-z0-9_-]|[:.][A-Za-z0-9_])`,
-  "g",
-);
+const URL_STICKY = /(?:https?|foundation):\/\/[^\s<>)"'\]]+/iy;
+const ENTITY_ID_STICKY = new RegExp(ENTITY_ID_PATTERN, "y");
+const BRACED_INNER_PATTERN = /^[A-Za-z0-9_.: -]{2,128}$/;
+
+// Characters that glue an entity reference to surrounding path, identifier, URL, or brace syntax.
+const DISALLOWED_LEADING_CHAR = /[A-Za-z0-9_/@:\\.{}=?#&%+~$-]/;
+const DISALLOWED_TRAILING_CHAR = /[A-Za-z0-9_/@\\{}=#&%+~$-]/;
+const CONTINUATION_AFTER_PUNCT = /[A-Za-z0-9_./:@?#=&%+~\\-]/;
+
+function isValidLeadingBoundary(text: string, start: number): boolean {
+  if (start <= 0) return true;
+  return !DISALLOWED_LEADING_CHAR.test(text[start - 1]);
+}
+
+function hasInvalidTrailingBoundary(text: string, end: number): boolean {
+  if (end >= text.length) return false;
+  const next = text[end];
+  if (DISALLOWED_TRAILING_CHAR.test(next)) return true;
+  if (next === "." || next === ":" || next === "?") {
+    const next2 = end + 1 < text.length ? text[end + 1] : "";
+    return next2 !== "" && CONTINUATION_AFTER_PUNCT.test(next2);
+  }
+  return false;
+}
 
 export function tokenizeEntityReferences(
   text: string,
@@ -226,32 +250,122 @@ export function tokenizeEntityReferences(
 ): InlineSegment[] {
   const segments: InlineSegment[] = [];
   let cursor = 0;
-  let match: RegExpExecArray | null;
-  INLINE_REF_REGEX.lastIndex = 0;
+  let i = 0;
 
-  while ((match = INLINE_REF_REGEX.exec(text)) !== null) {
-    const start = match.index;
-    const raw = match[0];
-    const braced = match[1];
-    const atId = match[2];
-    const bareId = match[3];
-
-    let ref: EntityReference | null = null;
-    if (braced) {
-      ref = parseEntityId(braced) ?? (resolveAgentName ? resolveAgentName(braced) : null);
-    } else if (atId) {
-      ref = parseEntityId(atId);
-    } else if (bareId) {
-      ref = parseEntityId(bareId);
-    }
-
-    if (!ref) continue;
-
+  const emitEntity = (start: number, end: number, ref: EntityReference) => {
     if (start > cursor) {
       segments.push({ type: "text", value: text.slice(cursor, start) });
     }
-    segments.push({ type: "entity", ref, raw });
-    cursor = start + raw.length;
+    segments.push({ type: "entity", ref, raw: text.slice(start, end) });
+    cursor = end;
+  };
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    // Skip full bare URLs so path/query/fragment segments inside URLs never become partial links.
+    if (
+      (ch === "h" || ch === "H" || ch === "f" || ch === "F") &&
+      (i === 0 || !/[A-Za-z0-9_]/.test(text[i - 1]))
+    ) {
+      URL_STICKY.lastIndex = i;
+      const urlMatch = URL_STICKY.exec(text);
+      if (urlMatch) {
+        i += urlMatch[0].length;
+        continue;
+      }
+    }
+
+    // Handle braced references @{...} atomically so invalid or unfinished braced tokens
+    // never fall back to matching an interior bare/@ entity ID.
+    if (ch === "@" && text[i + 1] === "{") {
+      let depth = 1;
+      let j = i + 2;
+      let hasNestedBrace = false;
+      while (j < text.length && text[j] !== "\n" && text[j] !== "\r") {
+        if (text[j] === "{") {
+          depth += 1;
+          hasNestedBrace = true;
+        } else if (text[j] === "}") {
+          depth -= 1;
+          if (depth === 0) break;
+        }
+        j += 1;
+      }
+
+      if (depth === 0) {
+        const end = j + 1;
+        const inner = text.slice(i + 2, j);
+        if (
+          !hasNestedBrace &&
+          isValidLeadingBoundary(text, i) &&
+          !hasInvalidTrailingBoundary(text, end) &&
+          inner === inner.trim() &&
+          BRACED_INNER_PATTERN.test(inner)
+        ) {
+          const ref = parseEntityId(inner) ?? (resolveAgentName ? resolveAgentName(inner) : null);
+          if (ref) {
+            emitEntity(i, end, ref);
+          }
+        }
+        i = end;
+        continue;
+      }
+
+      // Unfinished braced token (no balanced closing brace on this line): consume its body
+      // as plain text without scanning inside it.
+      let skip = i + 2;
+      while (skip < text.length && (text[skip] === " " || text[skip] === "\t")) {
+        skip += 1;
+      }
+      while (skip < text.length && !/\s/.test(text[skip])) {
+        skip += 1;
+      }
+      i = skip;
+      continue;
+    }
+
+    // Handle @entity_id references.
+    if (ch === "@") {
+      if (isValidLeadingBoundary(text, i)) {
+        ENTITY_ID_STICKY.lastIndex = i + 1;
+        const idMatch = ENTITY_ID_STICKY.exec(text);
+        if (idMatch) {
+          const id = idMatch[0];
+          const end = i + 1 + id.length;
+          if (!hasInvalidTrailingBoundary(text, end)) {
+            const ref = parseEntityId(id);
+            if (ref) {
+              emitEntity(i, end, ref);
+            }
+          }
+          i = end;
+          continue;
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    // Handle bare entity_id references.
+    if (isValidLeadingBoundary(text, i)) {
+      ENTITY_ID_STICKY.lastIndex = i;
+      const idMatch = ENTITY_ID_STICKY.exec(text);
+      if (idMatch) {
+        const id = idMatch[0];
+        const end = i + id.length;
+        if (!hasInvalidTrailingBoundary(text, end)) {
+          const ref = parseEntityId(id);
+          if (ref) {
+            emitEntity(i, end, ref);
+          }
+        }
+        i = end;
+        continue;
+      }
+    }
+
+    i += 1;
   }
 
   if (cursor < text.length) {

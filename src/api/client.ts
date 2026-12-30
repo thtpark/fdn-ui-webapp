@@ -16,17 +16,24 @@ import type { SavedTaskFilter } from "@shared/navigation";
 
 export class ApiError extends Error {
   public readonly status: number;
-  public readonly code?: string;
+  public readonly code: string;
+  public readonly retryable: boolean;
   public readonly snapshot?: ConnectionSnapshot;
 
   constructor(
     message: string,
-    opts: { status: number; code?: string; snapshot?: ConnectionSnapshot },
+    opts: {
+      status: number;
+      code?: string;
+      retryable?: boolean;
+      snapshot?: ConnectionSnapshot;
+    },
   ) {
     super(message);
     this.name = "ApiError";
     this.status = opts.status;
-    this.code = opts.code;
+    this.code = opts.code ?? "internal";
+    this.retryable = opts.retryable ?? false;
     this.snapshot = opts.snapshot;
   }
 }
@@ -39,16 +46,37 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const data = (await res.json()) as T & {
-    ok?: boolean;
-    error?: { code: string; message: string };
-    snapshot?: ConnectionSnapshot;
-  };
+  let data:
+    | (T & {
+        ok?: boolean;
+        error?: { code?: string; message?: string; retryable?: boolean };
+        snapshot?: ConnectionSnapshot;
+      })
+    | null = null;
+  try {
+    data = (await res.json()) as T & {
+      ok?: boolean;
+      error?: { code?: string; message?: string; retryable?: boolean };
+      snapshot?: ConnectionSnapshot;
+    };
+  } catch {
+    if (!res.ok) {
+      throw new ApiError(`HTTP ${res.status}`, {
+        status: res.status,
+        retryable: res.status >= 500,
+      });
+    }
+    throw new ApiError("Invalid JSON response from local server.", {
+      status: res.status,
+      retryable: false,
+    });
+  }
   if (!res.ok) {
     const msg = data?.error?.message ?? `HTTP ${res.status}`;
     throw new ApiError(msg, {
       status: res.status,
       code: data?.error?.code,
+      retryable: data?.error?.retryable ?? res.status >= 500,
       snapshot: data?.snapshot,
     });
   }

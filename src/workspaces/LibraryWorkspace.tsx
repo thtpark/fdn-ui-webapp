@@ -127,8 +127,15 @@ const NotesView: React.FC = () => {
   const history = extractItems(getResource(histQuery).value);
   const canEdit =
     canWrite &&
+    !noteState.loading &&
+    noteState.loadedAt !== undefined &&
     !noteState.failure &&
     (scope === "company" ? isFounder : Boolean(targetId));
+  const noteDraftKey = scope === "company" ? "noteEdit:company" : `noteEdit:${scope}:${targetId}`;
+  const noteContextTitle =
+    scope === "company"
+      ? "Company Note"
+      : `${scope.charAt(0).toUpperCase() + scope.slice(1)}: ${resolveEntityLabel(targetId)}`;
 
   return (
     <div className="scroll-page">
@@ -151,11 +158,13 @@ const NotesView: React.FC = () => {
               onClick={() =>
                 openEditor({
                   kind: "noteEdit",
-                  target: targetId,
+                  target: scope === "company" ? undefined : targetId,
                   revision: asNumber(noteObj?.revision) ?? 0,
+                  draftKey: noteDraftKey,
+                  contextTitle: noteContextTitle,
                   initial: {
                     scope,
-                    target_id: targetId,
+                    target_id: scope === "company" ? "" : targetId,
                     content: asString(noteObj?.content) ?? "",
                   },
                 })

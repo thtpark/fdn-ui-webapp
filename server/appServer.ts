@@ -19,7 +19,11 @@ import type {
   ReadQuery,
 } from "../shared/types.js";
 import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "../shared/types.js";
-import { buildMutationArguments, validateOperationId } from "../shared/commands.js";
+import {
+  buildMutationArguments,
+  validateNoteChangeReason,
+  validateOperationId,
+} from "../shared/commands.js";
 import { findBodyIdentityOverrideKey } from "../shared/commandPolicy.js";
 import { checkTerminalLaunchPolicy, checkWritePolicy } from "../shared/writePolicy.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
@@ -858,6 +862,21 @@ export class FoundationLocalServer {
       const existing = params.operationId
         ? store.listProposals(binding).find((p) => p.id === opId)
         : undefined;
+      if (dispatchMutation.kind === "noteSet" && !existing) {
+        const rawReason = asString(dispatchMutation.body?.reason) ?? "";
+        if (validateNoteChangeReason(rawReason)) {
+          return {
+            outcome: "denied",
+            status: 400,
+            error: {
+              code: "invalid",
+              message: "notes change reason is empty, too long, or contains a NUL byte",
+              retryable: false,
+            },
+            snapshot: this.getConnectionSnapshot(),
+          };
+        }
+      }
       const now = Math.floor(Date.now() / 1000);
       const proposal: ProposalRecord = {
         id: opId,
@@ -1344,9 +1363,27 @@ export class FoundationLocalServer {
 
     if (p === "/api/drafts" && method === "PUT") {
       const body = await readJsonBody<{ key: string; value: JSONValue }>(req);
-      if (this.binding && body.key) {
-        this.store.saveDraft(this.binding, body.key, body.value);
+      if (!this.binding) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "prerequisite",
+            message: "Connect to Foundation before saving a local draft.",
+            retryable: false,
+          },
+        });
       }
+      if (!body.key || !body.key.trim()) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: {
+            code: "invalid",
+            message: "Draft key is required.",
+            retryable: false,
+          },
+        });
+      }
+      this.store.saveDraft(this.binding, body.key, body.value);
       return sendJson(res, 200, { ok: true });
     }
 

@@ -5,6 +5,7 @@ import {
   buildReadArguments,
   queryKey,
   requiresProtectedTerminal,
+  validateNoteChangeReason,
 } from "../shared/commands";
 import { classifyChatAction, classifyShellCommand } from "../shared/chatCommandPolicy";
 import {
@@ -106,6 +107,28 @@ describe("CLI commands, policies, and entity references", () => {
       args: ["workspace", "bind", "--path", "/tmp/project", "--allow-tools"],
       usesStdin: false,
     });
+
+    expect(
+      buildMutationArguments({
+        kind: "noteSet",
+        revision: 2,
+        body: {
+          scope: "project",
+          target_id: "project_44444444444444444444444444444444",
+          content: "# Project notes\n",
+          reason: "Document release steps",
+        },
+      }),
+    ).toEqual({
+      args: ["note", "set", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(validateNoteChangeReason("")).not.toBeNull();
+    expect(validateNoteChangeReason("   \t\n  ")).not.toBeNull();
+    expect(validateNoteChangeReason("has\0nul")).not.toBeNull();
+    expect(validateNoteChangeReason("a".repeat(8193))).not.toBeNull();
+    expect(validateNoteChangeReason("Document release steps")).toBeNull();
+    expect(validateNoteChangeReason("a".repeat(8192))).toBeNull();
 
     expect(
       buildMutationArguments({

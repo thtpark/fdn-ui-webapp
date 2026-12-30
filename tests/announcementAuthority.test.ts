@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { AgentSnapshot, JSONObject } from "@shared/types";
+import type { AgentSnapshot, JSONObject, ResourceState } from "@shared/types";
+import { queryKey } from "@shared/commands";
 import {
   canAnnounceGlobal,
   canAnnounceProject,
@@ -8,6 +9,12 @@ import {
   isActiveProjectDelegate,
   PROJECT_ANNOUNCEMENT_DENIED_MESSAGE,
 } from "@shared/announcementAuthority";
+import {
+  compareProjectSnapshots,
+  deriveReconciledProjects,
+  reconcileProjectResourceSnapshot,
+  resolveProjectSnapshotFromStates,
+} from "@shared/projectSnapshot";
 
 const FOUNDER_ID = "agent_11111111111111111111111111111111";
 const DELEGATE_ID = "agent_22222222222222222222222222222222";
@@ -167,5 +174,143 @@ describe("shared/announcementAuthority (aligned with fdn announcementAuthority)"
       known: true,
       reason: PROJECT_ANNOUNCEMENT_DENIED_MESSAGE,
     });
+  });
+});
+
+describe("shared/projectSnapshot authoritative reconciliation", () => {
+  const projectId = String(activeDelegatedProject.id);
+  const rev2Delegated: JSONObject = {
+    ...activeDelegatedProject,
+    delegates: [DELEGATE_ID],
+    revision: 2,
+    epoch: 2,
+  };
+  const rev3Revoked: JSONObject = {
+    ...activeDelegatedProject,
+    delegates: [FOUNDER_ID],
+    revision: 3,
+    epoch: 3,
+  };
+
+  it("orders project snapshots by authoritative revision and epoch regardless of loadedAt", () => {
+    expect(compareProjectSnapshots(rev3Revoked, rev2Delegated)).toBeGreaterThan(0);
+    expect(compareProjectSnapshots(rev2Delegated, rev3Revoked)).toBeLessThan(0);
+    expect(
+      compareProjectSnapshots({ ...rev2Delegated, epoch: 3 }, rev2Delegated),
+    ).toBeGreaterThan(0);
+    expect(
+      compareProjectSnapshots({ ...rev2Delegated, revision: 3 }, rev2Delegated),
+    ).toBeGreaterThan(0);
+    expect(compareProjectSnapshots(rev2Delegated, { ...rev2Delegated })).toBe(0);
+
+    // Equal loadedAt millisecond tie: rev 3 in list beats cached rev 2 single record
+    const listStateSameTs: ResourceState = {
+      loading: false,
+      loadedAt: 1_798_660_000_000,
+      receivedSeq: 2,
+      value: { items: [rev3Revoked, activeOtherProject] },
+      warnings: [],
+    };
+    const singleStateSameTs: ResourceState = {
+      loading: false,
+      loadedAt: 1_798_660_000_000,
+      receivedSeq: 1,
+      value: rev2Delegated,
+      warnings: [],
+    };
+    expect(
+      resolveProjectSnapshotFromStates(projectId, listStateSameTs, singleStateSameTs),
+    ).toEqual(rev3Revoked);
+
+    // Later arrival timestamp on stale rev 2 single record still loses to observed rev 3 list
+    const delayedStaleSingle: ResourceState = {
+      loading: false,
+      loadedAt: 1_798_660_005_000,
+      receivedSeq: 99,
+      value: rev2Delegated,
+      warnings: [],
+    };
+    expect(
+      resolveProjectSnapshotFromStates(projectId, listStateSameTs, delayedStaleSingle),
+    ).toEqual(rev3Revoked);
+
+    const reconciled = deriveReconciledProjects({
+      [queryKey({ kind: "projects" })]: listStateSameTs,
+      [queryKey({ kind: "project", id: projectId })]: delayedStaleSingle,
+    });
+    expect(reconciled.find((p) => p.id === projectId)).toEqual(rev3Revoked);
+  });
+
+  it("prevents delayed older single-project and projects-list responses from replacing newer authority", () => {
+    const projectsKey = queryKey({ kind: "projects" });
+    const singleKey = queryKey({ kind: "project", id: projectId });
+
+    // Seed rev 2 in both list and single cache, with a single-project fetch in flight
+    let resources: Record<string, ResourceState> = {
+      [projectsKey]: {
+        loading: false,
+        loadedAt: 1_000,
+        receivedSeq: 1,
+        value: { items: [rev2Delegated, activeOtherProject] },
+        warnings: [],
+      },
+      [singleKey]: {
+        loading: true,
+        loadedAt: 1_000,
+        receivedSeq: 2,
+        value: rev2Delegated,
+        warnings: [],
+      },
+    };
+
+    // Newer rev 3 projects observation arrives while single fetch is still in flight
+    resources = reconcileProjectResourceSnapshot(
+      resources,
+      projectsKey,
+      { kind: "projects" },
+      {
+        loading: false,
+        loadedAt: 1_000,
+        receivedSeq: 3,
+        value: { items: [rev3Revoked, activeOtherProject] },
+        warnings: [],
+      },
+    );
+    expect(resources[singleKey]?.value).toEqual(rev3Revoked);
+    expect(resources[singleKey]?.loading).toBe(true);
+
+    // Delayed rev 2 single-project response arrives later with a higher loadedAt
+    resources = reconcileProjectResourceSnapshot(
+      resources,
+      singleKey,
+      { kind: "project", id: projectId },
+      {
+        loading: false,
+        loadedAt: 6_000,
+        receivedSeq: 4,
+        value: rev2Delegated,
+        warnings: [],
+      },
+      { preferCurrentOnEqualVersion: true },
+    );
+    expect(resources[singleKey]?.loading).toBe(false);
+    expect(resources[singleKey]?.value).toEqual(rev3Revoked);
+    expect(deriveReconciledProjects(resources).find((p) => p.id === projectId)).toEqual(rev3Revoked);
+
+    // Delayed rev 2 projects-list response arriving after rev 3 cannot downgrade either cache
+    resources = reconcileProjectResourceSnapshot(
+      resources,
+      projectsKey,
+      { kind: "projects" },
+      {
+        loading: false,
+        loadedAt: 9_000,
+        receivedSeq: 5,
+        value: { items: [rev2Delegated, activeOtherProject] },
+        warnings: [],
+      },
+    );
+    expect(deriveReconciledProjects(resources).find((p) => p.id === projectId)).toEqual(rev3Revoked);
+    expect(resources[singleKey]?.value).toEqual(rev3Revoked);
   });
 });

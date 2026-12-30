@@ -113,8 +113,10 @@ function defaultProjects(): JSONObject[] {
 function setupAnnouncementApi(options: {
   snapshot: ConnectionSnapshot;
   projects?: JSONObject[];
-  onAudience?: (query: JSONObject) => MockResponse;
-  onMutate?: (payload: JSONObject) => MockResponse;
+  onAudience?: (query: JSONObject) => MockResponse | Promise<MockResponse>;
+  onMutate?: (payload: JSONObject) => MockResponse | Promise<MockResponse>;
+  onProjectQuery?: (projectId: string) => MockResponse | Promise<MockResponse> | undefined;
+  onProjectsQuery?: () => MockResponse | Promise<MockResponse> | undefined;
 }) {
   MockWebSocket.instances = [];
   let currentProjects = options.projects ?? defaultProjects();
@@ -155,10 +157,15 @@ function setupAnnouncementApi(options: {
       const kind = String(body.kind ?? "");
       if (kind === "agents") return jsonResponse({ ok: true, response: { data: { items: agents }, warnings: [] } });
       if (kind === "projects") {
+        const custom = options.onProjectsQuery?.();
+        if (custom) return custom;
         return jsonResponse({ ok: true, response: { data: { items: currentProjects }, warnings: [] } });
       }
       if (kind === "project") {
-        const found = currentProjects.find((p) => p.id === body.id);
+        const projectId = String(body.id ?? "");
+        const custom = options.onProjectQuery?.(projectId);
+        if (custom) return custom;
+        const found = currentProjects.find((p) => p.id === projectId);
         return jsonResponse({ ok: true, response: { data: found ?? null, warnings: [] } });
       }
       if (kind === "rooms") return jsonResponse({ ok: true, response: { data: { items: rooms }, warnings: [] } });
@@ -282,6 +289,19 @@ function setupAnnouncementApi(options: {
           queryKey: JSON.stringify({ kind: "projects" }),
           query: { kind: "projects" },
           response: { data: { items: next }, warnings: [] },
+        },
+      });
+    },
+    pushProjectObservation: (project: JSONObject) => {
+      const id = String(project.id ?? "");
+      currentProjects = currentProjects.map((p) => (p.id === id ? project : p));
+      MockWebSocket.instances[0]?.emit({
+        type: "observation",
+        event: {
+          type: "snapshot",
+          queryKey: JSON.stringify({ kind: "project", id }),
+          query: { kind: "project", id },
+          response: { data: project, warnings: [] },
         },
       });
     },
@@ -768,6 +788,267 @@ describe("Web announcement controls aligned with fdn announcementAuthority", () 
     await waitFor(() => {
       expect(document.querySelector(".modal-panel")).toBeNull();
     });
+    expect(
+      getSplitDetail().queryByRole("button", { name: /Announce to project/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("revokes announcement controls and open modal send when cached single and observed list snapshots share the exact same loadedAt millisecond", async () => {
+    const fixedNow = 1_798_660_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(fixedNow);
+
+    const delegateSnapshot = makeSnapshot({ id: DELEGATE_ID, name: "SimDelegate", founder: false });
+    const { pushProjectsObservation, mutateRequests } = setupAnnouncementApi({
+      snapshot: delegateSnapshot,
+    });
+
+    render(<App />);
+    await openProjectsView();
+    await getSplitDetail().findByRole("heading", { name: "Active Delegated Project" });
+    await waitFor(() => {
+      expect(getSplitDetail().getByText(/Epoch 2 · Rev 2/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(getSplitDetail().getByRole("button", { name: /Announce to project/i }));
+    const modal = getOpenModal();
+    const initialSendBtn = await modal.findByRole("button", { name: /Send to 2 recipient\(s\)/i });
+    expect(initialSendBtn).toBeEnabled();
+    expect(modal.getByText("SimFounder")).toBeInTheDocument();
+    expect(modal.getByText("SimObserver")).toBeInTheDocument();
+
+    // Deliver rev-3/epoch-3 revocation in the exact same millisecond as the cached rev-2 single record
+    const revokedProjects = defaultProjects().map((p) =>
+      p.id === PROJECT_ACTIVE_DELEGATED_ID
+        ? { ...p, delegates: [FOUNDER_ID], revision: 3, epoch: 3 }
+        : p,
+    );
+    await act(async () => {
+      pushProjectsObservation(revokedProjects);
+    });
+
+    await waitFor(() => {
+      expect(modal.getByRole("button", { name: /Send to 0 recipient\(s\)/i })).toBeDisabled();
+    });
+    expect(modal.getByText(/Audience preview unavailable/i)).toBeInTheDocument();
+    expect(modal.queryByText("SimFounder")).not.toBeInTheDocument();
+    expect(modal.queryByText("SimObserver")).not.toBeInTheDocument();
+    expect(modal.getByRole("alert")).toHaveTextContent(
+      /Project announcements require current authority for that active project/i,
+    );
+    fireEvent.click(modal.getByRole("button", { name: /Send to 0 recipient\(s\)/i }));
+    expect(mutateRequests).toHaveLength(0);
+
+    // Close modal -> Projects, Agents, and Messages controls must all be hidden
+    fireEvent.click(modal.getByRole("button", { name: /^Cancel$/i }));
+    await waitFor(() => {
+      expect(document.querySelector(".modal-panel")).toBeNull();
+    });
+    expect(getSplitDetail().getByText(/Epoch 3 · Rev 3/i)).toBeInTheDocument();
+    expect(
+      getSplitDetail().queryByRole("button", { name: /Announce to project/i }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("sidebar-agents"));
+    await screen.findByPlaceholderText("Search agents...");
+    expect(getSplitHeader().queryByRole("button", { name: /^Announce$/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("sidebar-messages"));
+    await screen.findByPlaceholderText("Search conversations...");
+    expect(
+      getSplitHeader().queryByRole("button", { name: /Announce to all active agents/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("does not restore announcement controls or re-enable Send when a delayed older single-project response arrives after revocation", async () => {
+    let nowMs = 1_798_660_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+
+    const delegateSnapshot = makeSnapshot({ id: DELEGATE_ID, name: "SimDelegate", founder: false });
+    const rev2Project = defaultProjects().find((p) => p.id === PROJECT_ACTIVE_DELEGATED_ID)!;
+    let projectReadCount = 0;
+    let releaseDelayedSingleRead: ((res: MockResponse) => void) | null = null;
+
+    const { pushProjectsObservation, mutateRequests } = setupAnnouncementApi({
+      snapshot: delegateSnapshot,
+      onProjectQuery: (projectId) => {
+        if (projectId !== PROJECT_ACTIVE_DELEGATED_ID) return undefined;
+        projectReadCount += 1;
+        if (projectReadCount === 2) {
+          return new Promise<MockResponse>((resolve) => {
+            releaseDelayedSingleRead = resolve;
+          });
+        }
+        return undefined;
+      },
+    });
+
+    render(<App />);
+    await openProjectsView();
+    await getSplitDetail().findByRole("heading", { name: "Active Delegated Project" });
+    await waitFor(() => {
+      expect(projectReadCount).toBe(1);
+    });
+
+    // Open project announcement modal with rev-2 / epoch-2 delegated authority cached
+    fireEvent.click(getSplitDetail().getByRole("button", { name: /Announce to project/i }));
+    const modal = getOpenModal();
+    expect(await modal.findByRole("button", { name: /Send to 2 recipient\(s\)/i })).toBeEnabled();
+
+    // Start a second single-project read (via Refresh audience) and hold its rev-2 response in flight
+    nowMs += 100;
+    fireEvent.click(modal.getByRole("button", { name: /Refresh audience/i }));
+    await waitFor(() => {
+      expect(projectReadCount).toBe(2);
+      expect(releaseDelayedSingleRead).not.toBeNull();
+    });
+    expect(await modal.findByRole("button", { name: /Send to 2 recipient\(s\)/i })).toBeEnabled();
+
+    // Deliver rev-3 / epoch-3 projects observation removing SimDelegate before the single read resolves
+    nowMs += 100;
+    const revokedProjects = defaultProjects().map((p) =>
+      p.id === PROJECT_ACTIVE_DELEGATED_ID
+        ? { ...p, delegates: [FOUNDER_ID], revision: 3, epoch: 3 }
+        : p,
+    );
+    await act(async () => {
+      pushProjectsObservation(revokedProjects);
+    });
+
+    await waitFor(() => {
+      expect(modal.getByRole("button", { name: /Send to 0 recipient\(s\)/i })).toBeDisabled();
+    });
+    expect(modal.getByText(/Audience preview unavailable/i)).toBeInTheDocument();
+
+    // Advance local wall-clock time and release the stale rev-2 / epoch-2 single-project response
+    nowMs += 5_000;
+    await act(async () => {
+      releaseDelayedSingleRead?.(
+        jsonResponse({ ok: true, response: { data: rev2Project, warnings: [] } }),
+      );
+      await Promise.resolve();
+    });
+
+    // Stale rev-2 response must NOT restore cached audience, re-enable Send, or restore any controls
+    expect(modal.getByRole("button", { name: /Send to 0 recipient\(s\)/i })).toBeDisabled();
+    expect(modal.getByText(/Audience preview unavailable/i)).toBeInTheDocument();
+    expect(modal.queryByText("SimFounder")).not.toBeInTheDocument();
+    expect(modal.queryByText("SimObserver")).not.toBeInTheDocument();
+    expect(modal.getByRole("alert")).toHaveTextContent(
+      /Project announcements require current authority for that active project/i,
+    );
+    fireEvent.click(modal.getByRole("button", { name: /Send to 0 recipient\(s\)/i }));
+    expect(mutateRequests).toHaveLength(0);
+
+    fireEvent.click(modal.getByRole("button", { name: /^Cancel$/i }));
+    await waitFor(() => {
+      expect(document.querySelector(".modal-panel")).toBeNull();
+    });
+    expect(getSplitDetail().getByText(/Epoch 3 · Rev 3/i)).toBeInTheDocument();
+    expect(
+      getSplitDetail().queryByRole("button", { name: /Announce to project/i }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("sidebar-agents"));
+    await screen.findByPlaceholderText("Search agents...");
+    expect(getSplitHeader().queryByRole("button", { name: /^Announce$/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("sidebar-messages"));
+    await screen.findByPlaceholderText("Search conversations...");
+    expect(
+      getSplitHeader().queryByRole("button", { name: /Announce to all active agents/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps global announcement modal blocked when a delayed older projects-list response lands after single-project revocation", async () => {
+    let nowMs = 1_798_660_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+
+    const delegateSnapshot = makeSnapshot({ id: DELEGATE_ID, name: "SimDelegate", founder: false });
+    const rev2Projects = defaultProjects();
+    let projectsListCalls = 0;
+    let releaseDelayedListRead: ((res: MockResponse) => void) | null = null;
+
+    const { pushProjectObservation, mutateRequests } = setupAnnouncementApi({
+      snapshot: delegateSnapshot,
+      onProjectsQuery: () => {
+        projectsListCalls += 1;
+        if (projectsListCalls === 2) {
+          return new Promise<MockResponse>((resolve) => {
+            releaseDelayedListRead = resolve;
+          });
+        }
+        return undefined;
+      },
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByTestId("sidebar-messages"));
+    const globalAnnounceBtn = await screen.findByRole("button", {
+      name: /Announce to all active agents/i,
+    });
+    fireEvent.click(globalAnnounceBtn);
+
+    const modal = getOpenModal();
+    expect(await modal.findByRole("button", { name: /Send to 2 recipient\(s\)/i })).toBeEnabled();
+
+    // Start a projects-list refresh and hold its rev-2 response
+    nowMs += 100;
+    fireEvent.click(modal.getByRole("button", { name: /Refresh audience/i }));
+    await waitFor(() => {
+      expect(projectsListCalls).toBe(2);
+      expect(releaseDelayedListRead).not.toBeNull();
+    });
+
+    // Deliver single-project rev-3 revocation
+    nowMs += 100;
+    const rev3Revoked = {
+      ...rev2Projects.find((p) => p.id === PROJECT_ACTIVE_DELEGATED_ID)!,
+      delegates: [FOUNDER_ID],
+      revision: 3,
+      epoch: 3,
+    };
+    await act(async () => {
+      pushProjectObservation(rev3Revoked);
+    });
+
+    await waitFor(() => {
+      expect(modal.getByRole("button", { name: /Send to 0 recipient\(s\)/i })).toBeDisabled();
+    });
+    expect(modal.getByText(/Audience preview unavailable/i)).toBeInTheDocument();
+    expect(modal.getByRole("alert")).toHaveTextContent(
+      /Global announcements require Founder or a current active-project delegate/i,
+    );
+
+    // Release delayed rev-2 projects-list response at a later timestamp
+    nowMs += 5_000;
+    await act(async () => {
+      releaseDelayedListRead?.(
+        jsonResponse({ ok: true, response: { data: { items: rev2Projects }, warnings: [] } }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(modal.getByRole("button", { name: /Send to 0 recipient\(s\)/i })).toBeDisabled();
+    expect(modal.getByText(/Audience preview unavailable/i)).toBeInTheDocument();
+    fireEvent.click(modal.getByRole("button", { name: /Send to 0 recipient\(s\)/i }));
+    expect(mutateRequests).toHaveLength(0);
+
+    fireEvent.click(modal.getByRole("button", { name: /^Cancel$/i }));
+    await waitFor(() => {
+      expect(document.querySelector(".modal-panel")).toBeNull();
+    });
+    expect(
+      getSplitHeader().queryByRole("button", { name: /Announce to all active agents/i }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("sidebar-agents"));
+    await screen.findByPlaceholderText("Search agents...");
+    expect(getSplitHeader().queryByRole("button", { name: /^Announce$/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("sidebar-tasks"));
+    await openProjectsView();
+    await getSplitDetail().findByRole("heading", { name: "Active Delegated Project" });
+    expect(getSplitDetail().getByText(/Epoch 3 · Rev 3/i)).toBeInTheDocument();
     expect(
       getSplitDetail().queryByRole("button", { name: /Announce to project/i }),
     ).not.toBeInTheDocument();

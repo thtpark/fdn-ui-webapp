@@ -3,6 +3,7 @@ import { Megaphone, RefreshCw, X } from "lucide-react";
 import type { AnnouncementRequest } from "@shared/types";
 import { asArray, asNumber, asObject, asString } from "@shared/types";
 import { getAnnouncementAuthority } from "@shared/announcementAuthority";
+import { resolveProjectSnapshotFromStates } from "@shared/projectSnapshot";
 import { getManualWriteEligibility } from "@shared/writePolicy";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice, StateBadge } from "./Common";
@@ -40,16 +41,7 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
       : undefined;
   const targetProject =
     request.scope === "project" && request.projectId
-      ? (() => {
-          const fromList = projects.find((project) => asString(project.id) === request.projectId);
-          const fromSingle = asObject(projectSingleState?.value);
-          if (fromSingle && fromList) {
-            return (projectSingleState?.loadedAt ?? 0) >= (projectsState.loadedAt ?? 0)
-              ? fromSingle
-              : fromList;
-          }
-          return fromSingle ?? fromList;
-        })()
+      ? resolveProjectSnapshotFromStates(request.projectId, projectsState, projectSingleState)
       : undefined;
   const projectsLoaded =
     projectsState.loadedAt !== undefined ||

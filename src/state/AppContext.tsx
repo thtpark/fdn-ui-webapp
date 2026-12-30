@@ -16,7 +16,11 @@ import type {
   ReadQuery,
   ResourceState,
 } from "@shared/types";
-import { asNumber, asString, extractItems } from "@shared/types";
+import { asNumber, asObject, asString, extractItems } from "@shared/types";
+import {
+  canAnnounceGlobal as evaluateCanAnnounceGlobal,
+  canAnnounceProject as evaluateCanAnnounceProject,
+} from "@shared/announcementAuthority";
 import { queryKey } from "@shared/commands";
 import {
   DEFAULT_TASK_FILTERS,
@@ -130,6 +134,8 @@ export interface AppContextValue {
   manualAvailable: boolean;
   canWrite: boolean;
   isFounder: boolean;
+  canAnnounceGlobal: boolean;
+  canAnnounceProject: (project: JSONObject | undefined) => boolean;
   resolveEntityLabel: (id: string) => string;
   resolveAgentByName: (name: string) => EntityReference | null;
 
@@ -1139,10 +1145,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     () => extractItems(getResource({ kind: "agents" }).value),
     [getResource],
   );
-  const projects = useMemo(
-    () => extractItems(getResource({ kind: "projects" }).value),
-    [getResource],
-  );
+  const projectsState = getResource({ kind: "projects" });
+  const projects = useMemo(() => {
+    const baseProjects = extractItems(projectsState.value);
+    const listLoadedAt = projectsState.loadedAt ?? 0;
+    return baseProjects.map((project) => {
+      const id = asString(project.id);
+      if (!id) return project;
+      const single = getResource({ kind: "project", id });
+      const singleObj = asObject(single.value);
+      if (singleObj && (single.loadedAt ?? 0) >= listLoadedAt) {
+        return singleObj;
+      }
+      return project;
+    });
+  }, [projectsState.value, projectsState.loadedAt, getResource]);
   const rooms = useMemo(
     () => extractItems(getResource({ kind: "rooms" }).value),
     [getResource],
@@ -1166,6 +1183,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const isFounder = snapshot.actor?.founder === true;
+  const canAnnounceGlobal = useMemo(
+    () => snapshot.connected && evaluateCanAnnounceGlobal(snapshot.actor, projects),
+    [snapshot.connected, snapshot.actor, projects],
+  );
+  const canAnnounceProject = useCallback(
+    (project: JSONObject | undefined) =>
+      snapshot.connected && evaluateCanAnnounceProject(snapshot.actor, project),
+    [snapshot.connected, snapshot.actor],
+  );
   const manualAvailable =
     snapshot.connected &&
     snapshot.actor?.active === true &&
@@ -1255,6 +1281,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     manualAvailable,
     canWrite,
     isFounder,
+    canAnnounceGlobal,
+    canAnnounceProject,
     resolveEntityLabel,
     resolveAgentByName,
     chatProviders,

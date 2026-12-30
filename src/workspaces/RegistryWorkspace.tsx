@@ -29,6 +29,7 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
     getResource,
     loadResource,
     isFounder,
+    canAnnounceGlobal,
     canWrite,
     writing,
     openEditor,
@@ -100,26 +101,26 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
           <div className="row-between">
             <strong>{kind === "agents" ? "Agents" : "Projects"}</strong>
             <div className="row">
+              {kind === "agents" && canAnnounceGlobal && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={writing}
+                  onClick={() => openAnnouncement({ scope: "global" })}
+                  title="Announce to all active agents"
+                >
+                  <Megaphone size={13} /> Announce
+                </button>
+              )}
               {kind === "agents" && isFounder && (
-                <>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={writing}
-                    onClick={() => openAnnouncement({ scope: "global" })}
-                    title="Announce to all active agents"
-                  >
-                    <Megaphone size={13} /> Announce
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    disabled={!canWrite}
-                    onClick={() => setShowAgentAddition(true)}
-                  >
-                    <UserPlus size={13} /> Add agent
-                  </button>
-                </>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={!canWrite}
+                  onClick={() => setShowAgentAddition(true)}
+                >
+                  <UserPlus size={13} /> Add agent
+                </button>
               )}
               {kind === "projects" && (
                 <button
@@ -439,7 +440,7 @@ const ProjectDetail: React.FC<{
   projectRoomId?: string;
   resolveName: (id: string) => string;
 }> = ({ project, projectRoomId, resolveName }) => {
-  const { canWrite, writing, isFounder, openEditor, openAnnouncement, navigate, setTaskFilters } =
+  const { canWrite, writing, canAnnounceProject, openEditor, openAnnouncement, navigate, setTaskFilters } =
     useApp();
   const id = asString(project.id) ?? "";
   const name = asString(project.name) ?? id;
@@ -483,7 +484,7 @@ const ProjectDetail: React.FC<{
             >
               Shared notes
             </button>
-            {isFounder && !asBool(project.archived) && (
+            {canAnnounceProject(project) && (
               <button
                 type="button"
                 className="btn btn-sm"

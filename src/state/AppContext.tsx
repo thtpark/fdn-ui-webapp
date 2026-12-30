@@ -27,7 +27,7 @@ import {
 } from "@shared/navigation";
 import { parseEntityId, parseNoteReference, type EntityReference } from "@shared/entityReference";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
-import { api, connectEventSocket } from "../api/client";
+import { api, ApiError, connectEventSocket } from "../api/client";
 
 declare global {
   interface Window {
@@ -107,7 +107,13 @@ export interface AppContextValue {
   executeMutation: (
     mutation: Mutation,
     opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-  ) => Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }>;
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    operationId?: string;
+    result?: JSONValue;
+    ignoredBusy?: boolean;
+  }>;
   acknowledgeRoomRead: (roomId: string, upToMessageId?: string) => Promise<void>;
   proposals: ProposalRecord[];
   refreshProposals: () => Promise<void>;
@@ -120,6 +126,7 @@ export interface AppContextValue {
   publications: JSONObject[];
   totalUnreadMessages: number;
   manualAvailable: boolean;
+  canWrite: boolean;
   isFounder: boolean;
   resolveEntityLabel: (id: string) => string;
   resolveAgentByName: (name: string) => EntityReference | null;
@@ -168,6 +175,78 @@ export function snapshotBindingKey(snap: ConnectionSnapshot): string | null {
   ]);
 }
 
+function actorSnapshotsEqual(
+  a: ConnectionSnapshot["actor"],
+  b: ConnectionSnapshot["actor"],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.mode === b.mode &&
+    a.revision === b.revision &&
+    a.founder === b.founder &&
+    a.active === b.active
+  );
+}
+
+function sameBindingSnapshotStateEqual(a: ConnectionSnapshot, b: ConnectionSnapshot): boolean {
+  if (a === b) return true;
+  if (
+    a.connected !== b.connected ||
+    a.preview !== b.preview ||
+    a.unresolvedCount !== b.unresolvedCount
+  ) {
+    return false;
+  }
+  if (snapshotBindingKey(a) !== snapshotBindingKey(b)) return false;
+  if (!actorSnapshotsEqual(a.actor, b.actor)) return false;
+  if (a.availableCommands.length !== b.availableCommands.length) return false;
+  for (let i = 0; i < a.availableCommands.length; i += 1) {
+    if (a.availableCommands[i] !== b.availableCommands[i]) return false;
+  }
+  return true;
+}
+
+export function reconcileSameBindingSnapshot(
+  current: ConnectionSnapshot,
+  incoming: ConnectionSnapshot,
+  options?: { preferCurrentOnEqualRevision?: boolean },
+): ConnectionSnapshot {
+  if (!current.connected || !incoming.connected) {
+    return current;
+  }
+  const currentKey = snapshotBindingKey(current);
+  const incomingKey = snapshotBindingKey(incoming);
+  if (!currentKey || currentKey !== incomingKey) {
+    return current;
+  }
+  const curActor = current.actor;
+  const incActor = incoming.actor;
+  if (curActor && !incActor) {
+    return current;
+  }
+  if (!curActor && incActor) {
+    return incoming;
+  }
+  if (curActor && incActor) {
+    if (curActor.id !== incActor.id) {
+      return current;
+    }
+    if (incActor.revision < curActor.revision) {
+      return current;
+    }
+    if (incActor.revision > curActor.revision) {
+      return incoming;
+    }
+    if (options?.preferCurrentOnEqualRevision) {
+      return current;
+    }
+  }
+  return incoming;
+}
+
 function shouldAcceptSendAckConversation(
   existing: ChatConversation | undefined,
   incoming: ChatConversation,
@@ -200,18 +279,22 @@ function shouldAcceptSendAckConversation(
   return !curProgressed;
 }
 
+const INITIAL_SNAPSHOT: ConnectionSnapshot = {
+  connected: false,
+  preview: false,
+  settings: { executable: "/usr/local/bin/agent-cli", configuration: "" },
+  availableCommands: [],
+  unresolvedCount: 0,
+};
+
 const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [snapshot, setSnapshot] = useState<ConnectionSnapshot>({
-    connected: false,
-    preview: false,
-    settings: { executable: "/usr/local/bin/agent-cli", configuration: "" },
-    availableCommands: [],
-    unresolvedCount: 0,
-  });
+  const [snapshot, setSnapshot] = useState<ConnectionSnapshot>(INITIAL_SNAPSHOT);
+  const snapshotRef = useRef<ConnectionSnapshot>(INITIAL_SNAPSHOT);
   const [connecting, setConnecting] = useState(false);
   const [writing, setWriting] = useState(false);
+  const writingRef = useRef(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -266,6 +349,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [proposals, setProposals] = useState<ProposalRecord[]>([]);
   const bindingKeyRef = useRef<string | null>(null);
   const connectionSeqRef = useRef(0);
+  const wsSnapshotSeqRef = useRef(0);
 
   // Founder Chat
   const [chatProviders, setChatProviders] = useState<ChatProviderOption[]>([]);
@@ -531,8 +615,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const nextKey = snapshotBindingKey(res.snapshot);
         bindingKeyRef.current = nextKey;
         connectionSeqRef.current += 1;
+        wsSnapshotSeqRef.current += 1;
         const seqAtConnect = connectionSeqRef.current;
         resetBindingScopedState();
+        snapshotRef.current = res.snapshot;
         setSnapshot(res.snapshot);
         setSection("tasks");
         await refreshCore();
@@ -560,11 +646,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const disconnect = useCallback(async () => {
-    if (writing) return;
+    if (writing || writingRef.current) return;
     const res = await api.disconnect();
     bindingKeyRef.current = null;
     connectionSeqRef.current += 1;
+    wsSnapshotSeqRef.current += 1;
     resetBindingScopedState();
+    snapshotRef.current = res.snapshot;
     setSnapshot(res.snapshot);
     setSection("connection");
   }, [writing, resetBindingScopedState]);
@@ -573,36 +661,85 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     async (
       mutation: Mutation,
       opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-    ): Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }> => {
+    ): Promise<{
+      ok: boolean;
+      error?: string;
+      operationId?: string;
+      result?: JSONValue;
+      ignoredBusy?: boolean;
+    }> => {
+      if (writingRef.current) {
+        return { ok: false, ignoredBusy: true };
+      }
+      const keyAtStart = bindingKeyRef.current;
+      const seqAtStart = connectionSeqRef.current;
+      const wsSeqAtStart = wsSnapshotSeqRef.current;
+      writingRef.current = true;
       setWriting(true);
+      const applyMutationSnapshot = (nextSnap: ConnectionSnapshot | undefined) => {
+        if (!nextSnap) return;
+        if (bindingKeyRef.current !== keyAtStart || connectionSeqRef.current !== seqAtStart) {
+          return;
+        }
+        const nextKey = snapshotBindingKey(nextSnap);
+        if (!nextSnap.connected) {
+          bindingKeyRef.current = null;
+          if (keyAtStart !== null) {
+            connectionSeqRef.current += 1;
+          }
+          wsSnapshotSeqRef.current += 1;
+          resetBindingScopedState();
+          snapshotRef.current = nextSnap;
+          setSnapshot(nextSnap);
+          return;
+        }
+        if (nextKey === keyAtStart && nextKey !== null) {
+          const preferCurrentOnEqualRevision = wsSnapshotSeqRef.current !== wsSeqAtStart;
+          const reconciled = reconcileSameBindingSnapshot(snapshotRef.current, nextSnap, {
+            preferCurrentOnEqualRevision,
+          });
+          if (!sameBindingSnapshotStateEqual(snapshotRef.current, reconciled)) {
+            snapshotRef.current = reconciled;
+            setSnapshot(reconciled);
+          }
+        }
+      };
       try {
         const res = await api.mutate({
           mutation,
           operationId: opts?.operationId,
           draftKey: opts?.draftKey,
         });
-        setSnapshot(res.snapshot);
-        await refreshProposals();
-        if (opts?.refreshQueries) {
-          await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
+        applyMutationSnapshot(res.snapshot);
+        if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
+          await refreshProposals();
+          if (opts?.refreshQueries) {
+            await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
+          }
+          await Promise.all([
+            loadResource({ kind: "agents" }),
+            loadResource({ kind: "rooms" }),
+            loadResource({ kind: "tasks", limit: 200 }),
+            loadResource({ kind: "taskSummary" }),
+          ]);
         }
-        await Promise.all([
-          loadResource({ kind: "agents" }),
-          loadResource({ kind: "rooms" }),
-          loadResource({ kind: "tasks", limit: 200 }),
-          loadResource({ kind: "taskSummary" }),
-        ]);
         return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
       } catch (err) {
+        if (err instanceof ApiError && err.snapshot) {
+          applyMutationSnapshot(err.snapshot);
+        }
         const msg = err instanceof Error ? err.message : String(err);
         setNotice(msg);
-        await refreshProposals();
+        if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
+          await refreshProposals();
+        }
         return { ok: false, error: msg };
       } finally {
+        writingRef.current = false;
         setWriting(false);
       }
     },
-    [loadResource, refreshProposals],
+    [loadResource, refreshProposals, resetBindingScopedState],
   );
 
   const saveTaskFilter = useCallback(
@@ -731,14 +868,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Boot: check server connection or ?preview=1
   useEffect(() => {
     let active = true;
+    const seqAtBootStart = connectionSeqRef.current;
+    const wsSeqAtBootStart = wsSnapshotSeqRef.current;
     (async () => {
       try {
         const { snapshot: initial } = await api.getConnection();
         if (!active) return;
+        if (connectionSeqRef.current !== seqAtBootStart) {
+          if (bindingKeyRef.current !== null && currentRouteRef.current.section === "connection") {
+            setSection("tasks");
+          }
+          return;
+        }
         const nextKey = snapshotBindingKey(initial);
-        bindingKeyRef.current = nextKey;
         const seqAtBoot = connectionSeqRef.current;
-        setSnapshot(initial);
+        if (
+          wsSnapshotSeqRef.current !== wsSeqAtBootStart &&
+          nextKey !== null &&
+          nextKey === bindingKeyRef.current
+        ) {
+          const reconciled = reconcileSameBindingSnapshot(snapshotRef.current, initial, {
+            preferCurrentOnEqualRevision: true,
+          });
+          if (!sameBindingSnapshotStateEqual(snapshotRef.current, reconciled)) {
+            snapshotRef.current = reconciled;
+            setSnapshot(reconciled);
+          }
+        } else {
+          bindingKeyRef.current = nextKey;
+          snapshotRef.current = initial;
+          setSnapshot(initial);
+        }
         const urlParams = new URLSearchParams(window.location.search);
         if (initial.connected) {
           setSection("tasks");
@@ -784,7 +944,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (msg.type === "connection_snapshot") {
           const prevKey = bindingKeyRef.current;
           const nextKey = snapshotBindingKey(msg.snapshot);
+          if (msg.snapshot.connected && prevKey !== null && prevKey === nextKey) {
+            const reconciled = reconcileSameBindingSnapshot(snapshotRef.current, msg.snapshot);
+            if (!sameBindingSnapshotStateEqual(snapshotRef.current, reconciled)) {
+              wsSnapshotSeqRef.current += 1;
+              snapshotRef.current = reconciled;
+              setSnapshot(reconciled);
+            }
+            return;
+          }
           bindingKeyRef.current = nextKey;
+          wsSnapshotSeqRef.current += 1;
+          snapshotRef.current = msg.snapshot;
           setSnapshot(msg.snapshot);
           if (!msg.snapshot.connected) {
             if (prevKey !== null) {
@@ -921,7 +1092,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } else if (e.shiftKey && e.key.toLowerCase() === "m" && snapshot.connected) {
         e.preventDefault();
         navigate("messages");
-      } else if (e.shiftKey && e.key.toLowerCase() === "t" && snapshot.actor?.mode === "manual") {
+      } else if (
+        e.shiftKey &&
+        e.key.toLowerCase() === "t" &&
+        snapshot.connected &&
+        snapshot.actor?.active === true &&
+        snapshot.actor?.mode === "manual" &&
+        !writingRef.current
+      ) {
         e.preventDefault();
         setEditorRequest({ id: `ed_${Date.now()}`, kind: "taskCreate" });
       }
@@ -982,8 +1160,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const manualAvailable =
     snapshot.connected &&
     snapshot.actor?.active === true &&
-    snapshot.actor?.mode === "manual" &&
-    !writing;
+    snapshot.actor?.mode === "manual";
+  const canWrite = manualAvailable && !writing;
 
   const resolveEntityLabel = useCallback(
     (id: string): string => {
@@ -1066,6 +1244,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     publications,
     totalUnreadMessages,
     manualAvailable,
+    canWrite,
     isFounder,
     resolveEntityLabel,
     resolveAgentByName,

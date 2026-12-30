@@ -13,6 +13,7 @@ export const AgentDiagnosticsView: React.FC = () => {
     getResource,
     loadResource,
     executeMutation,
+    writing,
     isFounder,
     snapshot,
   } = useApp();
@@ -89,6 +90,7 @@ export const AgentDiagnosticsView: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-sm"
+                  disabled={writing}
                   onClick={() =>
                     void executeMutation(
                       { kind: "diagnosticRefresh", target: diagnosticsAgentId },
@@ -175,10 +177,11 @@ export const AgentDiagnosticsView: React.FC = () => {
             <button
               type="button"
               className="btn btn-danger btn-sm"
-              disabled={!controlReason.trim() || !controlConfirmed}
+              disabled={!controlReason.trim() || !controlConfirmed || writing}
+              aria-busy={writing || undefined}
               onClick={() => void submitControl()}
             >
-              Confirm &amp; dispatch
+              {writing ? "Dispatching..." : "Confirm & dispatch"}
             </button>
             <button type="button" className="btn btn-sm" onClick={() => setPendingControl(null)}>
               Cancel

@@ -15,7 +15,11 @@ import {
   tokenizeEntityReferences,
 } from "../shared/entityReference";
 import { resolveEntityTitleFromCache } from "../shared/previewData";
-import { checkTerminalLaunchPolicy, checkWritePolicy } from "../shared/writePolicy";
+import {
+  checkTerminalLaunchPolicy,
+  checkWritePolicy,
+  getManualWriteEligibility,
+} from "../shared/writePolicy";
 import type { AgentSnapshot } from "../shared/types";
 
 describe("CLI commands, policies, and entity references", () => {
@@ -413,6 +417,67 @@ describe("CLI commands, policies, and entity references", () => {
         arguments: ["--config", "/tmp/other.json", "agent", "mode", aiFounder.id],
       }).decision,
     ).toBe("forbidden");
+  });
+
+  it("evaluates manual write eligibility independently of in-flight busy state", () => {
+    const manualFounder: AgentSnapshot = {
+      raw: {},
+      id: "agent_11111111111111111111111111111111",
+      name: "Mira",
+      mode: "manual",
+      revision: 1,
+      founder: true,
+      active: true,
+    };
+    const aiFounder: AgentSnapshot = { ...manualFounder, mode: "ai" };
+    const aiWorker: AgentSnapshot = { ...manualFounder, mode: "ai", founder: false };
+    const inactiveManual: AgentSnapshot = { ...manualFounder, active: false };
+
+    expect(
+      getManualWriteEligibility({ connected: true, actor: manualFounder }, { actionLabel: "Publishing" }),
+    ).toEqual({ eligible: true });
+
+    const disconnected = getManualWriteEligibility(
+      { connected: false, actor: undefined },
+      { actionLabel: "Publishing" },
+    );
+    expect(disconnected.eligible).toBe(false);
+    expect(disconnected.reason).toMatch(/connected Foundation session/i);
+
+    const disconnectedModeEdit = getManualWriteEligibility(
+      { connected: false, actor: manualFounder },
+      { actionLabel: "Publishing", allowInAiMode: true, requireFounder: true },
+    );
+    expect(disconnectedModeEdit.eligible).toBe(false);
+    expect(disconnectedModeEdit.reason).toMatch(/connected Foundation session/i);
+
+    const inactive = getManualWriteEligibility(
+      { connected: true, actor: inactiveManual },
+      { actionLabel: "Sending announcements" },
+    );
+    expect(inactive.eligible).toBe(false);
+    expect(inactive.reason).toMatch(/not active/i);
+
+    const aiBlocked = getManualWriteEligibility(
+      { connected: true, actor: aiFounder },
+      { actionLabel: "Sending announcements" },
+    );
+    expect(aiBlocked.eligible).toBe(false);
+    expect(aiBlocked.reason).toMatch(/connected Manual mode/i);
+
+    expect(
+      getManualWriteEligibility(
+        { connected: true, actor: aiFounder },
+        { actionLabel: "Publishing", allowInAiMode: true, requireFounder: true },
+      ),
+    ).toEqual({ eligible: true });
+
+    const nonFounderMode = getManualWriteEligibility(
+      { connected: true, actor: aiWorker },
+      { actionLabel: "Publishing", allowInAiMode: true, requireFounder: true },
+    );
+    expect(nonFounderMode.eligible).toBe(false);
+    expect(nonFounderMode.reason).toMatch(/authenticated Founder/i);
   });
 
   it("parses named entity references and foundation://entity URLs", () => {

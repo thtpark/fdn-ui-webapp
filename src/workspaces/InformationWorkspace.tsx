@@ -25,7 +25,8 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
     proposals,
     refreshProposals,
     executeMutation,
-    manualAvailable,
+    canWrite,
+    writing,
     openEditor,
     chatProviders,
     refreshChatProviders,
@@ -327,7 +328,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={!manualAvailable}
+                            disabled={!canWrite}
                             onClick={() =>
                               void executeMutation(prop.mutation, { operationId: prop.id })
                             }
@@ -399,6 +400,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
+                disabled={writing}
                 onClick={() => openEditor({ kind: "workspaceBind" })}
               >
                 <Plus size={13} /> Bind workspace
@@ -430,6 +432,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
                         <button
                           type="button"
                           className="btn btn-sm"
+                          disabled={!canWrite}
                           onClick={() =>
                             void executeMutation(
                               { kind: enabled ? "workspaceDisable" : "workspaceEnable", target: id },
@@ -551,7 +554,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={!manualAvailable}
+                  disabled={!canWrite}
                   onClick={() =>
                     void executeMutation(
                       { kind: "mentionAcknowledge", target: mid },

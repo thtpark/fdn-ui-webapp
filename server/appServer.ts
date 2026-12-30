@@ -527,6 +527,13 @@ export class FoundationLocalServer {
   }
 
   private applyActorSnapshot(nextActor: AgentSnapshot): boolean {
+    if (
+      this.actor &&
+      this.actor.id === nextActor.id &&
+      nextActor.revision < this.actor.revision
+    ) {
+      return false;
+    }
     const changed =
       !this.actor ||
       this.actor.id !== nextActor.id ||
@@ -614,7 +621,7 @@ export class FoundationLocalServer {
         };
       }
       this.applyActorSnapshot(nextActor);
-      return { ok: true, actor: nextActor, binding, cli, store, settings, epoch: epochAtStart };
+      return { ok: true, actor: this.actor ?? nextActor, binding, cli, store, settings, epoch: epochAtStart };
     } catch (err) {
       if (
         !this.isCurrentConnection(epochAtStart, cli) ||
@@ -782,6 +789,10 @@ export class FoundationLocalServer {
       const { actor, binding, cli, store, settings } = refreshed;
       const policy = checkWritePolicy(actor, params.mutation);
       if (!policy.allowed) {
+        const snapshot = this.getConnectionSnapshot();
+        if (this.isCurrentConnection(targetEpoch, cli)) {
+          this.broadcastWs({ type: "connection_snapshot", snapshot });
+        }
         return {
           outcome: "denied",
           status: policy.status ?? 403,
@@ -790,7 +801,7 @@ export class FoundationLocalServer {
             message: policy.reason ?? "Write policy denied.",
             retryable: false,
           },
-          snapshot: this.getConnectionSnapshot(),
+          snapshot,
         };
       }
 
@@ -886,7 +897,14 @@ export class FoundationLocalServer {
           try {
             const fresh = await cli.query({ kind: "status" });
             if (this.isCurrentConnection(targetEpoch, cli)) {
-              this.actor = parseAgentSnapshot(fresh.data);
+              const nextActor = parseAgentSnapshot(fresh.data);
+              if (
+                !this.actor ||
+                this.actor.id !== nextActor.id ||
+                nextActor.revision >= this.actor.revision
+              ) {
+                this.actor = nextActor;
+              }
             }
           } catch {
             // Keep previous actor snapshot if post-write refresh fails
@@ -1215,6 +1233,7 @@ export class FoundationLocalServer {
         return sendJson(res, 400, {
           ok: false,
           error: { code: "prerequisite", message: "Connect to Foundation before publishing changes.", retryable: false },
+          snapshot: this.getConnectionSnapshot(),
         });
       }
       const expectedEpoch = this.connectionEpoch;
@@ -1227,6 +1246,7 @@ export class FoundationLocalServer {
             message: "Mutation request body must be a JSON object.",
             retryable: false,
           },
+          snapshot: this.getConnectionSnapshot(),
         });
       }
       const overrideKey = findBodyIdentityOverrideKey(rawBody);
@@ -1238,6 +1258,7 @@ export class FoundationLocalServer {
             message: `Mutation request does not allow '${overrideKey}' overrides outside the connected account.`,
             retryable: false,
           },
+          snapshot: this.getConnectionSnapshot(),
         });
       }
       const body = rawBody as {
@@ -1253,6 +1274,7 @@ export class FoundationLocalServer {
             message: "operationId must be a string.",
             retryable: false,
           },
+          snapshot: this.getConnectionSnapshot(),
         });
       }
       if (body.draftKey !== undefined && typeof body.draftKey !== "string") {
@@ -1263,6 +1285,7 @@ export class FoundationLocalServer {
             message: "draftKey must be a string.",
             retryable: false,
           },
+          snapshot: this.getConnectionSnapshot(),
         });
       }
 
@@ -1273,7 +1296,11 @@ export class FoundationLocalServer {
         expectedEpoch,
       });
       if (resOutcome.outcome === "denied") {
-        return sendJson(res, resOutcome.status, { ok: false, error: resOutcome.error });
+        return sendJson(res, resOutcome.status, {
+          ok: false,
+          error: resOutcome.error,
+          snapshot: resOutcome.snapshot,
+        });
       }
       if (resOutcome.outcome === "accepted") {
         return sendJson(res, 200, {

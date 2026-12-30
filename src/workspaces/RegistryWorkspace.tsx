@@ -29,7 +29,8 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
     getResource,
     loadResource,
     isFounder,
-    manualAvailable,
+    canWrite,
+    writing,
     openEditor,
     openAnnouncement,
     setShowAgentAddition,
@@ -104,6 +105,7 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
                   <button
                     type="button"
                     className="btn btn-sm"
+                    disabled={writing}
                     onClick={() => openAnnouncement({ scope: "global" })}
                     title="Announce to all active agents"
                   >
@@ -112,7 +114,7 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
-                    disabled={!manualAvailable}
+                    disabled={!canWrite}
                     onClick={() => setShowAgentAddition(true)}
                   >
                     <UserPlus size={13} /> Add agent
@@ -123,7 +125,7 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
-                  disabled={!manualAvailable}
+                  disabled={!canWrite}
                   onClick={() => openEditor({ kind: "projectCreate" })}
                 >
                   <Plus size={13} /> New project
@@ -216,7 +218,7 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
 };
 
 const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
-  const { isFounder, manualAvailable, openEditor, navigate, snapshot } = useApp();
+  const { isFounder, canWrite, writing, openEditor, navigate, snapshot } = useApp();
   const id = asString(agent.id) ?? "";
   const name = asString(agent.name) ?? id;
   const rev = asNumber(agent.revision) ?? 1;
@@ -254,6 +256,7 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
                 <button
                   type="button"
                   className="btn btn-sm"
+                  disabled={writing}
                   onClick={() =>
                     openEditor({
                       kind: "agentMode",
@@ -269,7 +272,7 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={!manualAvailable}
+                  disabled={!canWrite}
                   onClick={() =>
                     openEditor({
                       kind: "signInRequest",
@@ -286,7 +289,7 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={!manualAvailable}
+                disabled={!canWrite}
                 onClick={() =>
                   openEditor({
                     kind: "agentStatus",
@@ -325,7 +328,7 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={!manualAvailable}
+                    disabled={!canWrite}
                     onClick={() =>
                       openEditor({
                         kind: "agentPreferences",
@@ -343,7 +346,7 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={!manualAvailable}
+                    disabled={!canWrite}
                     onClick={() =>
                       openEditor({
                         kind: "modelChoiceRequest",
@@ -386,7 +389,7 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
                   <button
                     type="button"
                     className="btn btn-sm btn-danger"
-                    disabled={!manualAvailable}
+                    disabled={!canWrite}
                     onClick={() =>
                       openEditor({
                         kind: "usageReset",
@@ -436,7 +439,7 @@ const ProjectDetail: React.FC<{
   projectRoomId?: string;
   resolveName: (id: string) => string;
 }> = ({ project, projectRoomId, resolveName }) => {
-  const { manualAvailable, isFounder, openEditor, openAnnouncement, navigate, setTaskFilters } =
+  const { canWrite, writing, isFounder, openEditor, openAnnouncement, navigate, setTaskFilters } =
     useApp();
   const id = asString(project.id) ?? "";
   const name = asString(project.name) ?? id;
@@ -484,6 +487,7 @@ const ProjectDetail: React.FC<{
               <button
                 type="button"
                 className="btn btn-sm"
+                disabled={writing}
                 onClick={() =>
                   openAnnouncement({ scope: "project", projectId: id, projectName: name })
                 }
@@ -494,7 +498,7 @@ const ProjectDetail: React.FC<{
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              disabled={!manualAvailable}
+              disabled={!canWrite}
               onClick={() =>
                 openEditor({
                   kind: "projectEdit",

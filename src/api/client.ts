@@ -15,6 +15,23 @@ import type {
 import { formatErrorMessage } from "@shared/types";
 import type { SavedTaskFilter } from "@shared/navigation";
 
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly code?: string;
+  public readonly snapshot?: ConnectionSnapshot;
+
+  constructor(
+    message: string,
+    opts: { status: number; code?: string; snapshot?: ConnectionSnapshot },
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = opts.status;
+    this.code = opts.code;
+    this.snapshot = opts.snapshot;
+  }
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -23,20 +40,28 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  let data: (T & { ok?: boolean; error?: unknown }) | undefined;
+  let data: (T & { ok?: boolean; error?: unknown; snapshot?: ConnectionSnapshot }) | undefined;
   let rawText = "";
   if (typeof res.text === "function") {
     try {
       rawText = (await res.text()).trim();
       if (rawText) {
-        data = JSON.parse(rawText) as T & { ok?: boolean; error?: unknown };
+        data = JSON.parse(rawText) as T & {
+          ok?: boolean;
+          error?: unknown;
+          snapshot?: ConnectionSnapshot;
+        };
       }
     } catch {
       // Non-JSON body; handled below via rawText
     }
   } else if (typeof res.json === "function") {
     try {
-      data = (await res.json()) as T & { ok?: boolean; error?: unknown };
+      data = (await res.json()) as T & {
+        ok?: boolean;
+        error?: unknown;
+        snapshot?: ConnectionSnapshot;
+      };
     } catch {
       // Unreadable JSON body
     }
@@ -44,10 +69,20 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   if (!res.ok) {
     const fallback = rawText || `HTTP ${res.status}`;
     const msg = formatErrorMessage(data?.error ?? data, fallback);
-    throw new Error(msg);
+    const errCode =
+      data?.error &&
+      typeof data.error === "object" &&
+      typeof (data.error as { code?: unknown }).code === "string"
+        ? (data.error as { code: string }).code
+        : undefined;
+    throw new ApiError(msg, {
+      status: res.status,
+      code: errCode,
+      snapshot: data?.snapshot,
+    });
   }
   if (data === undefined) {
-    throw new Error(`Invalid JSON response (HTTP ${res.status}).`);
+    throw new ApiError(`Invalid JSON response (HTTP ${res.status}).`, { status: res.status });
   }
   return data;
 }

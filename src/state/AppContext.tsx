@@ -17,6 +17,15 @@ import type {
   ResourceState,
 } from "@shared/types";
 import { asNumber, asString, extractItems, formatErrorMessage } from "@shared/types";
+import {
+  canAnnounceGlobal as evaluateCanAnnounceGlobal,
+  canAnnounceProject as evaluateCanAnnounceProject,
+} from "@shared/announcementAuthority";
+import {
+  deriveReconciledProjects,
+  parseProjectQueryTarget,
+  reconcileProjectResourceSnapshot,
+} from "@shared/projectSnapshot";
 import { queryKey } from "@shared/commands";
 import {
   DEFAULT_TASK_FILTERS,
@@ -130,6 +139,8 @@ export interface AppContextValue {
   manualAvailable: boolean;
   canWrite: boolean;
   isFounder: boolean;
+  canAnnounceGlobal: boolean;
+  canAnnounceProject: (project: JSONObject | undefined) => boolean;
   resolveEntityLabel: (id: string) => string;
   resolveAgentByName: (name: string) => EntityReference | null;
 
@@ -352,6 +363,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const bindingKeyRef = useRef<string | null>(null);
   const connectionSeqRef = useRef(0);
   const wsSnapshotSeqRef = useRef(0);
+  const wsProjectSeqRef = useRef(0);
+  const resourceSeqRef = useRef(0);
 
   // Founder Chat
   const [chatProviders, setChatProviders] = useState<ChatProviderOption[]>([]);
@@ -361,6 +374,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [editorRequest, setEditorRequest] = useState<EditorRequest | null>(null);
   const editorSeqRef = useRef(0);
   const [announcementRequest, setAnnouncementRequest] = useState<AnnouncementRequest | null>(null);
+  const announcementSeqRef = useRef(0);
   const [showAgentAddition, setShowAgentAddition] = useState(false);
   const [humanHelpRequest, setHumanHelpRequest] = useState<HumanHelpRequest | null>(null);
   const [terminalRequest, setTerminalRequest] = useState<ProtectedTerminalRequest | null>(null);
@@ -466,6 +480,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const key = queryKey(q);
     const keyAtStart = bindingKeyRef.current;
     const seqAtStart = connectionSeqRef.current;
+    const wsProjectSeqAtStart = wsProjectSeqRef.current;
     setResources((prev) => ({
       ...prev,
       [key]: { ...(prev[key] ?? EMPTY_RESOURCE), loading: true, failure: undefined },
@@ -475,13 +490,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const next: ResourceState = {
         loading: false,
         loadedAt: Date.now(),
+        receivedSeq: ++resourceSeqRef.current,
         value: response.data,
         warnings: response.warnings ?? [],
       };
+      let resolvedState = next;
       if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
-        setResources((prev) => ({ ...prev, [key]: next }));
+        const preferCurrentOnEqualVersion = wsProjectSeqRef.current !== wsProjectSeqAtStart;
+        setResources((prev) => {
+          const nextMap = reconcileProjectResourceSnapshot(prev, key, q, next, {
+            preferCurrentOnEqualVersion,
+          });
+          resolvedState = nextMap[key] ?? next;
+          return nextMap;
+        });
       }
-      return next;
+      return resolvedState;
     } catch (err) {
       const failure = formatErrorMessage(err, "Request failed.");
       let nextState: ResourceState = { loading: false, failure, warnings: [] };
@@ -491,6 +515,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             loading: false,
             value: prev[key]?.value,
             loadedAt: prev[key]?.loadedAt,
+            receivedSeq: prev[key]?.receivedSeq,
             failure,
             warnings: [],
           };
@@ -623,6 +648,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         bindingKeyRef.current = nextKey;
         connectionSeqRef.current += 1;
         wsSnapshotSeqRef.current += 1;
+        wsProjectSeqRef.current += 1;
         const seqAtConnect = connectionSeqRef.current;
         resetBindingScopedState();
         snapshotRef.current = res.snapshot;
@@ -658,6 +684,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     bindingKeyRef.current = null;
     connectionSeqRef.current += 1;
     wsSnapshotSeqRef.current += 1;
+    wsProjectSeqRef.current += 1;
     resetBindingScopedState();
     snapshotRef.current = res.snapshot;
     setSnapshot(res.snapshot);
@@ -971,6 +998,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
           bindingKeyRef.current = nextKey;
           wsSnapshotSeqRef.current += 1;
+          wsProjectSeqRef.current += 1;
           snapshotRef.current = msg.snapshot;
           setSnapshot(msg.snapshot);
           if (!msg.snapshot.connected) {
@@ -1009,16 +1037,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } else if (msg.type === "observation") {
           if (!bindingKeyRef.current) return;
           if (msg.event.type === "snapshot") {
-            const { queryKey: qk, response } = msg.event;
-            setResources((prev) => ({
-              ...prev,
-              [qk]: {
-                loading: false,
-                loadedAt: Date.now(),
-                value: response.data,
-                warnings: response.warnings,
-              },
-            }));
+            const { queryKey: qk, query, response } = msg.event;
+            if (parseProjectQueryTarget(qk, query)) {
+              wsProjectSeqRef.current += 1;
+            }
+            const incoming: ResourceState = {
+              loading: false,
+              loadedAt: Date.now(),
+              receivedSeq: ++resourceSeqRef.current,
+              value: response.data,
+              warnings: response.warnings,
+            };
+            setResources((prev) =>
+              reconcileProjectResourceSnapshot(prev, qk, query, incoming),
+            );
           }
         } else if (msg.type === "proposals_updated") {
           void refreshProposals();
@@ -1147,8 +1179,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [getResource],
   );
   const projects = useMemo(
-    () => extractItems(getResource({ kind: "projects" }).value),
-    [getResource],
+    () => deriveReconciledProjects(resources),
+    [resources],
   );
   const rooms = useMemo(
     () => extractItems(getResource({ kind: "rooms" }).value),
@@ -1173,6 +1205,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const isFounder = snapshot.actor?.founder === true;
+  const canAnnounceGlobal = useMemo(
+    () => snapshot.connected && evaluateCanAnnounceGlobal(snapshot.actor, projects),
+    [snapshot.connected, snapshot.actor, projects],
+  );
+  const canAnnounceProject = useCallback(
+    (project: JSONObject | undefined) =>
+      snapshot.connected && evaluateCanAnnounceProject(snapshot.actor, project),
+    [snapshot.connected, snapshot.actor],
+  );
   const manualAvailable =
     snapshot.connected &&
     snapshot.actor?.active === true &&
@@ -1262,6 +1303,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     manualAvailable,
     canWrite,
     isFounder,
+    canAnnounceGlobal,
+    canAnnounceProject,
     resolveEntityLabel,
     resolveAgentByName,
     chatProviders,
@@ -1276,7 +1319,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setEditorRequest({ ...req, id: `ed_${Date.now()}_${++editorSeqRef.current}` }),
     closeEditor: () => setEditorRequest(null),
     announcementRequest,
-    openAnnouncement: (req) => setAnnouncementRequest({ ...req, id: `ann_${Date.now()}` }),
+    openAnnouncement: (req) =>
+      setAnnouncementRequest({ ...req, id: `ann_${Date.now()}_${++announcementSeqRef.current}` }),
     closeAnnouncement: () => setAnnouncementRequest(null),
     showAgentAddition,
     setShowAgentAddition,

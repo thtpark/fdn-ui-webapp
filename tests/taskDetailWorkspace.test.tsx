@@ -245,7 +245,7 @@ describe("TaskWorkspace submitted result evidence and task metadata", () => {
   it("shows ordered result evidence, numeric importance 3, and opaque workspace_ref without local paths", async () => {
     installMockApi([COMPLETED_CHILD_TASK, EMPTY_OPEN_TASK]);
 
-    render(
+    const { container } = render(
       <AppProvider>
         <TaskWorkspace />
       </AppProvider>,
@@ -262,17 +262,21 @@ describe("TaskWorkspace submitted result evidence and task metadata", () => {
     expect(items[0]).toHaveTextContent("Evidence #1: unit regression suite passed (24/24).");
     expect(items[1]).toHaveTextContent("Evidence #2: disposable local fdn server check passed.");
 
-    expect(screen.getByTestId("task-detail-priority")).toHaveTextContent("P2");
-    expect(screen.getByTestId("task-detail-importance")).toHaveTextContent("3 (High)");
-    expect(screen.getByTestId("task-detail-importance")).not.toHaveTextContent(/normal/i);
-    expect(screen.getByTestId("task-detail-workspace")).toHaveTextContent(WORKSPACE_REF_A);
+    const detailPane = container.querySelector(".split-detail") as HTMLElement;
+    expect(detailPane).not.toBeNull();
+    const detail = within(detailPane);
+
+    expect(detail.getByTestId("task-detail-priority")).toHaveTextContent("P2");
+    expect(detail.getByTestId("task-detail-importance")).toHaveTextContent("3 (High)");
+    expect(detail.getByTestId("task-detail-importance")).not.toHaveTextContent(/normal/i);
+    expect(detail.getByTestId("task-detail-workspace")).toHaveTextContent(WORKSPACE_REF_A);
 
     // Local filesystem paths must never leak into the task detail view, history, or technical details
     expect(document.body.textContent).not.toContain("/home/private/should-never-appear");
-    fireEvent.click(await screen.findByRole("button", { name: "Revision history (1)" }));
+    fireEvent.click(await detail.findByText("Revision history (1)"));
     expect(document.body.textContent).toContain(WORKSPACE_REF_A);
     expect(document.body.textContent).not.toContain("/home/private/should-never-appear");
-    fireEvent.click(screen.getByRole("button", { name: "Technical details" }));
+    fireEvent.click(detail.getByText("Technical details"));
     expect(document.body.textContent).toContain(WORKSPACE_REF_A);
     expect(document.body.textContent).not.toContain("/home/private/should-never-appear");
   });
@@ -285,35 +289,50 @@ describe("TaskWorkspace submitted result evidence and task metadata", () => {
       PATH_LIKE_WORKSPACE_TASK,
     ]);
 
-    render(
+    const { container } = render(
       <AppProvider>
         <TaskWorkspace />
       </AppProvider>,
     );
 
+    const getDetail = () => {
+      const el = container.querySelector(".split-detail") as HTMLElement | null;
+      expect(el).not.toBeNull();
+      return within(el!);
+    };
+    const getList = () => {
+      const el = container.querySelector(".split-list-body") as HTMLElement | null;
+      expect(el).not.toBeNull();
+      return within(el!);
+    };
+
     // Initially auto-selects completed child in Focus tab
     await screen.findByTestId("task-submitted-result");
-    fireEvent.click(screen.getByRole("button", { name: "Technical details" }));
+    fireEvent.click(getDetail().getByText("Technical details"));
     expect(document.body.textContent).toContain("occurrence period key");
 
     // Switch to List tab to inspect every task
-    fireEvent.click(screen.getByRole("button", { name: /^List$/i }));
+    const listTabBtn = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "List",
+    );
+    expect(listTabBtn).toBeDefined();
+    fireEvent.click(listTabBtn!);
 
     // 1. Switch to empty open task (no result, missing priority/importance, no workspace)
-    fireEvent.click(screen.getByRole("button", { name: /Open task with empty metadata/i }));
+    fireEvent.click(getList().getByText("Open task with empty metadata").closest("button")!);
     await waitFor(() => {
       expect(screen.queryByTestId("task-submitted-result")).not.toBeInTheDocument();
     });
-    expect(screen.getByTestId("task-detail-priority")).toHaveTextContent("Not set");
-    expect(screen.getByTestId("task-detail-importance")).toHaveTextContent("Not set");
-    expect(screen.getByTestId("task-detail-workspace")).toHaveTextContent("Not bound");
+    expect(getDetail().getByTestId("task-detail-priority")).toHaveTextContent("Not set");
+    expect(getDetail().getByTestId("task-detail-importance")).toHaveTextContent("Not set");
+    expect(getDetail().getByTestId("task-detail-workspace")).toHaveTextContent("Not bound");
     expect(document.body.textContent).not.toContain("Evidence #1");
     expect(document.body.textContent).not.toContain(WORKSPACE_REF_A);
     // Technical details panel resets collapsed when switching tasks
     expect(document.body.textContent).not.toContain("occurrence period key");
 
     // 2. Switch to done task with empty evidence list, importance 1, and different workspace_ref
-    fireEvent.click(screen.getByRole("button", { name: /Done task with empty evidence list/i }));
+    fireEvent.click(getList().getByText("Done task with empty evidence list").closest("button")!);
     const emptyEvidenceCard = await screen.findByTestId("task-submitted-result");
     expect(within(emptyEvidenceCard).getByTestId("task-result-summary")).toHaveTextContent(
       "Finished without extra evidence items.",
@@ -322,13 +341,13 @@ describe("TaskWorkspace submitted result evidence and task metadata", () => {
     expect(within(emptyEvidenceCard).getByTestId("task-result-evidence-empty")).toHaveTextContent(
       "No evidence submitted.",
     );
-    expect(screen.getByTestId("task-detail-priority")).toHaveTextContent("P4");
-    expect(screen.getByTestId("task-detail-importance")).toHaveTextContent("1 (Low)");
-    expect(screen.getByTestId("task-detail-workspace")).toHaveTextContent(WORKSPACE_REF_C);
+    expect(getDetail().getByTestId("task-detail-priority")).toHaveTextContent("P4");
+    expect(getDetail().getByTestId("task-detail-importance")).toHaveTextContent("1 (Low)");
+    expect(getDetail().getByTestId("task-detail-workspace")).toHaveTextContent(WORKSPACE_REF_C);
     expect(document.body.textContent).not.toContain(WORKSPACE_REF_A);
 
     // 3. Switch to task with path-like workspace_ref and whitespace-only summary/evidence
-    fireEvent.click(screen.getByRole("button", { name: /Task with malformed path workspace/i }));
+    fireEvent.click(getList().getByText("Task with malformed path workspace").closest("button")!);
     const malformedCard = await screen.findByTestId("task-submitted-result");
     expect(within(malformedCard).getByTestId("task-result-summary")).toHaveTextContent(
       "No result summary provided.",
@@ -336,23 +355,23 @@ describe("TaskWorkspace submitted result evidence and task metadata", () => {
     expect(within(malformedCard).getByTestId("task-result-evidence-empty")).toHaveTextContent(
       "No evidence submitted.",
     );
-    expect(screen.getByTestId("task-detail-importance")).toHaveTextContent("2 (Normal)");
-    expect(screen.getByTestId("task-detail-workspace")).toHaveTextContent("Not bound");
-    fireEvent.click(screen.getByRole("button", { name: "Technical details" }));
+    expect(getDetail().getByTestId("task-detail-importance")).toHaveTextContent("2 (Normal)");
+    expect(getDetail().getByTestId("task-detail-workspace")).toHaveTextContent("Not bound");
+    fireEvent.click(getDetail().getByText("Technical details"));
     expect(document.body.textContent).not.toContain("/home/secret/local/repo");
     expect(document.body.textContent).not.toContain("/var/private/other/repo");
 
     // 4. Switch back to completed child and confirm full ordered evidence and metadata restore
     fireEvent.click(
-      screen.getByRole("button", { name: /Completed child occurrence \(2026-12-19 09:00 UTC\)/i }),
+      getList().getByText("Completed child occurrence (2026-12-19 09:00 UTC)").closest("button")!,
     );
     const restoredList = await screen.findByTestId("task-result-evidence");
     const restoredItems = within(restoredList).getAllByRole("listitem");
     expect(restoredItems).toHaveLength(2);
     expect(restoredItems[0]).toHaveTextContent("Evidence #1: unit regression suite passed (24/24).");
     expect(restoredItems[1]).toHaveTextContent("Evidence #2: disposable local fdn server check passed.");
-    expect(screen.getByTestId("task-detail-importance")).toHaveTextContent("3 (High)");
-    expect(screen.getByTestId("task-detail-workspace")).toHaveTextContent(WORKSPACE_REF_A);
+    expect(getDetail().getByTestId("task-detail-importance")).toHaveTextContent("3 (High)");
+    expect(getDetail().getByTestId("task-detail-workspace")).toHaveTextContent(WORKSPACE_REF_A);
   });
 
   it("does not overwrite current task detail when an earlier task fetch resolves late", async () => {
@@ -367,7 +386,7 @@ describe("TaskWorkspace submitted result evidence and task metadata", () => {
       },
     });
 
-    render(
+    const { container } = render(
       <AppProvider>
         <TaskWorkspace />
       </AppProvider>,
@@ -375,10 +394,16 @@ describe("TaskWorkspace submitted result evidence and task metadata", () => {
 
     // Wait for list load and initial auto-selection of completed child (whose detail request is pending)
     await screen.findByTestId("task-submitted-result");
-    fireEvent.click(screen.getByRole("button", { name: /^List$/i }));
+    const listTabBtn = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "List",
+    );
+    expect(listTabBtn).toBeDefined();
+    fireEvent.click(listTabBtn!);
 
     // Switch immediately to EMPTY_OPEN_TASK while COMPLETED_CHILD_TASK detail is still in-flight
-    fireEvent.click(screen.getByRole("button", { name: /Open task with empty metadata/i }));
+    const listBody = container.querySelector(".split-list-body") as HTMLElement;
+    expect(listBody).not.toBeNull();
+    fireEvent.click(within(listBody).getByText("Open task with empty metadata").closest("button")!);
     await waitFor(() => {
       expect(screen.queryByTestId("task-submitted-result")).not.toBeInTheDocument();
     });

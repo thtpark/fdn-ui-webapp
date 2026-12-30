@@ -1,6 +1,9 @@
 // @vitest-environment node
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import WebSocket from "ws";
 import { FoundationLocalServer } from "../server/appServer";
+import type { AgentCLIAdapter } from "../server/cliClient";
+import type { CLIResponse, Mutation, ObservationEvent, ReadQuery } from "../shared/types";
 import { PREVIEW_IDS } from "../shared/previewData";
 
 describe("PreviewCLI & Localhost REST API", () => {
@@ -225,5 +228,133 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(worklogWithParent.status).toBe(400);
     expect(worklogWithParent.data.ok).toBe(false);
     expect(worklogWithParent.data.error.code).toBe("invalid");
+  });
+
+  it("ignores older actor status snapshots on the server instead of regressing newer AI mode", async () => {
+    const actorId = "agent_11111111111111111111111111111111";
+    const listeners = new Set<(event: ObservationEvent) => void>();
+    let currentStatus = {
+      agent: {
+        id: actorId,
+        name: "Founder",
+        mode: "manual",
+        revision: 1,
+        founder: true,
+        active: true,
+      },
+    };
+    const stubAdapter: AgentCLIAdapter = {
+      async query(q: ReadQuery): Promise<CLIResponse> {
+        if (q.kind === "version") {
+          return { data: { api_version: 2, schema_version: 2 }, warnings: [] };
+        }
+        if (q.kind === "help") {
+          return { data: { commands: ["status", "task create"] }, warnings: [] };
+        }
+        if (q.kind === "identity") {
+          return {
+            data: {
+              instance_id: "inst_actor_order",
+              agent_id: actorId,
+              device_id: "dev_actor_order",
+              generation: 1,
+            },
+            warnings: [],
+          };
+        }
+        if (q.kind === "status") {
+          return { data: currentStatus, warnings: [] };
+        }
+        return { data: {}, warnings: [] };
+      },
+      async mutate(_m: Mutation): Promise<CLIResponse> {
+        return { data: {}, warnings: [] };
+      },
+      async setSubscriptions(): Promise<void> {},
+      onObservation(listener: (event: ObservationEvent) => void): () => void {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      async close(): Promise<void> {},
+    };
+
+    const orderedServer = new FoundationLocalServer({
+      port: 0,
+      createCliAdapter: () => stubAdapter,
+    });
+    const bound = await orderedServer.start();
+    const wsSnapshots: Array<{ mode?: string; revision?: number }> = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${bound.port}/ws`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    ws.on("message", (raw) => {
+      const parsed = JSON.parse(raw.toString("utf8")) as {
+        type?: string;
+        snapshot?: { actor?: { mode?: string; revision?: number } };
+      };
+      if (parsed.type === "connection_snapshot") {
+        wsSnapshots.push({
+          mode: parsed.snapshot?.actor?.mode,
+          revision: parsed.snapshot?.actor?.revision,
+        });
+      }
+    });
+
+    try {
+      await orderedServer.connect({
+        preview: false,
+        settings: { executable: "/usr/bin/agent-cli", configuration: "/tmp/order-test.json" },
+      });
+      expect(orderedServer.getConnectionSnapshot().actor?.mode).toBe("manual");
+      expect(orderedServer.getConnectionSnapshot().actor?.revision).toBe(1);
+
+      // Advance to AI mode at revision 2 via observer event
+      const aiStatus = {
+        agent: { ...currentStatus.agent, mode: "ai", revision: 2 },
+      };
+      for (const listener of listeners) {
+        listener({
+          type: "snapshot",
+          queryKey: "status",
+          query: { kind: "status" },
+          response: { data: aiStatus, warnings: [] },
+        });
+      }
+      expect(orderedServer.getConnectionSnapshot().actor?.mode).toBe("ai");
+      expect(orderedServer.getConnectionSnapshot().actor?.revision).toBe(2);
+
+      await new Promise((r) => setTimeout(r, 30));
+      wsSnapshots.length = 0;
+
+      // Deliver a stale Manual revision 1 status snapshot both via observer and /api/query
+      const staleManualStatus = {
+        agent: { ...currentStatus.agent, mode: "manual", revision: 1 },
+      };
+      for (const listener of listeners) {
+        listener({
+          type: "snapshot",
+          queryKey: "status",
+          query: { kind: "status" },
+          response: { data: staleManualStatus, warnings: [] },
+        });
+      }
+      currentStatus = staleManualStatus;
+      const queryRes = await fetch(`${bound.url}/api/query`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "status" }),
+      });
+      expect(queryRes.status).toBe(200);
+
+      await new Promise((r) => setTimeout(r, 30));
+      expect(orderedServer.getConnectionSnapshot().actor?.mode).toBe("ai");
+      expect(orderedServer.getConnectionSnapshot().actor?.revision).toBe(2);
+      expect(wsSnapshots).toEqual([]);
+    } finally {
+      ws.close();
+      await orderedServer.stop();
+    }
   });
 });

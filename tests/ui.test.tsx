@@ -2,9 +2,24 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionSnapshot, JSONObject } from "@shared/types";
 import { App } from "../src/App";
-import { AppProvider } from "../src/state/AppContext";
+import { AppProvider, reconcileSameBindingSnapshot, useApp } from "../src/state/AppContext";
 import { EditorModal } from "../src/components/EditorModal";
 import { AnnouncementModal } from "../src/components/AnnouncementModal";
+
+const ActorStateProbe: React.FC = () => {
+  const { snapshot, manualAvailable, canWrite, writing } = useApp();
+  return (
+    <div
+      data-testid="actor-state"
+      data-connected={String(snapshot.connected)}
+      data-mode={snapshot.actor?.mode ?? "none"}
+      data-revision={String(snapshot.actor?.revision ?? 0)}
+      data-manual-available={String(manualAvailable)}
+      data-can-write={String(canWrite)}
+      data-writing={String(writing)}
+    />
+  );
+};
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -806,5 +821,467 @@ describe("Foundation React UI", () => {
       body: "Threaded reply check",
       parent_id: parentId,
     });
+  });
+
+  it("reconciles same-binding snapshots without letting older actor revisions overwrite newer state", () => {
+    const manualRev1 = makeSnapshot();
+    const aiRev2 = makeSnapshot({
+      actor: { ...manualRev1.actor!, mode: "ai", revision: 2 },
+    });
+    const manualRev3 = makeSnapshot({
+      actor: { ...manualRev1.actor!, mode: "manual", revision: 3 },
+    });
+    const aiRev1 = makeSnapshot({
+      actor: { ...manualRev1.actor!, mode: "ai", revision: 1 },
+    });
+    const otherBinding = makeSnapshot({
+      binding: { ...manualRev1.binding!, instance_id: "inst_other" },
+      actor: { ...manualRev1.actor!, mode: "manual", revision: 9 },
+    });
+
+    // Older actor revision never overwrites newer state
+    expect(reconcileSameBindingSnapshot(aiRev2, manualRev1)).toBe(aiRev2);
+    expect(
+      reconcileSameBindingSnapshot(aiRev2, manualRev1, { preferCurrentOnEqualRevision: true }),
+    ).toBe(aiRev2);
+
+    // Strictly newer actor revision advances even when preferCurrentOnEqualRevision is set
+    expect(
+      reconcileSameBindingSnapshot(aiRev2, manualRev3, { preferCurrentOnEqualRevision: true }),
+    ).toBe(manualRev3);
+
+    // Equal actor revision preserves newer WS state during mutation reconciliation, while allowing normal updates otherwise
+    expect(
+      reconcileSameBindingSnapshot(aiRev1, manualRev1, { preferCurrentOnEqualRevision: true }),
+    ).toBe(aiRev1);
+    expect(
+      reconcileSameBindingSnapshot(manualRev1, aiRev1, { preferCurrentOnEqualRevision: false }),
+    ).toBe(aiRev1);
+
+    // Mismatched binding, disconnected, or missing actor snapshots stay rejected
+    expect(reconcileSameBindingSnapshot(aiRev2, otherBinding)).toBe(aiRev2);
+    expect(reconcileSameBindingSnapshot(aiRev2, makeSnapshot({ connected: false, actor: undefined }))).toBe(aiRev2);
+    expect(reconcileSameBindingSnapshot(aiRev2, makeSnapshot({ actor: undefined }))).toBe(aiRev2);
+  });
+
+  it("preserves newer AI-mode snapshot when a delayed EditorModal HTTP 200 success carries older Manual state", async () => {
+    const manualRev1 = makeSnapshot();
+    const aiRev2 = makeSnapshot({
+      actor: { ...manualRev1.actor!, mode: "ai", revision: 2 },
+    });
+    const deferred = createDeferred<MockResponse>();
+    const { mutateRequests } = setupMockApi({
+      snapshot: manualRev1,
+      onMutate: () => deferred.promise,
+    });
+
+    render(
+      <AppProvider>
+        <ActorStateProbe />
+        <EditorModal
+          request={{
+            id: "ed_delayed_success_order",
+            kind: "taskEdit",
+            target: "task_1",
+            initial: { title: "Ordering check success" },
+          }}
+        />
+      </AppProvider>,
+    );
+
+    const publishBtn = await screen.findByRole("button", { name: /^Publish$/i });
+    await waitFor(() => {
+      expect(publishBtn).toBeEnabled();
+    });
+
+    fireEvent.click(publishBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
+    });
+    expect(mutateRequests).toHaveLength(1);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Newer AI-mode snapshot at revision 2 arrives over WebSocket while HTTP save is still in flight
+    await act(async () => {
+      MockWebSocket.instances[0]?.emit({
+        type: "connection_snapshot",
+        snapshot: aiRev2,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        /Publishing requires connected Manual mode\. Switch to Manual mode in Agent details first\./i,
+      );
+    });
+
+    // Release delayed HTTP 200 success carrying the older Manual revision 1 snapshot
+    await act(async () => {
+      deferred.resolve(
+        jsonResponse({
+          ok: true,
+          response: { data: { id: "task_1", title: "Ordering check success" }, warnings: [] },
+          proposal: { id: "ui_order_ok_1", state: "accepted", result: { id: "task_1" } },
+          snapshot: manualRev1,
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("actor-state")).toHaveAttribute("data-writing", "false");
+    });
+
+    const probe = screen.getByTestId("actor-state");
+    expect(probe).toHaveAttribute("data-mode", "ai");
+    expect(probe).toHaveAttribute("data-revision", "2");
+    expect(probe).toHaveAttribute("data-manual-available", "false");
+    expect(probe).toHaveAttribute("data-can-write", "false");
+
+    const restoredPublish = screen.getByRole("button", { name: /^Publish$/i });
+    expect(restoredPublish).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /Publishing requires connected Manual mode\. Switch to Manual mode in Agent details first\./i,
+    );
+
+    fireEvent.click(restoredPublish);
+    expect(mutateRequests).toHaveLength(1);
+  });
+
+  it("preserves newer AI-mode snapshot when a delayed EditorModal HTTP 400 rejection carries older Manual state", async () => {
+    const manualRev1 = makeSnapshot();
+    const aiRev2 = makeSnapshot({
+      actor: { ...manualRev1.actor!, mode: "ai", revision: 2 },
+    });
+    const deferred = createDeferred<MockResponse>();
+    const { mutateRequests } = setupMockApi({
+      snapshot: manualRev1,
+      onMutate: () => deferred.promise,
+    });
+
+    render(
+      <AppProvider>
+        <ActorStateProbe />
+        <EditorModal
+          request={{
+            id: "ed_delayed_reject_order",
+            kind: "taskEdit",
+            target: "task_1",
+            initial: { title: "Ordering check rejection" },
+          }}
+        />
+      </AppProvider>,
+    );
+
+    const publishBtn = await screen.findByRole("button", { name: /^Publish$/i });
+    await waitFor(() => {
+      expect(publishBtn).toBeEnabled();
+    });
+
+    fireEvent.click(publishBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
+    });
+    expect(mutateRequests).toHaveLength(1);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Newer AI-mode snapshot at revision 2 arrives over WebSocket while HTTP save is still in flight
+    await act(async () => {
+      MockWebSocket.instances[0]?.emit({
+        type: "connection_snapshot",
+        snapshot: aiRev2,
+      });
+    });
+
+    // Release delayed HTTP 400 rejection carrying the older Manual revision 1 snapshot
+    await act(async () => {
+      deferred.resolve(
+        jsonResponse(
+          {
+            ok: false,
+            error: { code: "conflict", message: "stale revision conflict", retryable: false },
+            snapshot: manualRev1,
+          },
+          400,
+        ),
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("actor-state")).toHaveAttribute("data-writing", "false");
+    });
+
+    const probe = screen.getByTestId("actor-state");
+    expect(probe).toHaveAttribute("data-mode", "ai");
+    expect(probe).toHaveAttribute("data-revision", "2");
+    expect(probe).toHaveAttribute("data-manual-available", "false");
+    expect(probe).toHaveAttribute("data-can-write", "false");
+
+    const restoredPublish = screen.getByRole("button", { name: /^Publish$/i });
+    expect(restoredPublish).toBeDisabled();
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts.some((a) => /Publishing requires connected Manual mode/i.test(a.textContent ?? ""))).toBe(true);
+    expect(alerts.some((a) => /stale revision conflict/i.test(a.textContent ?? ""))).toBe(true);
+
+    fireEvent.click(restoredPublish);
+    expect(mutateRequests).toHaveLength(1);
+  });
+
+  it("preserves newer AI-mode and switched/disconnected state across AnnouncementModal and App on delayed responses", async () => {
+    const manualRev1 = makeSnapshot();
+    const aiRev2 = makeSnapshot({
+      actor: { ...manualRev1.actor!, mode: "ai", revision: 2 },
+    });
+    const deferredAnn = createDeferred<MockResponse>();
+    const { mutateRequests: annMutates } = setupMockApi({
+      snapshot: manualRev1,
+      onMutate: () => deferredAnn.promise,
+    });
+
+    const { unmount } = render(
+      <AppProvider>
+        <ActorStateProbe />
+        <AnnouncementModal request={{ id: "ann_order_reject", scope: "global" }} />
+      </AppProvider>,
+    );
+
+    const sendBtn = await screen.findByRole("button", { name: /Send to 2 recipient\(s\)/i });
+    await waitFor(() => {
+      expect(sendBtn).toBeEnabled();
+    });
+    fireEvent.change(screen.getByPlaceholderText("Announcement title"), {
+      target: { value: "Ordering announcement" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("Write announcement details..."), {
+      target: { value: "Verify delayed response cannot restore Manual mode." },
+    });
+
+    fireEvent.click(sendBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Sending\.\.\./i })).toBeDisabled();
+    });
+
+    await act(async () => {
+      MockWebSocket.instances[0]?.emit({
+        type: "connection_snapshot",
+        snapshot: aiRev2,
+      });
+    });
+
+    await act(async () => {
+      deferredAnn.resolve(
+        jsonResponse(
+          {
+            ok: false,
+            error: { code: "conflict", message: "project epoch changed", retryable: false },
+            snapshot: manualRev1,
+          },
+          400,
+        ),
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("actor-state")).toHaveAttribute("data-writing", "false");
+    });
+    expect(screen.getByTestId("actor-state")).toHaveAttribute("data-mode", "ai");
+    expect(screen.getByTestId("actor-state")).toHaveAttribute("data-can-write", "false");
+    const blockedSend = screen.getByRole("button", { name: /Send to 2 recipient\(s\)/i });
+    expect(blockedSend).toBeDisabled();
+    expect(
+      screen.getByText(/Sending announcements requires connected Manual mode/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/project epoch changed/i)).toBeInTheDocument();
+    fireEvent.click(blockedSend);
+    expect(annMutates).toHaveLength(1);
+    unmount();
+
+    // Full App: delayed HTTP 200 success after WS AI mode update keeps workspace controls disabled,
+    // and binding switches / disconnects still reject stale responses from the prior connection.
+    const deferredApp = createDeferred<MockResponse>();
+    setupMockApi({
+      snapshot: manualRev1,
+      onMutate: () => deferredApp.promise,
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: /New task/i }));
+    fireEvent.change(await screen.findByPlaceholderText("Enter title"), {
+      target: { value: "App-level ordering check" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
+    });
+
+    // WS delivers AI mode (even at same revision 1) before the delayed Manual HTTP 200 resolves
+    const sameRevAi = makeSnapshot({
+      actor: { ...manualRev1.actor!, mode: "ai", revision: 1 },
+    });
+    await act(async () => {
+      MockWebSocket.instances[0]?.emit({
+        type: "connection_snapshot",
+        snapshot: sameRevAi,
+      });
+    });
+
+    await act(async () => {
+      deferredApp.resolve(
+        jsonResponse({
+          ok: true,
+          response: { data: { id: "task_order_app" }, warnings: [] },
+          proposal: { id: "ui_order_app_1", state: "accepted", result: { id: "task_order_app" } },
+          snapshot: manualRev1,
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByPlaceholderText("Enter title")).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: /New task/i })).toBeDisabled();
+
+    // Verify stale WS Manual rev 1 also cannot regress a newer AI rev 2 state
+    await act(async () => {
+      MockWebSocket.instances[0]?.emit({
+        type: "connection_snapshot",
+        snapshot: aiRev2,
+      });
+      MockWebSocket.instances[0]?.emit({
+        type: "connection_snapshot",
+        snapshot: manualRev1,
+      });
+    });
+    expect(screen.getByRole("button", { name: /New task/i })).toBeDisabled();
+  });
+
+  it("retains disconnect and binding-switch guards when a delayed HTTP 200 carries older connected Manual state", async () => {
+    const manualConnA = makeSnapshot();
+    const disconnectedSnap = makeSnapshot({ connected: false, actor: undefined });
+    const deferredDisconnect = createDeferred<MockResponse>();
+    setupMockApi({
+      snapshot: manualConnA,
+      onMutate: () => deferredDisconnect.promise,
+    });
+
+    const first = render(
+      <AppProvider>
+        <ActorStateProbe />
+        <EditorModal
+          request={{
+            id: "ed_guard_disconnect",
+            kind: "taskEdit",
+            target: "task_1",
+            initial: { title: "Disconnect guard" },
+          }}
+        />
+      </AppProvider>,
+    );
+
+    const publishA = await screen.findByRole("button", { name: /^Publish$/i });
+    await waitFor(() => expect(publishA).toBeEnabled());
+    fireEvent.click(publishA);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled(),
+    );
+
+    await act(async () => {
+      MockWebSocket.instances[0]?.emit({
+        type: "connection_snapshot",
+        snapshot: disconnectedSnap,
+      });
+    });
+
+    // Delayed HTTP 200 from before disconnect arrives with connected Manual rev 1
+    await act(async () => {
+      deferredDisconnect.resolve(
+        jsonResponse({
+          ok: true,
+          response: { data: { id: "task_1" }, warnings: [] },
+          proposal: { id: "ui_disc_guard_1", state: "accepted", result: { id: "task_1" } },
+          snapshot: manualConnA,
+        }),
+      );
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("actor-state")).toHaveAttribute("data-writing", "false"),
+    );
+    expect(screen.getByTestId("actor-state")).toHaveAttribute("data-connected", "false");
+    expect(screen.getByTestId("actor-state")).toHaveAttribute("data-can-write", "false");
+    expect(screen.getByRole("button", { name: /^Publish$/i })).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent(/connected Foundation session/i);
+    first.unmount();
+
+    // Binding switch mid-flight: delayed HTTP 200 from Connection A cannot overwrite Connection B
+    const aiConnB = makeSnapshot({
+      binding: {
+        instance_id: "inst_other_binding",
+        agent_id: "agent_22222222222222222222222222222222",
+        device_id: "dev_other_binding",
+        generation: 1,
+      },
+      actor: {
+        raw: {},
+        id: "agent_22222222222222222222222222222222",
+        name: "Atlas",
+        mode: "ai",
+        revision: 1,
+        founder: false,
+        active: true,
+      },
+    });
+    const deferredSwitch = createDeferred<MockResponse>();
+    setupMockApi({
+      snapshot: manualConnA,
+      onMutate: () => deferredSwitch.promise,
+    });
+
+    render(
+      <AppProvider>
+        <ActorStateProbe />
+        <EditorModal
+          request={{
+            id: "ed_guard_switch",
+            kind: "taskEdit",
+            target: "task_1",
+            initial: { title: "Switch guard" },
+          }}
+        />
+      </AppProvider>,
+    );
+
+    const publishB = await screen.findByRole("button", { name: /^Publish$/i });
+    await waitFor(() => expect(publishB).toBeEnabled());
+    fireEvent.click(publishB);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled(),
+    );
+
+    await act(async () => {
+      MockWebSocket.instances[0]?.emit({
+        type: "connection_snapshot",
+        snapshot: aiConnB,
+      });
+    });
+
+    await act(async () => {
+      deferredSwitch.resolve(
+        jsonResponse({
+          ok: true,
+          response: { data: { id: "task_1" }, warnings: [] },
+          proposal: { id: "ui_switch_guard_1", state: "accepted", result: { id: "task_1" } },
+          snapshot: manualConnA,
+        }),
+      );
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("actor-state")).toHaveAttribute("data-writing", "false"),
+    );
+    expect(screen.getByTestId("actor-state")).toHaveAttribute("data-connected", "true");
+    expect(screen.getByTestId("actor-state")).toHaveAttribute("data-mode", "ai");
+    expect(screen.getByTestId("actor-state")).toHaveAttribute("data-can-write", "false");
+    expect(screen.getByRole("button", { name: /^Publish$/i })).toBeDisabled();
+    expect(screen.getByRole("alert")).toHaveTextContent(/connected Manual mode/i);
   });
 });

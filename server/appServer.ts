@@ -525,6 +525,13 @@ export class FoundationLocalServer {
   }
 
   private applyActorSnapshot(nextActor: AgentSnapshot): boolean {
+    if (
+      this.actor &&
+      this.actor.id === nextActor.id &&
+      nextActor.revision < this.actor.revision
+    ) {
+      return false;
+    }
     const changed =
       !this.actor ||
       this.actor.id !== nextActor.id ||
@@ -612,7 +619,7 @@ export class FoundationLocalServer {
         };
       }
       this.applyActorSnapshot(nextActor);
-      return { ok: true, actor: nextActor, binding, cli, store, settings, epoch: epochAtStart };
+      return { ok: true, actor: this.actor ?? nextActor, binding, cli, store, settings, epoch: epochAtStart };
     } catch (err) {
       if (
         !this.isCurrentConnection(epochAtStart, cli) ||
@@ -888,7 +895,14 @@ export class FoundationLocalServer {
           try {
             const fresh = await cli.query({ kind: "status" });
             if (this.isCurrentConnection(targetEpoch, cli)) {
-              this.actor = parseAgentSnapshot(fresh.data);
+              const nextActor = parseAgentSnapshot(fresh.data);
+              if (
+                !this.actor ||
+                this.actor.id !== nextActor.id ||
+                nextActor.revision >= this.actor.revision
+              ) {
+                this.actor = nextActor;
+              }
             }
           } catch {
             // Keep previous actor snapshot if post-write refresh fails

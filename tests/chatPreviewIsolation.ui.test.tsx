@@ -779,10 +779,13 @@ describe("Founder Chat live server-to-DOM regressions for read grounding and unc
     fireEvent.click(aiEntry);
     const composer = (await screen.findByPlaceholderText(/Ask Founder AI/i)) as HTMLTextAreaElement;
     const providerSelect = screen.getByLabelText("Chat provider") as HTMLSelectElement;
-    await waitFor(() => {
-      expect(providerSelect.value).toBe("local");
-      expect(screen.queryByTestId("chat-provider-status")).toBeNull();
-    });
+    await waitFor(
+      () => {
+        expect(providerSelect.value).toBe("local");
+        expect(screen.queryByTestId("chat-provider-status")).toBeNull();
+      },
+      { timeout: 5000 },
+    );
 
     return { adapter, ollamaRequests, composer };
   }

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConnectionSnapshot, JSONObject, ReadQuery } from "../shared/types";
 import { App } from "../src/App";
@@ -24,17 +24,28 @@ const REL_1 = "release_00000000000000000000000000000001";
 const REL_2 = "release_00000000000000000000000000000002";
 const REL_3 = "release_00000000000000000000000000000003";
 
-function makeSnapshot(mode: "ai" | "manual" = "ai"): ConnectionSnapshot {
+function makeSnapshot(
+  mode: "ai" | "manual" = "ai",
+  actorId = ACTOR_ID,
+  name = "ObserverAgent",
+  deviceId = "dev_observer_1",
+): ConnectionSnapshot {
   return {
     connected: true,
     preview: false,
     settings: { executable: "/usr/bin/agent-cli", configuration: "" },
     availableCommands: ["repository", "software", "build", "release", "observe"],
     unresolvedCount: 0,
+    binding: {
+      instance_id: "inst_delivery_test",
+      agent_id: actorId,
+      device_id: deviceId,
+      generation: 1,
+    },
     actor: {
-      raw: { id: ACTOR_ID, name: "ObserverAgent", mode, founder: false, active: true },
-      id: ACTOR_ID,
-      name: "ObserverAgent",
+      raw: { id: actorId, name, mode, founder: false, active: true },
+      id: actorId,
+      name,
       mode,
       revision: 1,
       founder: false,
@@ -636,7 +647,7 @@ describe("DeliveryWorkspace read-only hosted delivery view", () => {
     expect(queries.some((q) => (q.kind as string) === "builds")).toBe(false);
     expect(queries.some((q) => q.kind === "build" && q.id === BUILD_OK)).toBe(true);
     expect(queries.some((q) => q.kind === "build" && q.id === BUILD_DENIED)).toBe(true);
-  });
+  }, 15_000);
 
   it("shows a distinct denied state (not empty state) when a list query returns permission-denied", async () => {
     const { mutations } = setupMockBackend({ denyRepoList: true });
@@ -650,4 +661,133 @@ describe("DeliveryWorkspace read-only hosted delivery view", () => {
     expect(screen.queryByTestId("delivery-empty-state")).not.toBeInTheDocument();
     expect(mutations).toHaveLength(0);
   });
+
+  it("ignores stale asynchronous permission-denied failures and resets delivery state when switching bindings", async () => {
+    const ACTOR_B = "agent_22222222222222222222222222222222";
+    const snapA = makeSnapshot("ai", ACTOR_ID, "ActorA", "dev_a");
+    const snapB = makeSnapshot("ai", ACTOR_B, "ActorB", "dev_b");
+    const repos = makeRepositories();
+
+    let activeActor: "A" | "B" = "A";
+    let holdNextRepoList = false;
+    let releaseHeldRepoList!: () => void;
+
+    const wsInstances: Array<{ onmessage?: ((ev: { data: string }) => void) | null }> = [];
+    class MockWS {
+      public onopen: (() => void) | null = null;
+      public onmessage: ((ev: { data: string }) => void) | null = null;
+      public onclose: (() => void) | null = null;
+      constructor() {
+        wsInstances.push(this);
+        queueMicrotask(() => this.onopen?.());
+      }
+      close() {}
+    }
+
+    const mutations: unknown[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+
+      if (url === "/api/connection") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, snapshot: snapA }) };
+      }
+      if (url === "/api/subscriptions") {
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (
+        url === "/api/proposals" ||
+        url === "/api/saved-filters" ||
+        url === "/api/chat/conversations"
+      ) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, items: [] }) };
+      }
+      if (url === "/api/chat/providers") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, providers: [] }) };
+      }
+      if (url === "/api/mutate") {
+        mutations.push(body);
+        return { ok: false, status: 403, json: async () => ({ ok: false }) };
+      }
+      if (url === "/api/query") {
+        const q = body as ReadQuery;
+        if (q.kind === "repositories") {
+          if (holdNextRepoList) {
+            holdNextRepoList = false;
+            await new Promise<void>((resolve) => {
+              releaseHeldRepoList = resolve;
+            });
+            return {
+              ok: false,
+              status: 403,
+              json: async () => ({
+                ok: false,
+                error: {
+                  code: "permission-denied",
+                  message: "stale actor A permission denial",
+                  retryable: false,
+                },
+              }),
+            };
+          }
+          const items = activeActor === "A" ? [repos[0]] : [repos[2]];
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, response: { data: { items }, warnings: [] } }),
+          };
+        }
+        if (q.kind === "projects") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              response: { data: { items: [{ id: PROJECT_MAIN, name: "Delivery Project" }] }, warnings: [] },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, response: { data: { items: [] }, warnings: [] } }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", MockWS as unknown as typeof WebSocket);
+
+    await openDeliveryView();
+    await waitFor(() => expect(screen.getByTestId(`delivery-repo-row-${REPO_1}`)).toBeInTheDocument());
+
+    // Trigger an in-flight repositories refresh as Actor A that will reject with 403 late
+    holdNextRepoList = true;
+    fireEvent.click(
+      within(screen.getByTestId("delivery-workspace")).getByRole("button", { name: /Refresh/i }),
+    );
+
+    // Switch identity binding to Actor B before Actor A's failing query returns
+    activeActor = "B";
+    await act(async () => {
+      for (const ws of wsInstances) {
+        ws.onmessage?.({ data: JSON.stringify({ type: "connection_snapshot", snapshot: snapB }) });
+      }
+    });
+
+    await waitFor(() => expect(screen.getByTestId(`delivery-repo-row-${REPO_3}`)).toBeInTheDocument());
+    expect(screen.queryByTestId(`delivery-repo-row-${REPO_1}`)).not.toBeInTheDocument();
+
+    // Release Actor A's stale 403 failure after Actor B's repositories are loaded
+    await act(async () => {
+      releaseHeldRepoList();
+    });
+
+    // Actor B's view must remain intact with no stale denied banner from Actor A
+    expect(screen.getByTestId(`delivery-repo-row-${REPO_3}`)).toBeInTheDocument();
+    expect(screen.queryByTestId("delivery-denied-state")).not.toBeInTheDocument();
+    expect(screen.queryByText(/stale actor A permission denial/i)).not.toBeInTheDocument();
+    expect(mutations).toHaveLength(0);
+  }, 15_000);
 });

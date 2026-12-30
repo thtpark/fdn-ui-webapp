@@ -86,6 +86,42 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(conflict.data.error.code).toBe("conflict");
   });
 
+  it("resolves publicationVersion, project_adhoc, and scoped notes in preview mode", async () => {
+    const pubVer = await post<{
+      ok: boolean;
+      response: { data: { id: string; publication_id: string; publication: { title: string } } };
+    }>("/api/query", { kind: "publicationVersion", id: PREVIEW_IDS.pubVer1 });
+    expect(pubVer.status).toBe(200);
+    expect(pubVer.data.ok).toBe(true);
+    expect(pubVer.data.response.data.id).toBe(PREVIEW_IDS.pubVer1);
+    expect(pubVer.data.response.data.publication_id).toBe(PREVIEW_IDS.pub1);
+    expect(pubVer.data.response.data.publication.title).toBe("Fieldwork Onboarding Diary");
+
+    const missingPubVer = await post<{ ok: boolean; error: { code: string } }>("/api/query", {
+      kind: "publicationVersion",
+      id: "publication_version_ffffffffffffffffffffffffffffffff",
+    });
+    expect(missingPubVer.data.ok).toBe(false);
+    expect(missingPubVer.data.error.code).toBe("not-found");
+
+    const adhoc = await post<{ ok: boolean; response: { data: { id: string; name: string } } }>(
+      "/api/query",
+      { kind: "project", id: PREVIEW_IDS.adhocProject },
+    );
+    expect(adhoc.status).toBe(200);
+    expect(adhoc.data.response.data.id).toBe("project_adhoc");
+    expect(adhoc.data.response.data.name).toBe("Adhoc");
+
+    const adhocNote = await post<{
+      ok: boolean;
+      response: { data: { id: string; scope: string; target_id: string } };
+    }>("/api/query", { kind: "note", scope: "project", id: PREVIEW_IDS.adhocProject });
+    expect(adhocNote.status).toBe(200);
+    expect(adhocNote.data.response.data.id).toBe("note_project_adhoc");
+    expect(adhocNote.data.response.data.scope).toBe("project");
+    expect(adhocNote.data.response.data.target_id).toBe("project_adhoc");
+  });
+
   it("persists parent_id for preview discussion replies and leaves worklogs unlinked", async () => {
     const disc = await post<{
       ok: boolean;
@@ -115,6 +151,69 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(created.status).toBe(200);
     expect(created.data.response.data.parent_id).toBe(parentId);
     expect(created.data.response.data.reply_to_id).toBeUndefined();
+
+    // Ordinary comment remains parentless
+    const topLevel = await post<{
+      ok: boolean;
+      response: { data: Record<string, unknown> };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "commentAdd",
+        target: PREVIEW_IDS.taskOnboarding,
+        body: { body: "Preview top-level comment", attachment_ids: [] },
+      },
+      operationId: "ui_test_preview_top_level_01",
+    });
+    expect(topLevel.status).toBe(200);
+    expect(topLevel.data.response.data.parent_id).toBeNull();
+
+    // Worklogs and runs cannot be reply parents, and worklogs cannot submit a parent ID
+    const worklogEntry = items.find((e) => e.kind === "worklog");
+    expect(worklogEntry).toBeDefined();
+    const replyToWorklog = await post<{ ok: boolean; error: { code: string; message: string } }>(
+      "/api/mutate",
+      {
+        mutation: {
+          kind: "commentAdd",
+          target: PREVIEW_IDS.taskOnboarding,
+          body: { body: "Invalid worklog reply", attachment_ids: [], parent_id: String(worklogEntry!.id) },
+        },
+        operationId: "ui_test_preview_reply_worklog_01",
+      },
+    );
+    expect(replyToWorklog.status).toBe(400);
+    expect(replyToWorklog.data.ok).toBe(false);
+    expect(replyToWorklog.data.error.code).toBe("invalid");
+
+    const replyToRun = await post<{ ok: boolean; error: { code: string; message: string } }>(
+      "/api/mutate",
+      {
+        mutation: {
+          kind: "commentAdd",
+          target: PREVIEW_IDS.taskOnboarding,
+          body: { body: "Invalid run reply", attachment_ids: [], parent_id: PREVIEW_IDS.run1 },
+        },
+        operationId: "ui_test_preview_reply_run_01",
+      },
+    );
+    expect(replyToRun.status).toBe(400);
+    expect(replyToRun.data.ok).toBe(false);
+    expect(replyToRun.data.error.code).toBe("invalid");
+
+    const worklogWithParent = await post<{ ok: boolean; error: { code: string; message: string } }>(
+      "/api/mutate",
+      {
+        mutation: {
+          kind: "worklog",
+          target: PREVIEW_IDS.taskOnboarding,
+          body: { body: "Worklog with invalid parent", parent_id: parentId },
+        },
+        operationId: "ui_test_preview_worklog_parent_01",
+      },
+    );
+    expect(worklogWithParent.status).toBe(400);
+    expect(worklogWithParent.data.ok).toBe(false);
+    expect(worklogWithParent.data.error.code).toBe("invalid");
   });
 
   it("serves read-only hosted delivery queries with pagination and rejects unsupported plural builds with 400 invalid", async () => {

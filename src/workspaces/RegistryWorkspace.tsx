@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   CreditCard,
   FolderOpen,
@@ -14,7 +14,7 @@ import {
 import type { JSONObject } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
 import { useApp } from "../state/AppContext";
-import { EntityTimestamp, JSONInspector, StateBadge } from "../components/Common";
+import { EntityTimestamp, ErrorNotice, JSONInspector, StateBadge } from "../components/Common";
 import { EnvironmentSection } from "../components/EnvironmentSection";
 
 export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ kind }) => {
@@ -26,6 +26,8 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
     setSelectedAgentId,
     selectedProjectId,
     setSelectedProjectId,
+    getResource,
+    loadResource,
     isFounder,
     manualAvailable,
     openEditor,
@@ -50,6 +52,8 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
 
   const selectedId = kind === "agents" ? selectedAgentId : selectedProjectId;
   const setSelectedId = kind === "agents" ? setSelectedAgentId : setSelectedProjectId;
+  const singleKind = kind === "agents" ? "agent" : "project";
+  const refreshedMissingRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!selectedId && filtered.length > 0) {
@@ -57,10 +61,36 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
     }
   }, [selectedId, filtered, setSelectedId]);
 
-  const selected = useMemo(
-    () => list.find((x) => asString(x.id) === selectedId),
-    [list, selectedId],
-  );
+  useEffect(() => {
+    if (selectedId) {
+      void loadResource({ kind: singleKind, id: selectedId });
+    }
+  }, [selectedId, singleKind, loadResource]);
+
+  const listState = getResource({ kind });
+  const singleState = selectedId ? getResource({ kind: singleKind, id: selectedId }) : undefined;
+
+  const selected = useMemo(() => {
+    if (!selectedId) return undefined;
+    const fromList = list.find((x) => asString(x.id) === selectedId);
+    const fromSingle = asObject(singleState?.value);
+    if (fromSingle && fromList) {
+      return (singleState?.loadedAt ?? 0) >= (listState.loadedAt ?? 0) ? fromSingle : fromList;
+    }
+    return fromSingle ?? fromList;
+  }, [list, selectedId, singleState?.value, singleState?.loadedAt, listState.loadedAt]);
+
+  useEffect(() => {
+    if (
+      selectedId &&
+      asObject(singleState?.value) &&
+      !list.some((x) => asString(x.id) === selectedId) &&
+      refreshedMissingRef.current !== `${kind}:${selectedId}`
+    ) {
+      refreshedMissingRef.current = `${kind}:${selectedId}`;
+      void loadResource({ kind });
+    }
+  }, [kind, list, selectedId, singleState?.value, loadResource]);
 
   return (
     <div className="split-pane">
@@ -153,7 +183,22 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
 
       <div className="split-detail">
         {!selected ? (
-          <div className="scroll-page muted">Select an item to view details.</div>
+          <div className="scroll-page">
+            <div className="page-container">
+              {selectedId && singleState?.failure ? (
+                <div className="card">
+                  <div className="page-subtitle mono" style={{ marginBottom: 8 }}>
+                    {selectedId}
+                  </div>
+                  <ErrorNotice message={singleState.failure} />
+                </div>
+              ) : selectedId && singleState?.loading ? (
+                <span className="muted">Loading...</span>
+              ) : (
+                <span className="muted">Select an item to view details.</span>
+              )}
+            </div>
+          </div>
         ) : kind === "agents" ? (
           <AgentDetail agent={selected} />
         ) : (

@@ -16,6 +16,7 @@ import {
 import type { JSONObject, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import {
+  getReplyableCommentId,
   indexDiscussionEntriesById,
   resolveDiscussionParent,
   type DiscussionParentContext,
@@ -203,7 +204,12 @@ export const TaskWorkspace: React.FC = () => {
   const combinedActivity = useMemo(() => {
     const items: Array<{ kind: "comment" | "worklog" | "run"; ts: number; data: JSONObject }> = [];
     for (const d of discussionItems) {
-      const k = asString(d.kind) === "worklog" ? "worklog" : "comment";
+      const rawKind = asString(d.kind)?.trim();
+      const rawId = asString(d.id)?.trim();
+      const k =
+        rawKind === "worklog" || (rawId !== undefined && rawId.startsWith("worklog_"))
+          ? "worklog"
+          : "comment";
       if (activityFilter === "all" || activityFilter === k) {
         items.push({ kind: k, ts: asNumber(d.created_at) ?? 0, data: d });
       }
@@ -569,7 +575,11 @@ export const TaskWorkspace: React.FC = () => {
                     const id = asString(item.data.id) ?? String(item.ts);
                     if (item.kind === "run") {
                       return (
-                        <div key={id} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-elevated)" }}>
+                        <div
+                          key={id}
+                          data-run-id={id}
+                          style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-elevated)" }}
+                        >
                           <div className="row-between">
                             <div className="row">
                               <StateBadge text={`Run · ${asString(item.data.state) ?? "completed"}`} />
@@ -583,6 +593,9 @@ export const TaskWorkspace: React.FC = () => {
                     }
                     const authorId = asString(item.data.author_id) ?? "";
                     const isMine = authorId === snapshot.actor?.id;
+                    const replyTargetId =
+                      item.kind === "comment" ? getReplyableCommentId(item.data) : undefined;
+                    const canEditComment = isMine && item.kind === "comment";
                     const parentContext = resolveDiscussionParent(
                       item.data,
                       loadedDiscussionById,
@@ -593,6 +606,7 @@ export const TaskWorkspace: React.FC = () => {
                       <div
                         key={id}
                         data-entry-id={id}
+                        data-entry-kind={item.kind}
                         data-highlighted={isHighlighted ? "true" : undefined}
                         ref={(el) => {
                           if (el) entryRefs.current.set(id, el);
@@ -614,40 +628,45 @@ export const TaskWorkspace: React.FC = () => {
                             <EntityTimestamp seconds={item.ts} />
                             {asNumber(item.data.edited_at) && <span className="small muted">(edited)</span>}
                           </div>
-                          <div className="row">
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              disabled={!manualAvailable}
-                              onClick={() =>
-                                openEditor({
-                                  kind: "commentAdd",
-                                  target: tid,
-                                  initial: { reply_to_id: id },
-                                  contextTitle: "Reply",
-                                })
-                              }
-                            >
-                              Reply
-                            </button>
-                            {isMine && item.kind === "comment" && (
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-ghost"
-                                disabled={!manualAvailable}
-                                onClick={() =>
-                                  openEditor({
-                                    kind: "commentEdit",
-                                    target: id,
-                                    revision: asNumber(item.data.revision) ?? 1,
-                                    initial: { body: asString(item.data.body) ?? "", task_id: tid },
-                                  })
-                                }
-                              >
-                                Edit
-                              </button>
-                            )}
-                          </div>
+                          {(replyTargetId || canEditComment) && (
+                            <div className="row">
+                              {replyTargetId && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  disabled={!manualAvailable}
+                                  onClick={() =>
+                                    openEditor({
+                                      kind: "commentAdd",
+                                      target: tid,
+                                      draftKey: `commentReply:${tid}:${replyTargetId}`,
+                                      initial: { parent_id: replyTargetId, parent_kind: "comment" },
+                                      contextTitle: "Reply",
+                                    })
+                                  }
+                                >
+                                  Reply
+                                </button>
+                              )}
+                              {canEditComment && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  disabled={!manualAvailable}
+                                  onClick={() =>
+                                    openEditor({
+                                      kind: "commentEdit",
+                                      target: id,
+                                      revision: asNumber(item.data.revision) ?? 1,
+                                      initial: { body: asString(item.data.body) ?? "", task_id: tid },
+                                    })
+                                  }
+                                >
+                                  Edit
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                         {parentContext && (
                           <div

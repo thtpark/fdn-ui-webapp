@@ -20,7 +20,7 @@ import {
 import type { JSONObject } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import { useApp } from "../state/AppContext";
-import { formatRelative, StateBadge } from "../components/Common";
+import { ErrorNotice, formatRelative, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
 import { ChatWorkspace } from "./ChatWorkspace";
 
@@ -37,6 +37,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     setRoomFilter,
     selectedRoomId,
     setSelectedRoomId,
+    roomNavigationSeq,
     getResource,
     loadResource,
     executeMutation,
@@ -69,6 +70,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
 
   const endRef = useRef<HTMLDivElement | null>(null);
   const lastAckedReadRef = useRef<Map<string, string>>(new Map());
+  const prevRoomNavSeqRef = useRef(roomNavigationSeq);
   const [tabVisible, setTabVisible] = useState(
     () => typeof document === "undefined" || document.visibilityState === "visible",
   );
@@ -86,6 +88,13 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   useEffect(() => {
     setShowingAssistant(initialAssistant);
   }, [initialAssistant]);
+
+  useEffect(() => {
+    if (roomNavigationSeq !== prevRoomNavSeqRef.current) {
+      prevRoomNavSeqRef.current = roomNavigationSeq;
+      setShowingAssistant(false);
+    }
+  }, [roomNavigationSeq]);
 
   useEffect(() => {
     void loadResource({ kind: "rooms" });
@@ -780,8 +789,23 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
           </div>
         </div>
       ) : (
-        <div className="scroll-page" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
-          <span className="muted">Select a room or start a new conversation.</span>
+        <div className="split-detail">
+          <div className="scroll-page">
+            <div className="page-container">
+              {selectedRoomId && singleRoomState?.failure ? (
+                <div className="card">
+                  <div className="page-subtitle mono" style={{ marginBottom: 8 }}>
+                    {selectedRoomId}
+                  </div>
+                  <ErrorNotice message={singleRoomState.failure} />
+                </div>
+              ) : selectedRoomId && singleRoomState?.loading ? (
+                <span className="muted">Loading...</span>
+              ) : (
+                <span className="muted">Select a room or start a new conversation.</span>
+              )}
+            </div>
+          </div>
         </div>
       )}
 

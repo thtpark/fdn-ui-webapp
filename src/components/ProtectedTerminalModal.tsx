@@ -4,6 +4,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import type { ProtectedTerminalRequest } from "@shared/types";
+import { formatErrorMessage } from "@shared/types";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 
@@ -78,7 +79,7 @@ export const ProtectedTerminalModal: React.FC<{ request: ProtectedTerminalReques
           }
         });
       } catch (err) {
-        term?.writeln(`Error opening protected session: ${err instanceof Error ? err.message : String(err)}`);
+        term?.writeln(`Error opening protected session: ${formatErrorMessage(err, "Failed to open protected session.")}`);
       }
     })();
 

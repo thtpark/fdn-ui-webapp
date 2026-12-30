@@ -56,6 +56,39 @@ export interface CLIFailure {
   retryable: boolean;
 }
 
+export function formatErrorMessage(err: unknown, fallback = "Action failed."): string {
+  if (typeof err === "string") {
+    const trimmed = err.trim();
+    return trimmed && trimmed !== "[object Object]" ? trimmed : fallback;
+  }
+  if (err && typeof err === "object") {
+    const obj = err as Record<string, unknown>;
+    const directCandidates = [obj.message, obj.detail, obj.reason];
+    for (const candidate of directCandidates) {
+      if (typeof candidate === "string") {
+        const trimmed = candidate.trim();
+        if (trimmed && trimmed !== "[object Object]") {
+          return trimmed;
+        }
+      }
+    }
+    if (obj.error !== undefined && obj.error !== err) {
+      const nested = formatErrorMessage(obj.error, "");
+      if (nested) return nested;
+    }
+    if (err instanceof Error) {
+      const trimmed = err.message.trim();
+      if (trimmed && trimmed !== "[object Object]") {
+        return trimmed;
+      }
+    }
+    if (typeof obj.code === "string" && obj.code.trim()) {
+      return `Request failed (${obj.code.trim()}).`;
+    }
+  }
+  return fallback;
+}
+
 export function isOutcomeUnknown(failure: CLIFailure): boolean {
   return !["invalid", "not-found", "permission-denied", "conflict", "prerequisite"].includes(
     failure.code,
@@ -322,6 +355,7 @@ export interface ChatProviderOption {
   path?: string;
   authenticated: boolean;
   ready: boolean;
+  chatSupported?: boolean;
   statusText: string;
   models: string[];
   error?: string;
@@ -382,7 +416,7 @@ export interface ChatTurn {
   model: string;
   createdAt: number;
   completedAt?: number;
-  state: "running" | "completed" | "failed" | "cancelled";
+  state: "running" | "completed" | "uncertain" | "failed" | "cancelled";
   actions: ChatActionRecord[];
   reply: string;
   error?: string;

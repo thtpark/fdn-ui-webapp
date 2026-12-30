@@ -655,15 +655,19 @@ describe("TaskWorkspace threaded reply parent links", () => {
     expect(within(runCard).queryByRole("button", { name: "Reply" })).toBeNull();
 
     // Check Worklogs and Runs filters also expose zero Reply buttons
-    fireEvent.click(screen.getByRole("button", { name: "Worklogs" }));
-    expect(screen.getByText("Delegate milestone worklog must stay readable without Reply")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+    const timelineCard = screen.getByText("Activity timeline").closest(".card") as HTMLElement;
+    expect(timelineCard).not.toBeNull();
+    const timeline = within(timelineCard);
 
-    fireEvent.click(screen.getByRole("button", { name: "Runs" }));
-    expect(screen.getByText("Executed mixed timeline run check")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+    fireEvent.click(timeline.getByRole("button", { name: "Worklogs" }));
+    expect(timeline.getByText("Delegate milestone worklog must stay readable without Reply")).toBeInTheDocument();
+    expect(timeline.queryByRole("button", { name: "Reply" })).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    fireEvent.click(timeline.getByRole("button", { name: "Runs" }));
+    expect(timeline.getByText("Executed mixed timeline run check")).toBeInTheDocument();
+    expect(timeline.queryByRole("button", { name: "Reply" })).toBeNull();
+
+    fireEvent.click(timeline.getByRole("button", { name: "All" }));
 
     // Comment offers Reply in connected Manual mode and rapid double-click submits once with exact comment ID
     const commentCard = firstRender.container.querySelector(
@@ -673,10 +677,11 @@ describe("TaskWorkspace threaded reply parent links", () => {
     expect(replyBtn).not.toBeDisabled();
     fireEvent.click(replyBtn);
 
-    const replyTextarea = await screen.findByPlaceholderText("Write Markdown content...");
+    const replyModal = within(firstRender.container.querySelector(".modal-panel") as HTMLElement);
+    const replyTextarea = await replyModal.findByPlaceholderText("Write Markdown content...");
     expect(firstRender.container.querySelector(`[data-reply-parent-id="${PARENT_A_ID}"]`)).not.toBeNull();
     fireEvent.change(replyTextarea, { target: { value: "Single-submit reply to delegate comment" } });
-    const publishReplyBtn = screen.getByRole("button", { name: "Publish" });
+    const publishReplyBtn = replyModal.getByRole("button", { name: "Publish" });
     fireEvent.click(publishReplyBtn);
     fireEvent.click(publishReplyBtn);
 
@@ -695,11 +700,12 @@ describe("TaskWorkspace threaded reply parent links", () => {
     expect(mutations[0].mutation.body).not.toHaveProperty("reply_to_id");
 
     // Ordinary top-level comment after replying must remain strictly parentless
-    fireEvent.click(screen.getByRole("button", { name: /Add comment/i }));
-    const topTextarea = await screen.findByPlaceholderText("Write Markdown content...");
+    fireEvent.click(timeline.getByRole("button", { name: /Add comment/i }));
+    const topModal = within(firstRender.container.querySelector(".modal-panel") as HTMLElement);
+    const topTextarea = await topModal.findByPlaceholderText("Write Markdown content...");
     expect(firstRender.container.querySelector("[data-reply-parent-id]")).toBeNull();
     fireEvent.change(topTextarea, { target: { value: "Ordinary top-level comment" } });
-    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    fireEvent.click(topModal.getByRole("button", { name: "Publish" }));
 
     await waitFor(() => {
       expect(mutations.length).toBe(2);
@@ -715,10 +721,11 @@ describe("TaskWorkspace threaded reply parent links", () => {
     expect(mutations[1].mutation.body).not.toHaveProperty("parent_id");
 
     // Adding a worklog also submits without parent_id
-    fireEvent.click(screen.getByRole("button", { name: /Add worklog/i }));
-    const worklogTextarea = await screen.findByPlaceholderText("Write Markdown content...");
+    fireEvent.click(timeline.getByRole("button", { name: /Add worklog/i }));
+    const worklogModal = within(firstRender.container.querySelector(".modal-panel") as HTMLElement);
+    const worklogTextarea = await worklogModal.findByPlaceholderText("Write Markdown content...");
     fireEvent.change(worklogTextarea, { target: { value: "New worklog entry" } });
-    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    fireEvent.click(worklogModal.getByRole("button", { name: "Publish" }));
 
     await waitFor(() => {
       expect(mutations.length).toBe(3);

@@ -15,19 +15,26 @@ import type {
 import type { SavedTaskFilter } from "@shared/navigation";
 
 export class ApiError extends Error {
-  public readonly code: string;
   public readonly status: number;
+  public readonly code: string;
   public readonly retryable: boolean;
+  public readonly snapshot?: ConnectionSnapshot;
 
   constructor(
     message: string,
-    opts: { code?: string; status?: number; retryable?: boolean } = {},
+    opts: {
+      status?: number;
+      code?: string;
+      retryable?: boolean;
+      snapshot?: ConnectionSnapshot;
+    } = {},
   ) {
     super(message);
     this.name = "ApiError";
-    this.code = opts.code ?? "internal";
     this.status = opts.status ?? 500;
+    this.code = opts.code ?? "internal";
     this.retryable = opts.retryable ?? false;
+    this.snapshot = opts.snapshot;
   }
 }
 
@@ -39,26 +46,49 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const data = (await res.json()) as T & {
-    ok?: boolean;
-    error?: { code?: string; message?: string; retryable?: boolean };
-  };
+  const fallbackCode =
+    res.status === 403
+      ? "permission-denied"
+      : res.status === 404
+        ? "not-found"
+        : res.status === 409
+          ? "conflict"
+          : res.status === 400
+            ? "invalid"
+            : "internal";
+  let data:
+    | (T & {
+        ok?: boolean;
+        error?: { code?: string; message?: string; retryable?: boolean };
+        snapshot?: ConnectionSnapshot;
+      })
+    | null = null;
+  try {
+    data = (await res.json()) as T & {
+      ok?: boolean;
+      error?: { code?: string; message?: string; retryable?: boolean };
+      snapshot?: ConnectionSnapshot;
+    };
+  } catch {
+    if (!res.ok) {
+      throw new ApiError(`HTTP ${res.status}`, {
+        status: res.status,
+        code: fallbackCode,
+        retryable: res.status >= 500,
+      });
+    }
+    throw new ApiError("Invalid JSON response from local server.", {
+      status: res.status,
+      retryable: false,
+    });
+  }
   if (!res.ok) {
     const msg = data?.error?.message ?? `HTTP ${res.status}`;
-    const fallbackCode =
-      res.status === 403
-        ? "permission-denied"
-        : res.status === 404
-          ? "not-found"
-          : res.status === 409
-            ? "conflict"
-            : res.status === 400
-              ? "invalid"
-              : "internal";
     throw new ApiError(msg, {
-      code: data?.error?.code ?? fallbackCode,
       status: res.status,
-      retryable: data?.error?.retryable ?? false,
+      code: data?.error?.code ?? fallbackCode,
+      retryable: data?.error?.retryable ?? res.status >= 500,
+      snapshot: data?.snapshot,
     });
   }
   return data;

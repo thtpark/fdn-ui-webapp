@@ -98,7 +98,7 @@ const NotesView: React.FC = () => {
     getResource,
     loadResource,
     openEditor,
-    manualAvailable,
+    canWrite,
     isFounder,
     navigate,
     resolveEntityLabel,
@@ -135,9 +135,16 @@ const NotesView: React.FC = () => {
     (scope === "company" ? "note_company" : targetId ? `note_${targetId}` : "");
   const history = extractItems(getResource(histQuery).value);
   const canEdit =
-    manualAvailable &&
+    canWrite &&
+    !noteState.loading &&
+    noteState.loadedAt !== undefined &&
     !noteState.failure &&
     (scope === "company" ? isFounder : Boolean(targetId));
+  const noteDraftKey = scope === "company" ? "noteEdit:company" : `noteEdit:${scope}:${targetId}`;
+  const noteContextTitle =
+    scope === "company"
+      ? "Company Note"
+      : `${scope.charAt(0).toUpperCase() + scope.slice(1)}: ${resolveEntityLabel(targetId)}`;
 
   return (
     <div className="scroll-page">
@@ -160,11 +167,13 @@ const NotesView: React.FC = () => {
               onClick={() =>
                 openEditor({
                   kind: "noteEdit",
-                  target: targetId,
+                  target: scope === "company" ? undefined : targetId,
                   revision: asNumber(noteObj?.revision) ?? 0,
+                  draftKey: noteDraftKey,
+                  contextTitle: noteContextTitle,
                   initial: {
                     scope,
-                    target_id: targetId,
+                    target_id: scope === "company" ? "" : targetId,
                     content: asString(noteObj?.content) ?? "",
                   },
                 })
@@ -257,8 +266,16 @@ const NotesView: React.FC = () => {
 };
 
 const PublicationsView: React.FC = () => {
-  const { getResource, loadResource, openEditor, manualAvailable, resolveEntityLabel, snapshot } =
-    useApp();
+  const {
+    getResource,
+    loadResource,
+    openEditor,
+    manualAvailable,
+    canWrite,
+    writing,
+    resolveEntityLabel,
+    snapshot,
+  } = useApp();
   const [kindFilter, setKindFilter] = useState<"" | "diary" | "skill" | "idea">("");
   const [includeArchived, setIncludeArchived] = useState(false);
 
@@ -287,7 +304,7 @@ const PublicationsView: React.FC = () => {
           <button
             type="button"
             className="btn btn-primary btn-sm"
-            disabled={!manualAvailable}
+            disabled={!canWrite}
             onClick={() => openEditor({ kind: "publicationCreate" })}
           >
             <Plus size={14} /> New publication
@@ -344,6 +361,7 @@ const PublicationsView: React.FC = () => {
                   <button
                     type="button"
                     className="btn btn-sm"
+                    disabled={writing}
                     onClick={() =>
                       openEditor({
                         kind: "publicationEdit",
@@ -377,7 +395,7 @@ const PublicationsView: React.FC = () => {
 };
 
 const PrivateKnowledgeView: React.FC = () => {
-  const { getResource, loadResource, openEditor } = useApp();
+  const { getResource, loadResource, openEditor, writing } = useApp();
   const [includeArchived, setIncludeArchived] = useState(false);
   const [selectedId, setSelectedId] = useState<string | undefined>();
 
@@ -397,6 +415,7 @@ const PrivateKnowledgeView: React.FC = () => {
             <button
               type="button"
               className="btn btn-primary btn-sm"
+              disabled={writing}
               onClick={() => openEditor({ kind: "knowledgeEdit" })}
             >
               <Plus size={13} /> New
@@ -446,6 +465,7 @@ const PrivateKnowledgeView: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-sm"
+                  disabled={writing}
                   onClick={() =>
                     openEditor({
                       kind: "knowledgeEdit",

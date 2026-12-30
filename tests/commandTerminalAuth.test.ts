@@ -1406,7 +1406,12 @@ describe("Unified actor authorization for web commands and protected terminal la
         kind: "cliCommand",
         body: {
           arguments: ["note", "set"],
-          input: { scope: "project", project_id: PROJECT_ID, content: "Delegate project note" },
+          input: {
+            scope: "project",
+            project_id: PROJECT_ID,
+            content: "Delegate project note",
+            reason: "Update project note",
+          },
         },
       },
     });

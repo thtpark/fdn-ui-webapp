@@ -5,10 +5,12 @@ import path from "node:path";
 import type {
   ChatConversation,
   ConnectionSettings,
+  DiagnosticsSnapshotRecord,
   IdentityBinding,
   JSONValue,
   ProposalRecord,
 } from "../shared/types.js";
+import { identityBindingsEqual, isValidIdentityBinding } from "../shared/types.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { isValidExecutablePath, pickBestInstalledCLI } from "./cliDiscovery.js";
 
@@ -221,21 +223,32 @@ export class PrivateStore {
     agentId: string,
     snapshot: JSONValue,
   ): void {
-    const key = stableHash({ scope: this.bindingScope(binding), agentId });
-    this.writeAtomicJson(path.join(this.root, "diagnostics", `diag_${key}.json`), {
-      agent_id: agentId,
-      saved_at: Math.floor(Date.now() / 1000),
-      binding,
-      snapshot,
+    const normalizedAgentId = typeof agentId === "string" ? agentId.trim() : "";
+    if (!isValidIdentityBinding(binding) || !normalizedAgentId) {
+      return;
+    }
+    const normalizedBinding: IdentityBinding = {
+      instance_id: binding.instance_id,
+      agent_id: binding.agent_id,
+      device_id: binding.device_id,
+      generation: binding.generation,
+    };
+    const key = stableHash({
+      scope: this.bindingScope(normalizedBinding),
+      agentId: normalizedAgentId,
     });
+    this.writeAtomicJson(path.join(this.root, "diagnostics", `diag_${key}.json`), {
+      agent_id: normalizedAgentId,
+      saved_at: Math.floor(Date.now() / 1000),
+      binding: normalizedBinding,
+      snapshot,
+    } satisfies DiagnosticsSnapshotRecord);
   }
 
-  public listDiagnosticsSnapshots(): Array<{
-    agent_id: string;
-    saved_at: number;
-    binding: IdentityBinding;
-    snapshot: JSONValue;
-  }> {
+  public listDiagnosticsSnapshots(binding?: IdentityBinding): DiagnosticsSnapshotRecord[] {
+    if (!isValidIdentityBinding(binding)) {
+      return [];
+    }
     const dir = path.join(this.root, "diagnostics");
     let files: string[] = [];
     try {
@@ -243,22 +256,36 @@ export class PrivateStore {
     } catch {
       return [];
     }
-    const items: Array<{
-      agent_id: string;
-      saved_at: number;
-      binding: IdentityBinding;
-      snapshot: JSONValue;
-    }> = [];
+    const items: DiagnosticsSnapshotRecord[] = [];
     for (const f of files) {
-      const rec = this.readJson<{
-        agent_id: string;
-        saved_at: number;
-        binding: IdentityBinding;
-        snapshot: JSONValue;
-      }>(path.join(dir, f));
-      if (rec) items.push(rec);
+      const rec = this.readJson<Partial<DiagnosticsSnapshotRecord>>(path.join(dir, f));
+      if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+      if (
+        typeof rec.agent_id !== "string" ||
+        !rec.agent_id.trim() ||
+        typeof rec.saved_at !== "number" ||
+        !Number.isFinite(rec.saved_at) ||
+        !isValidIdentityBinding(rec.binding) ||
+        rec.snapshot === undefined
+      ) {
+        continue;
+      }
+      if (!identityBindingsEqual(rec.binding, binding)) {
+        continue;
+      }
+      items.push({
+        agent_id: rec.agent_id,
+        saved_at: rec.saved_at,
+        binding: {
+          instance_id: rec.binding.instance_id,
+          agent_id: rec.binding.agent_id,
+          device_id: rec.binding.device_id,
+          generation: rec.binding.generation,
+        },
+        snapshot: rec.snapshot,
+      });
     }
-    return items.sort((a, b) => b.saved_at - a.saved_at);
+    return items.sort((a, b) => b.saved_at - a.saved_at || a.agent_id.localeCompare(b.agent_id));
   }
 
   public listSavedFilters(actorId: string): SavedTaskFilter[] {

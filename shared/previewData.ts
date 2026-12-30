@@ -6,8 +6,15 @@ import type {
   ObservationEvent,
   ReadQuery,
 } from "./types.js";
-import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
-import { queryKey } from "./commands.js";
+import { asArray, asBool, asNumber, asObject, asString, entityIdOf } from "./types.js";
+import {
+  MAX_NOTE_CONTENT_BYTES,
+  queryKey,
+  utf8ByteLength,
+  validateNoteChangeReason,
+} from "./commands.js";
+import { parseNoteReference } from "./entityReference.js";
+import { isValidCommentReplyParentId } from "./discussion.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -15,6 +22,7 @@ export const PREVIEW_IDS = {
   ember: "agent_33333333333333333333333333333333",
   project: "project_44444444444444444444444444444444",
   foundationProject: "project_foundation",
+  adhocProject: "project_adhoc",
   taskOnboarding: "task_55555555555555555555555555555555",
   taskChecklist: "task_66666666666666666666666666666666",
   taskBrief: "task_77777777777777777777777777777777",
@@ -32,6 +40,8 @@ export const PREVIEW_IDS = {
   pub1: "pub_40404040404040404040404040404040",
   pub2: "pub_50505050505050505050505050505050",
   pubVer1: "pubver_41414141414141414141414141414141",
+  workspaceFieldwork: "workspace_61616161616161616161616161616161",
+  workspaceChecklist: "workspace_62626262626262626262626262626262",
 };
 
 function makeHexId(prefix: string, seed: number): string {
@@ -180,6 +190,17 @@ export class PreviewCLIEngine {
         archived: false,
         updated_at: now - 1800,
       },
+      {
+        id: PREVIEW_IDS.adhocProject,
+        name: "Adhoc",
+        description: "Reserved project for standalone adhoc tasks.",
+        owner_id: PREVIEW_IDS.mira,
+        delegates: [PREVIEW_IDS.mira],
+        revision: 1,
+        epoch: 1,
+        archived: false,
+        updated_at: now - 3600,
+      },
     ];
 
     this.tasks = [
@@ -190,17 +211,22 @@ export class PreviewCLIEngine {
         assignee_id: PREVIEW_IDS.atlas,
         status: "completed",
         priority: 2,
-        importance: "high",
+        importance: 3,
         provider: "copilot",
         model: "claude-sonnet-4.5",
-        workspace: "/home/atlas/workspaces/fieldwork",
+        workspace_ref: PREVIEW_IDS.workspaceFieldwork,
         description:
           "Refine the first-run onboarding copy and ensure connection settings clearly indicate **localhost-only** binding.\n\nReference @{Atlas} and @project_44444444444444444444444444444444 for context.",
         acceptance_criteria:
           "- Connection screen validates absolute `agent-cli` path\n- Preview mode launches cleanly with zero external network calls\n- Independent verifier signs off before Done",
         result: {
+          run_id: PREVIEW_IDS.run1,
+          spec_generation: 2,
           summary: "Onboarding copy updated, preview banner verified, and unit tests green.",
-          evidence: "Executed 24 assertions across connection and preview state transitions.",
+          evidence: [
+            "Executed 24 assertions across connection and preview state transitions.",
+            "Verified localhost-only Host/Origin checks with zero external network requests.",
+          ],
         },
         pinned_publications: [
           {
@@ -224,10 +250,10 @@ export class PreviewCLIEngine {
         assignee_id: PREVIEW_IDS.ember,
         status: "in-progress",
         priority: 1,
-        importance: "high",
+        importance: 3,
         provider: "codex",
         model: "gpt-5.3-codex",
-        workspace: "/home/ember/workspaces/fieldwork",
+        workspace_ref: PREVIEW_IDS.workspaceChecklist,
         description:
           "Document explicit verification criteria for PR reviews and destructive-action confirmations.",
         acceptance_criteria:
@@ -247,7 +273,7 @@ export class PreviewCLIEngine {
         assignee_id: PREVIEW_IDS.mira,
         status: "todo",
         priority: 3,
-        importance: "normal",
+        importance: 2,
         provider: "copilot",
         model: "claude-sonnet-4.5",
         description:
@@ -268,7 +294,7 @@ export class PreviewCLIEngine {
         assignee_id: PREVIEW_IDS.atlas,
         status: "backlog",
         priority: 4,
-        importance: "normal",
+        importance: 1,
         description: "Verify server receipt time controls stale badges and missing values never display as zero.",
         acceptance_criteria: "- Stale threshold tested\n- Missing fields show 'Not reported'",
         revision: 1,
@@ -286,12 +312,15 @@ export class PreviewCLIEngine {
         assignee_id: PREVIEW_IDS.mira,
         status: "done",
         priority: 1,
-        importance: "high",
+        importance: 3,
         description: "Finalize visual and behavioral parity with Foundation for macOS.",
         acceptance_criteria: "- All primary workspaces verified\n- Keyboard shortcuts mapped",
         result: {
           summary: "Parity milestone accepted and verified.",
-          evidence: "All core checks passing.",
+          evidence: [
+            "All core checks passing.",
+            "Keyboard shortcuts verified across primary workspaces.",
+          ],
         },
         revision: 6,
         spec_generation: 2,
@@ -315,7 +344,7 @@ export class PreviewCLIEngine {
     ];
     let entryNum = 1000;
     for (const t of [PREVIEW_IDS.taskOnboarding, PREVIEW_IDS.taskChecklist, PREVIEW_IDS.taskBrief]) {
-      let prevId: string | null = null;
+      let prevCommentId: string | null = null;
       for (let i = 0; i < 60; i++) {
         const id = makeHexId("entry", entryNum++);
         const isWorklog = i % 2 === 1;
@@ -328,13 +357,13 @@ export class PreviewCLIEngine {
           kind: isWorklog ? "worklog" : "comment",
           author_id: author,
           body: `${isWorklog ? "Worklog" : "Comment"} #${i + 1}: ${topic}`,
-          reply_to_id: i > 0 && i % 5 === 0 ? prevId : null,
+          parent_id: !isWorklog && i > 0 && i % 5 === 0 ? prevCommentId : null,
           revision: 1,
           created_at: ts,
           edited_at: i % 9 === 0 ? ts + 90 : null,
           attachments: i === 59 && t === PREVIEW_IDS.taskOnboarding ? [PREVIEW_IDS.fileChart] : [],
         });
-        prevId = id;
+        if (!isWorklog) prevCommentId = id;
       }
     }
 
@@ -637,36 +666,70 @@ function encodeUtf8Base64(text: string): string {
 
     this.notes = {
       company: {
+        id: "note_company",
         scope: "company",
         target_id: "",
         content:
           "## Company Operating Notes\n\n- Every Foundation is independent and retains ownership of its identity and knowledge.\n- Destructive operations always require explicit Founder confirmation.",
         revision: 3,
+        created_by: PREVIEW_IDS.mira,
+        created_at: now - 86400 * 3,
         updated_by: PREVIEW_IDS.mira,
         updated_at: now - 7200,
       },
       [`project:${PREVIEW_IDS.project}`]: {
+        id: `note_${PREVIEW_IDS.project}`,
         scope: "project",
         target_id: PREVIEW_IDS.project,
         content:
           "## Fieldwork Project Notes\n\nCoordinate verification with @{Atlas} and @{Ember}. Keep previews deterministic.",
         revision: 2,
+        created_by: PREVIEW_IDS.mira,
+        created_at: now - 86400 * 2,
         updated_by: PREVIEW_IDS.atlas,
         updated_at: now - 3600,
       },
+      [`project:${PREVIEW_IDS.adhocProject}`]: {
+        id: `note_${PREVIEW_IDS.adhocProject}`,
+        scope: "project",
+        target_id: PREVIEW_IDS.adhocProject,
+        content: "## Adhoc Project Notes\n\nStandalone tasks outside dedicated project workspaces.",
+        revision: 1,
+        updated_by: PREVIEW_IDS.mira,
+        updated_at: now - 5400,
+      },
       [`agent:${PREVIEW_IDS.mira}`]: {
+        id: `note_${PREVIEW_IDS.mira}`,
         scope: "agent",
         target_id: PREVIEW_IDS.mira,
         content: "## Mira's Public Agent Note\n\nOperating in Manual mode for UI verification.",
         revision: 1,
+        created_by: PREVIEW_IDS.mira,
+        created_at: now - 14400,
         updated_by: PREVIEW_IDS.mira,
         updated_at: now - 14400,
       },
     };
     this.noteHistories = {
       company: [
-        { revision: 3, updated_by: PREVIEW_IDS.mira, updated_at: now - 7200, summary: "Added destructive confirmation reminder." },
-        { revision: 2, updated_by: PREVIEW_IDS.mira, updated_at: now - 86400, summary: "Clarified autonomy principles." },
+        {
+          sequence: 2,
+          source_id: "note_company",
+          actor_id: PREVIEW_IDS.mira,
+          action: "set",
+          reason: "Added destructive confirmation reminder.",
+          created_at: now - 7200,
+          revision: 3,
+        },
+        {
+          sequence: 1,
+          source_id: "note_company",
+          actor_id: PREVIEW_IDS.mira,
+          action: "set",
+          reason: "Clarified autonomy principles.",
+          created_at: now - 86400,
+          revision: 2,
+        },
       ],
     };
 
@@ -1375,7 +1438,9 @@ function encodeUtf8Base64(text: string): string {
               provider: "copilot",
               model: "claude-sonnet-4.5",
               summary: "Completed UI refinements and ran unit tests (24 passed, 0 failed).",
-              evidence: "All TypeScript and integration checks passed on local runner.",
+              evidence: [
+                "All TypeScript and integration checks passed on local runner.",
+              ],
               started_at: now - 680,
               completed_at: now - 430,
             },
@@ -1390,7 +1455,9 @@ function encodeUtf8Base64(text: string): string {
           state: "completed",
           decision: "ready_for_verification",
           summary: "Completed UI refinements and ran unit tests (24 passed, 0 failed).",
-          evidence: "All TypeScript and integration checks passed on local runner.",
+          evidence: [
+            "All TypeScript and integration checks passed on local runner.",
+          ],
           started_at: now - 680,
           completed_at: now - 430,
         });
@@ -1469,6 +1536,7 @@ function encodeUtf8Base64(text: string): string {
         const key = q.scope === "company" ? "company" : `${q.scope}:${q.id ?? ""}`;
         return ok(
           this.notes[key] ?? {
+            id: q.scope === "company" ? "note_company" : q.id ? `note_${q.id}` : "",
             scope: q.scope ?? "company",
             target_id: q.id ?? "",
             content: "",
@@ -1517,6 +1585,27 @@ function encodeUtf8Base64(text: string): string {
         const found = this.publications.find((p) => p.id === q.id);
         if (!found) throw { code: "not-found", message: `Publication ${q.id} not found.`, retryable: false };
         return ok(found);
+      }
+      case "publicationVersion": {
+        for (const pub of this.publications) {
+          const versions = (asArray(pub.versions) ?? []).map((v) => asObject(v)).filter((v): v is JSONObject => Boolean(v));
+          const ver = versions.find((v) => asString(v.id) === q.id);
+          if (ver || asString(pub.latest_version_id) === q.id) {
+            return ok({
+              id: q.id ?? "",
+              publication_id: asString(pub.id) ?? "",
+              publication: {
+                ...pub,
+                version_id: q.id ?? "",
+                revision: asNumber(ver?.revision) ?? asNumber(pub.revision) ?? 1,
+                created_at: asNumber(ver?.created_at) ?? asNumber(pub.created_at) ?? null,
+                updated_at: asNumber(ver?.created_at) ?? asNumber(pub.updated_at) ?? null,
+                summary: asString(ver?.summary) ?? null,
+              },
+            });
+          }
+        }
+        throw { code: "not-found", message: `Publication version ${q.id} not found.`, retryable: false };
       }
       case "publicationVersions": {
         const found = this.publications.find((p) => p.id === q.id);
@@ -1748,8 +1837,8 @@ function encodeUtf8Base64(text: string): string {
           project_id: asString(body.project_id) || PREVIEW_IDS.project,
           assignee_id: asString(body.assignee_id) || PREVIEW_IDS.mira,
           status: asString(body.status) || "todo",
-          priority: asNumber(body.priority) ?? 3,
-          importance: asString(body.importance) || "normal",
+          priority: asNumber(body.priority) ?? 2,
+          importance: asNumber(body.importance) ?? 2,
           provider: asString(body.provider) || "",
           model: asString(body.model) || "",
           description: asString(body.description) || "",
@@ -1781,13 +1870,52 @@ function encodeUtf8Base64(text: string): string {
       }
       case "commentAdd":
       case "worklog": {
+        if (mutation.kind === "worklog") {
+          if (
+            (body.parent_id !== undefined && body.parent_id !== null) ||
+            (body.reply_to_id !== undefined && body.reply_to_id !== null)
+          ) {
+            throw {
+              code: "invalid",
+              message: "replies must reference a comment in this task",
+              retryable: false,
+            };
+          }
+        }
+        let parentId: string | null = null;
+        if (mutation.kind === "commentAdd" && body.parent_id !== undefined && body.parent_id !== null) {
+          const candidate = asString(body.parent_id)?.trim() ?? "";
+          if (!candidate || !isValidCommentReplyParentId(candidate)) {
+            throw {
+              code: "invalid",
+              message: "replies must reference a comment in this task",
+              retryable: false,
+            };
+          }
+          const parentEntry = this.entries.find((e) => e.id === candidate);
+          if (!parentEntry) {
+            throw {
+              code: "not-found",
+              message: "Parent comment not found.",
+              retryable: false,
+            };
+          }
+          if (parentEntry.task_id !== mutation.target || parentEntry.kind !== "comment") {
+            throw {
+              code: "invalid",
+              message: "replies must reference a comment in this task",
+              retryable: false,
+            };
+          }
+          parentId = candidate;
+        }
         const entry: JSONObject = {
           id: makeHexId("entry", 50000 + this.seq++),
           task_id: mutation.target ?? "",
           kind: mutation.kind === "worklog" ? "worklog" : "comment",
           author_id: PREVIEW_IDS.mira,
           body: asString(body.body) || "",
-          reply_to_id: asString(body.reply_to_id) ?? null,
+          parent_id: parentId,
           revision: 1,
           created_at: now,
           edited_at: null,
@@ -1952,22 +2080,81 @@ function encodeUtf8Base64(text: string): string {
         break;
       }
       case "noteSet": {
-        const scope = asString(body.scope) || "company";
-        const targetId = asString(body.target_id) || "";
+        const scope = asString(body.scope) ?? "";
+        const targetId = scope === "company" ? "" : (asString(body.target_id) ?? "");
+        const content = asString(body.content);
+        const reason = asString(body.reason) ?? "";
+        const expectedRev = mutation.revision ?? asNumber(body.expected_revision) ?? 0;
+        if (expectedRev < 0 || content === undefined) {
+          throw {
+            code: "invalid",
+            message: "notes require content (empty clears it) and a nonnegative expected_revision",
+            retryable: false,
+          };
+        }
+        if (content.includes("\0") || utf8ByteLength(content) > MAX_NOTE_CONTENT_BYTES) {
+          throw {
+            code: "invalid",
+            message: "shared notes is empty, too long, or contains a NUL byte",
+            retryable: false,
+          };
+        }
+        if (validateNoteChangeReason(reason)) {
+          throw {
+            code: "invalid",
+            message: "notes change reason is empty, too long, or contains a NUL byte",
+            retryable: false,
+          };
+        }
+        if (
+          (scope === "company" && asString(body.target_id)) ||
+          (scope === "project" && !targetId.startsWith("project_")) ||
+          (scope === "agent" && !targetId.startsWith("agent_")) ||
+          !["company", "project", "agent"].includes(scope)
+        ) {
+          throw {
+            code: "invalid",
+            message:
+              "notes require scope company without a target, project with a project ID, or agent with an agent ID",
+            retryable: false,
+          };
+        }
         const key = scope === "company" ? "company" : `${scope}:${targetId}`;
-        const prevRev = asNumber(this.notes[key]?.revision) ?? 0;
+        const prev = this.notes[key];
+        const prevRev = asNumber(prev?.revision) ?? 0;
+        if (prevRev !== expectedRev) {
+          throw {
+            code: "conflict",
+            message: "notes revision changed; read the current document before editing",
+            retryable: false,
+          };
+        }
+        const noteId = scope === "company" ? "note_company" : `note_${targetId}`;
         const note: JSONObject = {
+          id: noteId,
           scope,
           target_id: targetId,
-          content: asString(body.content) ?? "",
+          content,
           revision: prevRev + 1,
+          created_by: asString(prev?.created_by) ?? PREVIEW_IDS.mira,
+          created_at: asNumber(prev?.created_at) ?? now,
           updated_by: PREVIEW_IDS.mira,
           updated_at: now,
         };
         this.notes[key] = note;
+        const priorHistory = this.noteHistories[key] ?? [];
         this.noteHistories[key] = [
-          { revision: prevRev + 1, updated_by: PREVIEW_IDS.mira, updated_at: now, summary: "Updated note." },
-          ...(this.noteHistories[key] ?? []),
+          {
+            sequence: priorHistory.length + 1,
+            source_id: noteId,
+            actor_id: PREVIEW_IDS.mira,
+            action: "set",
+            reason,
+            created_at: now,
+            snapshot: note,
+            revision: prevRev + 1,
+          },
+          ...priorHistory,
         ].slice(0, 10);
         result = note;
         break;
@@ -2384,6 +2571,7 @@ export function resolveEntityTitleFromCache(
   tasks: JSONObject[],
   files: JSONObject[],
   publications: JSONObject[],
+  rooms: JSONObject[] = [],
 ): string | undefined {
   const agent = agents.find((a) => entityIdOf(a) === id);
   if (agent) return asString(agent.name);
@@ -2393,7 +2581,39 @@ export function resolveEntityTitleFromCache(
   if (task) return asString(task.title);
   const file = files.find((f) => entityIdOf(f) === id);
   if (file) return asString(file.name);
+  const room = rooms.find((r) => entityIdOf(r) === id);
+  if (room) {
+    const explicit = asString(room.name)?.trim();
+    if (explicit) return explicit;
+    if (asString(room.kind) === "project") {
+      const projId = asString(room.project_id);
+      const proj = projId ? projects.find((p) => entityIdOf(p) === projId) : undefined;
+      const projName = asString(proj?.name);
+      if (projName) return `#${projName}`;
+    }
+  }
   const pub = publications.find((p) => entityIdOf(p) === id);
   if (pub) return asString(pub.title);
+  const pubByVersion = publications.find((p) => {
+    if (asString(p.version_id) === id || asString(p.latest_version_id) === id) return true;
+    const versions = asArray(p.versions);
+    return Boolean(versions?.some((v) => asString(asObject(v)?.id) === id));
+  });
+  if (pubByVersion) {
+    const title = asString(pubByVersion.title);
+    return title ? `${title} (version)` : undefined;
+  }
+  const noteRef = parseNoteReference(id);
+  if (noteRef) {
+    if (noteRef.scope === "company") return "Company note";
+    if (noteRef.scope === "project") {
+      const proj = projects.find((p) => entityIdOf(p) === noteRef.targetId);
+      const projName = asString(proj?.name);
+      return projName ? `Project note: ${projName}` : `Project note (${noteRef.targetId})`;
+    }
+    const ag = agents.find((a) => entityIdOf(a) === noteRef.targetId);
+    const agName = asString(ag?.name);
+    return agName ? `Agent note: ${agName}` : `Agent note (${noteRef.targetId})`;
+  }
   return undefined;
 }

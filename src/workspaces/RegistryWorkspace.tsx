@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   CreditCard,
   FolderOpen,
@@ -14,7 +14,7 @@ import {
 import type { JSONObject } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
 import { useApp } from "../state/AppContext";
-import { EntityTimestamp, JSONInspector, StateBadge } from "../components/Common";
+import { EntityTimestamp, ErrorNotice, JSONInspector, StateBadge } from "../components/Common";
 import { EnvironmentSection } from "../components/EnvironmentSection";
 
 export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ kind }) => {
@@ -26,8 +26,11 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
     setSelectedAgentId,
     selectedProjectId,
     setSelectedProjectId,
+    getResource,
+    loadResource,
     isFounder,
-    manualAvailable,
+    canWrite,
+    writing,
     openEditor,
     openAnnouncement,
     setShowAgentAddition,
@@ -50,6 +53,8 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
 
   const selectedId = kind === "agents" ? selectedAgentId : selectedProjectId;
   const setSelectedId = kind === "agents" ? setSelectedAgentId : setSelectedProjectId;
+  const singleKind = kind === "agents" ? "agent" : "project";
+  const refreshedMissingRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!selectedId && filtered.length > 0) {
@@ -57,10 +62,36 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
     }
   }, [selectedId, filtered, setSelectedId]);
 
-  const selected = useMemo(
-    () => list.find((x) => asString(x.id) === selectedId),
-    [list, selectedId],
-  );
+  useEffect(() => {
+    if (selectedId) {
+      void loadResource({ kind: singleKind, id: selectedId });
+    }
+  }, [selectedId, singleKind, loadResource]);
+
+  const listState = getResource({ kind });
+  const singleState = selectedId ? getResource({ kind: singleKind, id: selectedId }) : undefined;
+
+  const selected = useMemo(() => {
+    if (!selectedId) return undefined;
+    const fromList = list.find((x) => asString(x.id) === selectedId);
+    const fromSingle = asObject(singleState?.value);
+    if (fromSingle && fromList) {
+      return (singleState?.loadedAt ?? 0) >= (listState.loadedAt ?? 0) ? fromSingle : fromList;
+    }
+    return fromSingle ?? fromList;
+  }, [list, selectedId, singleState?.value, singleState?.loadedAt, listState.loadedAt]);
+
+  useEffect(() => {
+    if (
+      selectedId &&
+      asObject(singleState?.value) &&
+      !list.some((x) => asString(x.id) === selectedId) &&
+      refreshedMissingRef.current !== `${kind}:${selectedId}`
+    ) {
+      refreshedMissingRef.current = `${kind}:${selectedId}`;
+      void loadResource({ kind });
+    }
+  }, [kind, list, selectedId, singleState?.value, loadResource]);
 
   return (
     <div className="split-pane">
@@ -74,6 +105,7 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
                   <button
                     type="button"
                     className="btn btn-sm"
+                    disabled={writing}
                     onClick={() => openAnnouncement({ scope: "global" })}
                     title="Announce to all active agents"
                   >
@@ -82,7 +114,7 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
-                    disabled={!manualAvailable}
+                    disabled={!canWrite}
                     onClick={() => setShowAgentAddition(true)}
                   >
                     <UserPlus size={13} /> Add agent
@@ -93,7 +125,7 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
-                  disabled={!manualAvailable}
+                  disabled={!canWrite}
                   onClick={() => openEditor({ kind: "projectCreate" })}
                 >
                   <Plus size={13} /> New project
@@ -153,7 +185,22 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
 
       <div className="split-detail">
         {!selected ? (
-          <div className="scroll-page muted">Select an item to view details.</div>
+          <div className="scroll-page">
+            <div className="page-container">
+              {selectedId && singleState?.failure ? (
+                <div className="card">
+                  <div className="page-subtitle mono" style={{ marginBottom: 8 }}>
+                    {selectedId}
+                  </div>
+                  <ErrorNotice message={singleState.failure} />
+                </div>
+              ) : selectedId && singleState?.loading ? (
+                <span className="muted">Loading...</span>
+              ) : (
+                <span className="muted">Select an item to view details.</span>
+              )}
+            </div>
+          </div>
         ) : kind === "agents" ? (
           <AgentDetail agent={selected} />
         ) : (
@@ -171,7 +218,7 @@ export const RegistryWorkspace: React.FC<{ kind: "agents" | "projects" }> = ({ k
 };
 
 const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
-  const { isFounder, manualAvailable, openEditor, navigate, snapshot } = useApp();
+  const { isFounder, canWrite, writing, openEditor, navigate, snapshot } = useApp();
   const id = asString(agent.id) ?? "";
   const name = asString(agent.name) ?? id;
   const rev = asNumber(agent.revision) ?? 1;
@@ -209,6 +256,7 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
                 <button
                   type="button"
                   className="btn btn-sm"
+                  disabled={writing}
                   onClick={() =>
                     openEditor({
                       kind: "agentMode",
@@ -224,7 +272,7 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={!manualAvailable}
+                  disabled={!canWrite}
                   onClick={() =>
                     openEditor({
                       kind: "signInRequest",
@@ -241,7 +289,7 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={!manualAvailable}
+                disabled={!canWrite}
                 onClick={() =>
                   openEditor({
                     kind: "agentStatus",
@@ -280,7 +328,7 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={!manualAvailable}
+                    disabled={!canWrite}
                     onClick={() =>
                       openEditor({
                         kind: "agentPreferences",
@@ -298,7 +346,7 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={!manualAvailable}
+                    disabled={!canWrite}
                     onClick={() =>
                       openEditor({
                         kind: "modelChoiceRequest",
@@ -341,7 +389,7 @@ const AgentDetail: React.FC<{ agent: JSONObject }> = ({ agent }) => {
                   <button
                     type="button"
                     className="btn btn-sm btn-danger"
-                    disabled={!manualAvailable}
+                    disabled={!canWrite}
                     onClick={() =>
                       openEditor({
                         kind: "usageReset",
@@ -391,7 +439,7 @@ const ProjectDetail: React.FC<{
   projectRoomId?: string;
   resolveName: (id: string) => string;
 }> = ({ project, projectRoomId, resolveName }) => {
-  const { manualAvailable, isFounder, openEditor, openAnnouncement, navigate, setTaskFilters } =
+  const { canWrite, writing, isFounder, openEditor, openAnnouncement, navigate, setTaskFilters } =
     useApp();
   const id = asString(project.id) ?? "";
   const name = asString(project.name) ?? id;
@@ -439,6 +487,7 @@ const ProjectDetail: React.FC<{
               <button
                 type="button"
                 className="btn btn-sm"
+                disabled={writing}
                 onClick={() =>
                   openAnnouncement({ scope: "project", projectId: id, projectName: name })
                 }
@@ -449,7 +498,7 @@ const ProjectDetail: React.FC<{
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              disabled={!manualAvailable}
+              disabled={!canWrite}
               onClick={() =>
                 openEditor({
                   kind: "projectEdit",

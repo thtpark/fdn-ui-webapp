@@ -16,7 +16,7 @@ import type {
   ReadQuery,
   ResourceState,
 } from "@shared/types";
-import { asNumber, asString, extractItems } from "@shared/types";
+import { asNumber, asString, extractItems, formatErrorMessage } from "@shared/types";
 import { queryKey } from "@shared/commands";
 import {
   DEFAULT_TASK_FILTERS,
@@ -135,7 +135,7 @@ export interface AppContextValue {
     prompt: string,
     provider: ChatProviderId,
     model: string,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   confirmChatAction: (confirmationId: string, approved: boolean) => Promise<void>;
 
   // Modals / Sheets
@@ -355,6 +355,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setResources({});
     setProposals([]);
     setChats([]);
+    setChatProviders([]);
     setSavedFilters([]);
     setHistory([]);
     setSelectedTaskId(undefined);
@@ -396,7 +397,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       return next;
     } catch (err) {
-      const failure = err instanceof Error ? err.message : String(err);
+      const failure = formatErrorMessage(err, "Request failed.");
       let nextState: ResourceState = { loading: false, failure, warnings: [] };
       if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
         setResources((prev) => {
@@ -432,9 +433,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const refreshChatProviders = useCallback(async () => {
+    const keyAtStart = bindingKeyRef.current;
+    const seqAtStart = connectionSeqRef.current;
     try {
       const res = await api.listChatProviders();
-      setChatProviders(res.providers);
+      if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
+        setChatProviders(res.providers);
+      }
     } catch {
       // Ignore
     }
@@ -551,7 +556,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setChats(chatsRes.items);
         setChatProviders(providersRes.providers);
       } catch (err) {
-        setConnectionError(err instanceof Error ? err.message : String(err));
+        setConnectionError(formatErrorMessage(err, "Connection failed."));
       } finally {
         setConnecting(false);
       }
@@ -594,7 +599,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ]);
         return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = formatErrorMessage(err, "Mutation failed.");
         setNotice(msg);
         await refreshProposals();
         return { ok: false, error: msg };
@@ -679,7 +684,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setSelectedChatId(res.conversation.id);
         return res.conversation;
       } catch (err) {
-        setNotice(err instanceof Error ? err.message : String(err));
+        setNotice(formatErrorMessage(err, "Failed to create chat."));
         return null;
       }
     },
@@ -698,7 +703,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       prompt: string,
       provider: ChatProviderId,
       model: string,
-    ) => {
+    ): Promise<boolean> => {
       try {
         const res = await api.sendChatPrompt({ conversationId, prompt, provider, model });
         setChats((prev) => {
@@ -708,8 +713,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
           return [res.conversation, ...prev.filter((c) => c.id !== res.conversation.id)];
         });
+        return true;
       } catch (err) {
-        setNotice(err instanceof Error ? err.message : String(err));
+        setNotice(formatErrorMessage(err, "Failed to send chat prompt."));
+        return false;
       }
     },
     [],
@@ -720,7 +727,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         await api.confirmChatAction(confirmationId, approved);
       } catch (err) {
-        setNotice(err instanceof Error ? err.message : String(err));
+        setNotice(formatErrorMessage(err, "Failed to confirm chat action."));
       } finally {
         await refreshProposals();
       }

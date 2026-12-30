@@ -11,7 +11,8 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import type { ChatProviderId } from "@shared/types";
+import type { ChatProviderId, ChatProviderOption } from "@shared/types";
+import { formatErrorMessage } from "@shared/types";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice, formatRelative, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
@@ -23,8 +24,18 @@ const STARTER_PROMPTS = [
   "Delete temp files (test destructive Founder confirmation)",
 ];
 
+function isProviderSubmittable(provider: ChatProviderOption | undefined): boolean {
+  return Boolean(
+    provider &&
+      provider.ready &&
+      provider.chatSupported !== false &&
+      provider.models.length > 0,
+  );
+}
+
 export const ChatWorkspace: React.FC = () => {
   const {
+    snapshot,
     isFounder,
     chatProviders,
     refreshChatProviders,
@@ -38,42 +49,66 @@ export const ChatWorkspace: React.FC = () => {
     navigate,
   } = useApp();
 
-  const [provider, setProvider] = useState<ChatProviderId>("copilot");
+  const [provider, setProvider] = useState<ChatProviderId>(snapshot.preview ? "copilot" : "local");
   const [userPickedProvider, setUserPickedProvider] = useState(false);
-  const [model, setModel] = useState("claude-sonnet-4.5");
+  const [model, setModel] = useState(snapshot.preview ? "claude-sonnet-4.5" : "");
   const [prompt, setPrompt] = useState("");
   const [search, setSearch] = useState("");
   const [sending, setSending] = useState(false);
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
 
+  const connectionKey = `${snapshot.connected ? "1" : "0"}:${snapshot.preview ? "preview" : "connected"}:${snapshot.binding?.instance_id ?? ""}:${snapshot.binding?.agent_id ?? ""}:${snapshot.binding?.generation ?? ""}`;
+
+  useEffect(() => {
+    setUserPickedProvider(false);
+    setProvider(snapshot.preview ? "copilot" : "local");
+    setModel(snapshot.preview ? "claude-sonnet-4.5" : "");
+  }, [connectionKey, snapshot.preview]);
+
   useEffect(() => {
     void refreshChatProviders();
-  }, [refreshChatProviders]);
+  }, [refreshChatProviders, connectionKey]);
 
   useEffect(() => {
     if (chatProviders.length === 0 || userPickedProvider) return;
     const current = chatProviders.find((p) => p.id === provider);
-    if (!current || !current.ready) {
-      const firstReady = chatProviders.find((p) => p.ready);
-      if (firstReady && firstReady.id !== provider) {
-        setProvider(firstReady.id);
-        if (firstReady.models.length > 0) {
+    if (!isProviderSubmittable(current)) {
+      const firstReady = chatProviders.find((p) => isProviderSubmittable(p));
+      if (firstReady) {
+        if (firstReady.id !== provider) {
+          setProvider(firstReady.id);
+        }
+        if (firstReady.models.length > 0 && !firstReady.models.includes(model)) {
           setModel(firstReady.models[0]);
+        }
+      } else if (!current) {
+        const preferredDefault =
+          chatProviders.find((p) => p.id === (snapshot.preview ? "copilot" : "local")) ??
+          chatProviders[0];
+        if (preferredDefault && preferredDefault.id !== provider) {
+          setProvider(preferredDefault.id);
         }
       }
     }
-  }, [chatProviders, provider, userPickedProvider]);
+  }, [chatProviders, provider, model, userPickedProvider, snapshot.preview]);
 
   const activeProvider = useMemo(
-    () => chatProviders.find((p) => p.id === provider) ?? chatProviders[0],
+    () => chatProviders.find((p) => p.id === provider),
     [chatProviders, provider],
   );
 
-  useEffect(() => {
-    if (activeProvider && activeProvider.models.length > 0 && !activeProvider.models.includes(model)) {
-      setModel(activeProvider.models[0]);
-    }
+  const effectiveModel = useMemo(() => {
+    if (!activeProvider || activeProvider.models.length === 0) return "";
+    return activeProvider.models.includes(model) ? model : activeProvider.models[0];
   }, [activeProvider, model]);
+
+  const providerReady = isProviderSubmittable(activeProvider) && Boolean(effectiveModel);
+
+  useEffect(() => {
+    if (effectiveModel !== model) {
+      setModel(effectiveModel);
+    }
+  }, [effectiveModel, model]);
 
   const filteredChats = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -101,17 +136,19 @@ export const ChatWorkspace: React.FC = () => {
 
   const handleSend = async (textOverride?: string) => {
     const text = (textOverride ?? prompt).trim();
-    if (!text || sending) return;
+    if (!text || sending || !providerReady || !activeProvider || !effectiveModel) return;
     setSending(true);
     try {
       let targetId: string | undefined = activeChat?.id;
       if (!targetId) {
-        const created = await createChat(provider, model);
+        const created = await createChat(activeProvider.id, effectiveModel);
         targetId = created?.id;
       }
-      if (targetId && !textOverride) setPrompt("");
       if (!targetId) return;
-      await sendChatPrompt(targetId, text, provider, model);
+      const accepted = await sendChatPrompt(targetId, text, activeProvider.id, effectiveModel);
+      if (accepted && !textOverride) {
+        setPrompt("");
+      }
     } finally {
       setSending(false);
     }
@@ -139,7 +176,7 @@ export const ChatWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              onClick={() => void createChat(provider, model)}
+              onClick={() => void createChat(activeProvider?.id ?? provider, effectiveModel)}
             >
               <Plus size={13} /> New
             </button>
@@ -179,7 +216,7 @@ export const ChatWorkspace: React.FC = () => {
                   </button>
                 </div>
                 <div className="row-between small muted">
-                  <span className="mono">{c.provider}/{c.model}</span>
+                  <span className="mono">{c.model ? `${c.provider}/${c.model}` : c.provider}</span>
                   <span>{formatRelative(c.updatedAt)}</span>
                 </div>
               </div>
@@ -196,8 +233,9 @@ export const ChatWorkspace: React.FC = () => {
         >
           <div className="row wrap">
             <select
+              aria-label="Chat provider"
               className="select"
-              style={{ width: 155 }}
+              style={{ width: 175 }}
               value={provider}
               onChange={(e) => {
                 setUserPickedProvider(true);
@@ -206,25 +244,42 @@ export const ChatWorkspace: React.FC = () => {
             >
               {chatProviders.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name} {p.ready ? "" : "(Unready)"}
+                  {p.ready && p.chatSupported !== false
+                    ? p.name
+                    : p.chatSupported === false
+                      ? `${p.name} (Unsupported)`
+                      : `${p.name} (Unavailable)`}
                 </option>
               ))}
             </select>
             <select
+              aria-label="Chat model"
               className="select"
               style={{ width: 200 }}
-              value={model}
+              value={effectiveModel}
               onChange={(e) => setModel(e.target.value)}
-              disabled={!activeProvider || activeProvider.models.length === 0}
+              disabled={!activeProvider || activeProvider.models.length === 0 || activeProvider.chatSupported === false}
             >
-              {(activeProvider?.models ?? []).map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
+              {!activeProvider || activeProvider.models.length === 0 ? (
+                <option value="">No models available</option>
+              ) : (
+                activeProvider.models.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))
+              )}
             </select>
             {activeProvider && (
-              <StateBadge text={activeProvider.ready ? "Ready" : "Sign-in needed"} />
+              <StateBadge
+                text={
+                  providerReady
+                    ? "Ready"
+                    : activeProvider.chatSupported === false
+                      ? "Unsupported"
+                      : "Unavailable"
+                }
+              />
             )}
           </div>
           <div className="row">
@@ -246,6 +301,25 @@ export const ChatWorkspace: React.FC = () => {
           </div>
         </div>
 
+        {!providerReady && (
+          <div
+            data-testid="chat-provider-status"
+            className="small"
+            style={{
+              padding: "8px 16px",
+              borderBottom: "1px solid var(--border)",
+              background: "var(--orange-soft)",
+              color: "var(--text)",
+            }}
+          >
+            {!activeProvider
+              ? "Checking chat provider readiness..."
+              : activeProvider.chatSupported === false
+                ? `${activeProvider.name}: ${activeProvider.statusText || "Not supported in connected Founder AI Chat. Select a ready Local (Ollama) provider or use Preview mode."}`
+                : `${activeProvider.name}: ${activeProvider.statusText || "Provider is unavailable."}`}
+          </div>
+        )}
+
         {/* Turns Timeline */}
         <div className="chat-timeline">
           {!activeChat || activeChat.turns.length === 0 ? (
@@ -263,8 +337,18 @@ export const ChatWorkspace: React.FC = () => {
                     key={sp}
                     type="button"
                     className="card"
-                    style={{ cursor: "pointer", textAlign: "left", padding: 12, fontSize: 13 }}
-                    onClick={() => void handleSend(sp)}
+                    disabled={!providerReady || sending}
+                    style={{
+                      cursor: !providerReady || sending ? "not-allowed" : "pointer",
+                      opacity: !providerReady || sending ? 0.6 : 1,
+                      textAlign: "left",
+                      padding: 12,
+                      fontSize: 13,
+                    }}
+                    onClick={() => {
+                      if (!providerReady || sending) return;
+                      void handleSend(sp);
+                    }}
                   >
                     {sp}
                   </button>
@@ -311,7 +395,7 @@ export const ChatWorkspace: React.FC = () => {
                         )}
                         {(act.result || act.detail) && (
                           <div className="small muted" style={{ marginTop: 4 }}>
-                            {act.result ?? act.detail}
+                            {formatErrorMessage(act.result ?? act.detail, "")}
                           </div>
                         )}
                       </div>
@@ -366,8 +450,17 @@ export const ChatWorkspace: React.FC = () => {
                 )}
 
                 {/* Assistant Reply */}
-                {turn.error ? (
-                  <ErrorNotice message={turn.error} />
+                {turn.error || turn.state === "failed" ? (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, maxWidth: "85%" }}>
+                    <div className="row-between small muted">
+                      <strong className="row">
+                        <Bot size={13} /> {turn.provider} ·{" "}
+                        <span className="mono">{turn.model || "no model"}</span>
+                      </strong>
+                      <StateBadge text="failed" />
+                    </div>
+                    <ErrorNotice message={formatErrorMessage(turn.error, "Turn failed.")} />
+                  </div>
                 ) : turn.reply ? (
                   <div className="msg-bubble" style={{ maxWidth: "85%" }}>
                     <div className="row-between small muted">
@@ -397,6 +490,7 @@ export const ChatWorkspace: React.FC = () => {
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
+                  if (!providerReady || sending) return;
                   void handleSend();
                 }
               }}
@@ -404,7 +498,7 @@ export const ChatWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-primary"
-              disabled={!prompt.trim() || sending || !activeProvider?.ready}
+              disabled={!prompt.trim() || sending || !providerReady}
               onClick={() => void handleSend()}
             >
               <Send size={14} /> Send

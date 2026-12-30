@@ -198,7 +198,15 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
               <div key={p.id} className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div className="row-between">
                   <strong>{p.name}</strong>
-                  <StateBadge text={p.ready ? "Ready" : "Not ready"} />
+                  <StateBadge
+                    text={
+                      p.ready && p.chatSupported !== false
+                        ? "Ready"
+                        : p.authenticated && p.chatSupported === false
+                          ? "Chat unsupported"
+                          : "Not ready"
+                    }
+                  />
                 </div>
                 <div className="small muted">{p.statusText}</div>
                 {p.models.length > 0 && (
@@ -244,7 +252,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
                       )}
                     </>
                   )}
-                  {p.ready && (
+                  {p.ready && p.chatSupported !== false && (
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"

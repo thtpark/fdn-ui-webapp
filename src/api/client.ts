@@ -12,6 +12,7 @@ import type {
   ProposalRecord,
   ReadQuery,
 } from "@shared/types";
+import { formatErrorMessage } from "@shared/types";
 import type { SavedTaskFilter } from "@shared/navigation";
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -22,10 +23,31 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const data = (await res.json()) as T & { ok?: boolean; error?: { code: string; message: string } };
+  let data: (T & { ok?: boolean; error?: unknown }) | undefined;
+  let rawText = "";
+  if (typeof res.text === "function") {
+    try {
+      rawText = (await res.text()).trim();
+      if (rawText) {
+        data = JSON.parse(rawText) as T & { ok?: boolean; error?: unknown };
+      }
+    } catch {
+      // Non-JSON body; handled below via rawText
+    }
+  } else if (typeof res.json === "function") {
+    try {
+      data = (await res.json()) as T & { ok?: boolean; error?: unknown };
+    } catch {
+      // Unreadable JSON body
+    }
+  }
   if (!res.ok) {
-    const msg = data?.error?.message ?? `HTTP ${res.status}`;
+    const fallback = rawText || `HTTP ${res.status}`;
+    const msg = formatErrorMessage(data?.error ?? data, fallback);
     throw new Error(msg);
+  }
+  if (data === undefined) {
+    throw new Error(`Invalid JSON response (HTTP ${res.status}).`);
   }
   return data;
 }

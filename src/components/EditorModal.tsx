@@ -5,13 +5,31 @@ import {
   inspectCommentReplyTarget,
   INVALID_REPLY_PARENT_ERROR,
 } from "@shared/discussion";
-import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
-import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
-import { buildTaskVerifyPayload, type TaskVerifyDecision } from "@shared/commands";
+import type { EditorRequest, JSONObject, Mutation, ReadQuery } from "@shared/types";
+import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "@shared/types";
+import {
+  buildTaskVerifyPayload,
+  type TaskVerifyDecision,
+  validateNoteChangeReason,
+} from "@shared/commands";
 import { getManualWriteEligibility } from "@shared/writePolicy";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
+
+function createOperationId(): string {
+  if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function") {
+    return `ui_${globalThis.crypto.randomUUID()}`;
+  }
+  return `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+function formatDraftSaveError(err: unknown): string {
+  if (err instanceof Error && err.message.trim()) {
+    return err.message.trim();
+  }
+  return "local draft storage is unavailable";
+}
 
 function editorTitle(req: EditorRequest): string {
   const titles: Record<EditorRequest["kind"], string> = {
@@ -123,12 +141,19 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [confirmClearNote, setConfirmClearNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [draftSaveFailed, setDraftSaveFailed] = useState(false);
+  const [conflictBaseError, setConflictBaseError] = useState<string | null>(null);
+  const [draftSavedNotice, setDraftSavedNotice] = useState<string | null>(null);
+  const savingDraftRef = useRef(false);
+  const userEditedRef = useRef(false);
+  const pendingOpRef = useRef<{ operationId: string; fingerprint: string } | null>(null);
 
   // Restore saved private draft
   useEffect(() => {
     let active = true;
     void api.getDraft(draftKey).then((res) => {
-      if (!active || !res.draft) return;
+      if (!active || !res.draft || userEditedRef.current) return;
       const d = asObject(res.draft);
       if (!d) return;
       if (asString(d.title) !== undefined) setTitle(asString(d.title) ?? "");
@@ -180,18 +205,41 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     return models;
   })();
 
-  const markDirty = () => setDirty(true);
-
-  const saveDraftNow = async () => {
-    await api.saveDraft(
-      draftKey,
-      request.kind === "taskVerify"
-        ? { reason, verifyDecision }
-        : { title, body, criteria, reason },
-    );
+  const markDirty = () => {
+    userEditedRef.current = true;
+    setDirty(true);
+    setDraftSavedNotice(null);
   };
 
+  const persistDraft = async (): Promise<{ ok: true } | { ok: false; detail: string }> => {
+    try {
+      const res = await api.saveDraft(
+        draftKey,
+        request.kind === "taskVerify"
+          ? { reason, verifyDecision }
+          : { title, body, criteria, reason },
+      );
+      if (!res?.ok) {
+        return { ok: false, detail: "local draft storage did not confirm the save" };
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, detail: formatDraftSaveError(err) };
+    }
+  };
+
+  const buildDraftSaveFailureMessage = (detail: string, conflictBase: string | null): string => {
+    if (conflictBase) {
+      return `${conflictBase} Newer server content was preserved, but saving your local draft failed (${detail}). The editor stayed open so your edits are not lost — retry saving your draft before closing.`;
+    }
+    return `Could not save your local draft (${detail}). The editor stayed open so your edits are not lost — retry saving your draft before closing.`;
+  };
+
+  const buildConflictDraftSavedMessage = (conflictBase: string): string =>
+    `${conflictBase} Newer server content was preserved and your draft is saved. Close to review the latest note, then reopen to continue.`;
+
   const handleCancel = () => {
+    if (savingDraftRef.current || submittingRef.current || writing) return;
     if (dirty) {
       setConfirmDiscard(true);
     } else {
@@ -200,13 +248,62 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   };
 
   const handleDiscardAndClose = async () => {
+    if (savingDraftRef.current || submittingRef.current || writing) return;
     await api.deleteDraft(draftKey).catch(() => {});
     closeEditor();
   };
 
+  const handleRetrySaveDraft = async () => {
+    if (savingDraftRef.current || submittingRef.current || writing) return;
+    savingDraftRef.current = true;
+    setSavingDraft(true);
+    setDraftSavedNotice(null);
+    try {
+      const draftRes = await persistDraft();
+      if (!mountedRef.current) return;
+      if (draftRes.ok) {
+        setDraftSaveFailed(false);
+        if (conflictBaseError) {
+          setError(buildConflictDraftSavedMessage(conflictBaseError));
+        } else {
+          setError(null);
+        }
+        setDraftSavedNotice("Private draft saved locally.");
+      } else {
+        setDraftSaveFailed(true);
+        setError(buildDraftSaveFailureMessage(draftRes.detail, conflictBaseError));
+      }
+    } finally {
+      savingDraftRef.current = false;
+      if (mountedRef.current) {
+        setSavingDraft(false);
+      }
+    }
+  };
+
   const handleKeepDraftAndClose = async () => {
-    await saveDraftNow().catch(() => {});
-    closeEditor();
+    if (savingDraftRef.current || submittingRef.current || writing) return;
+    savingDraftRef.current = true;
+    setSavingDraft(true);
+    setDraftSavedNotice(null);
+    try {
+      const draftRes = await persistDraft();
+      if (!mountedRef.current) return;
+      if (draftRes.ok) {
+        setDraftSaveFailed(false);
+        setConfirmDiscard(false);
+        closeEditor();
+      } else {
+        setDraftSaveFailed(true);
+        setConfirmDiscard(false);
+        setError(buildDraftSaveFailureMessage(draftRes.detail, conflictBaseError));
+      }
+    } finally {
+      savingDraftRef.current = false;
+      if (mountedRef.current) {
+        setSavingDraft(false);
+      }
+    }
   };
 
   const needsAcknowledgement = [
@@ -218,7 +315,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     "usageReset",
   ].includes(request.kind);
 
-  const needsReason = ["usageReset", "signInRequest", "taskStop", "taskArchive", "taskVerify"].includes(
+  const needsReason = ["noteEdit", "usageReset", "signInRequest", "taskStop", "taskArchive", "taskVerify"].includes(
     request.kind,
   );
 
@@ -420,21 +517,30 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           },
           refresh: [{ kind: "projects" }, { kind: "project", id: t }],
         };
-      case "noteEdit":
+      case "noteEdit": {
+        const noteScope = asString(init.scope) ?? scope;
+        const noteTargetId = noteScope === "company" ? "" : (asString(init.target_id) ?? t);
+        const noteBody: JSONObject = {
+          scope: noteScope,
+          content: body,
+          reason: reason.trim(),
+        };
+        if (noteScope !== "company") {
+          noteBody.target_id = noteTargetId;
+        }
+        const refreshTarget = noteScope === "company" ? undefined : noteTargetId;
         return {
           mutation: {
             kind: "noteSet",
             revision: request.revision,
-            body: {
-              scope: asString(init.scope) ?? scope,
-              target_id: asString(init.target_id) ?? t,
-              content: body,
-            },
+            body: noteBody,
           },
           refresh: [
-            { kind: "note", scope: asString(init.scope) ?? scope, id: asString(init.target_id) ?? t },
+            { kind: "note", scope: noteScope, id: refreshTarget },
+            { kind: "noteHistory", scope: noteScope, id: refreshTarget },
           ],
         };
+      }
       case "knowledgeEdit":
         return {
           mutation: {
@@ -569,20 +675,30 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   };
 
   const handleSubmit = async (bypassEmptyNote = false) => {
-    if (!writeEligibility.eligible || writing || submittingRef.current) {
+    if (!writeEligibility.eligible || writing || submittingRef.current || savingDraftRef.current) {
       return;
     }
     setError(null);
+    setDraftSavedNotice(null);
     if (request.kind === "commentAdd" && !replyTarget.valid) {
       setError(replyTarget.error ?? INVALID_REPLY_PARENT_ERROR);
       return;
     }
+    if (needsReason) {
+      const reasonErr =
+        request.kind === "noteEdit"
+          ? validateNoteChangeReason(reason.trim())
+          : !reason.trim()
+            ? "A clear non-secret reason is required."
+            : null;
+      if (reasonErr) {
+        setConfirmClearNote(false);
+        setError(reasonErr);
+        return;
+      }
+    }
     if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
       setConfirmClearNote(true);
-      return;
-    }
-    if (needsReason && !reason.trim()) {
-      setError("A clear non-secret reason is required.");
       return;
     }
     if (needsAcknowledgement && !acknowledged) {
@@ -596,15 +712,59 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       setError(err instanceof Error ? err.message : String(err));
       return;
     }
+    const { mutation, refresh } = built;
+    const fingerprint = JSON.stringify(mutation);
+    const operationId =
+      pendingOpRef.current && pendingOpRef.current.fingerprint === fingerprint
+        ? pendingOpRef.current.operationId
+        : createOperationId();
+    pendingOpRef.current = { operationId, fingerprint };
+    setConflictBaseError(null);
+    setDraftSaveFailed(false);
     submittingRef.current = true;
     try {
-      const { mutation, refresh } = built;
-      const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
+      const res = await executeMutation(mutation, { operationId, draftKey, refreshQueries: refresh });
       if (!mountedRef.current) return;
       if (res.ok) {
+        pendingOpRef.current = null;
         closeEditor();
       } else if (!res.ignoredBusy) {
-        setError(res.error ?? "Failed to publish change.");
+        const definiteFailure =
+          res.code !== undefined &&
+          !isOutcomeUnknown({
+            code: res.code,
+            message: res.error ?? "",
+            retryable: res.retryable ?? false,
+          });
+        if (definiteFailure) {
+          pendingOpRef.current = null;
+        }
+        if (request.kind === "noteEdit" && res.code === "conflict") {
+          const conflictBase = res.error ?? "Notes revision changed.";
+          setConflictBaseError(conflictBase);
+          setDirty(true);
+          savingDraftRef.current = true;
+          setSavingDraft(true);
+          let draftRes: { ok: true } | { ok: false; detail: string };
+          try {
+            draftRes = await persistDraft();
+          } finally {
+            savingDraftRef.current = false;
+            if (mountedRef.current) {
+              setSavingDraft(false);
+            }
+          }
+          if (!mountedRef.current) return;
+          if (draftRes.ok) {
+            setDraftSaveFailed(false);
+            setError(buildConflictDraftSavedMessage(conflictBase));
+          } else {
+            setDraftSaveFailed(true);
+            setError(buildDraftSaveFailureMessage(draftRes.detail, conflictBase));
+          }
+        } else {
+          setError(res.error ?? "Failed to publish change.");
+        }
       }
     } finally {
       submittingRef.current = false;
@@ -626,7 +786,12 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
               <div className="small muted">Expected revision: {request.revision}</div>
             )}
           </div>
-          <button type="button" className="btn btn-sm btn-ghost" onClick={handleCancel}>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            disabled={writing || savingDraft}
+            onClick={handleCancel}
+          >
             <X size={16} />
           </button>
         </div>
@@ -637,6 +802,24 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
               Restored unpublished private draft for this identity.
             </div>
           )}
+          {draftSavedNotice && (
+            <div className="small" style={{ color: "var(--accent)" }}>
+              {draftSavedNotice}
+            </div>
+          )}
+          {request.kind === "noteEdit" &&
+            restoredDraft &&
+            asString(init.content) !== undefined &&
+            asString(init.content) !== body && (
+              <details className="card" style={{ padding: "8px 12px" }}>
+                <summary className="small" style={{ cursor: "pointer", fontWeight: 600 }}>
+                  Current server note (Rev {request.revision ?? 0})
+                </summary>
+                <pre className="small mono" style={{ whiteSpace: "pre-wrap", marginTop: 8 }}>
+                  {asString(init.content) || "(empty)"}
+                </pre>
+              </details>
+            )}
           {!writeEligibility.eligible && writeEligibility.reason && (
             <ErrorNotice message={writeEligibility.reason} />
           )}
@@ -650,6 +833,18 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
               !replyTarget.valid &&
               error === (replyTarget.error ?? INVALID_REPLY_PARENT_ERROR)
             ) && <ErrorNotice message={error} />}
+          {draftSaveFailed && (
+            <div className="row" style={{ gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={writing || savingDraft}
+                onClick={() => void handleRetrySaveDraft()}
+              >
+                {savingDraft ? "Saving draft..." : "Retry saving draft"}
+              </button>
+            </div>
+          )}
 
           {["taskCreate", "taskEdit", "projectCreate", "projectEdit", "knowledgeEdit", "publicationCreate", "publicationEdit", "workspaceBind"].includes(request.kind) && (
             <div className="field-group">
@@ -927,10 +1122,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {!["taskAssign", "taskProvider", "taskStatus", "taskVerify", "agentMode", "agentPreferences", "localPreferences", "usageReset", "signInRequest", "workspaceBind", "taskRecurrence"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">
+              <label className="field-label" htmlFor="editor-content">
                 {request.kind === "agentStatus" ? "Status text" : "Markdown content"}
               </label>
               <textarea
+                id="editor-content"
                 className="textarea"
                 rows={6}
                 value={body}
@@ -975,7 +1171,10 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {(needsReason || ["agentMode", "publicationEdit"].includes(request.kind)) && (
             <div className="field-group">
-              <label className="field-label" htmlFor="editor-reason-input">
+              <label
+                className="field-label"
+                htmlFor={request.kind === "taskVerify" ? "editor-reason-input" : "editor-reason"}
+              >
                 {request.kind === "taskVerify"
                   ? verifyDecision === "rework"
                     ? "Rework feedback (required)"
@@ -988,6 +1187,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                   className="textarea"
                   rows={4}
                   value={reason}
+                  required={needsReason}
                   onChange={(e) => {
                     setReason(e.target.value);
                     markDirty();
@@ -1000,9 +1200,10 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                 />
               ) : (
                 <input
-                  id="editor-reason-input"
+                  id="editor-reason"
                   className="input"
                   value={reason}
+                  required={needsReason}
                   onChange={(e) => {
                     setReason(e.target.value);
                     markDirty();
@@ -1031,13 +1232,28 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                 Discarding removes only unpublished draft text. Dispatched operation proposals are never deleted.
               </p>
               <div className="row">
-                <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleDiscardAndClose()}>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={writing || savingDraft}
+                  onClick={() => void handleDiscardAndClose()}
+                >
                   Discard
                 </button>
-                <button type="button" className="btn btn-sm" onClick={() => void handleKeepDraftAndClose()}>
-                  Keep draft &amp; close
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={writing || savingDraft}
+                  onClick={() => void handleKeepDraftAndClose()}
+                >
+                  {savingDraft ? "Saving draft..." : "Keep draft & close"}
                 </button>
-                <button type="button" className="btn btn-sm btn-ghost" onClick={() => setConfirmDiscard(false)}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  disabled={writing || savingDraft}
+                  onClick={() => setConfirmDiscard(false)}
+                >
                   Keep editing
                 </button>
               </div>
@@ -1052,7 +1268,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                 <button
                   type="button"
                   className="btn btn-danger btn-sm"
-                  disabled={!writeEligibility.eligible || writing}
+                  disabled={!writeEligibility.eligible || writing || savingDraft}
                   aria-busy={writing || undefined}
                   onClick={() => void handleSubmit(true)}
                 >
@@ -1061,7 +1277,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={writing}
+                  disabled={writing || savingDraft}
                   onClick={() => setConfirmClearNote(false)}
                 >
                   Cancel
@@ -1072,21 +1288,21 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         </div>
 
         <div className="modal-footer">
-          <button type="button" className="btn" onClick={handleCancel}>
+          <button type="button" className="btn" disabled={writing || savingDraft} onClick={handleCancel}>
             Cancel
           </button>
           <button
             type="button"
             className="btn"
-            disabled={writing}
+            disabled={writing || savingDraft}
             onClick={() => void handleKeepDraftAndClose()}
           >
-            Keep draft &amp; close
+            {savingDraft ? "Saving draft..." : "Keep draft & close"}
           </button>
           <button
             type="button"
             className="btn btn-primary"
-            disabled={!writeEligibility.eligible || writing || !replyTarget.valid}
+            disabled={!writeEligibility.eligible || writing || savingDraft || !replyTarget.valid}
             aria-busy={writing || undefined}
             onClick={() => void handleSubmit(false)}
           >

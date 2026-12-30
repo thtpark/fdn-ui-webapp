@@ -47,6 +47,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     canWrite,
     writing,
     isFounder,
+    canAnnounceGlobal,
     navigate,
     openAnnouncement,
     openHumanHelp,
@@ -353,12 +354,13 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
           <div className="row-between">
             <strong>Messages</strong>
             <div className="row">
-              {isFounder && (
+              {canAnnounceGlobal && (
                 <button
                   type="button"
                   className="btn btn-sm"
                   disabled={writing}
                   title="Announce to all active agents"
+                  aria-label="Announce to all active agents"
                   onClick={() => openAnnouncement({ scope: "global" })}
                 >
                   <Megaphone size={13} />

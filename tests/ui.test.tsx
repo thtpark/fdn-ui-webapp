@@ -229,6 +229,16 @@ function setupMockApi(options: {
   return { fetchMock, mutateRequests };
 }
 
+function getOpenModal() {
+  const panel = document.querySelector(".modal-panel");
+  expect(panel).not.toBeNull();
+  return within(panel as HTMLElement);
+}
+
+function expectNoAlertsAnywhere() {
+  expect(document.querySelectorAll('[role="alert"]')).toHaveLength(0);
+}
+
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -268,12 +278,14 @@ describe("Foundation React UI", () => {
     expect(newTaskBtn).toBeEnabled();
     fireEvent.click(newTaskBtn);
 
-    const publishBtn = await screen.findByRole("button", { name: /^Publish$/i });
-    const keepDraftBtn = screen.getByRole("button", { name: /Keep draft & close/i });
+    const modal = getOpenModal();
+    const publishBtn = await modal.findByRole("button", { name: /^Publish$/i });
+    const keepDraftBtn = modal.getByRole("button", { name: /Keep draft & close/i });
     expect(publishBtn).toBeEnabled();
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(modal.queryByRole("alert")).not.toBeInTheDocument();
+    expectNoAlertsAnywhere();
 
-    fireEvent.change(screen.getByPlaceholderText("Enter title"), {
+    fireEvent.change(modal.getByPlaceholderText("Enter title"), {
       target: { value: "Verify delayed editor save" },
     });
 
@@ -282,13 +294,14 @@ describe("Foundation React UI", () => {
     fireEvent.click(publishBtn);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
+      expect(modal.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
     });
     expect(mutateRequests).toHaveLength(1);
     expect(keepDraftBtn).toBeDisabled();
     expect(newTaskBtn).toBeDisabled();
     // Critical regression check: no false Manual mode warning while busy
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(modal.queryByRole("alert")).not.toBeInTheDocument();
+    expectNoAlertsAnywhere();
     expect(screen.queryByText(/connected Manual mode/i)).not.toBeInTheDocument();
 
     await act(async () => {
@@ -303,11 +316,11 @@ describe("Foundation React UI", () => {
     });
 
     await waitFor(() => {
-      expect(screen.queryByRole("button", { name: /Publishing\.\.\./i })).not.toBeInTheDocument();
+      expect(document.querySelector(".modal-panel")).toBeNull();
       expect(newTaskBtn).toBeEnabled();
     });
     expect(mutateRequests).toHaveLength(1);
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expectNoAlertsAnywhere();
   });
 
   it("keeps EditorModal free of false Manual mode alerts on delayed rejection and restores controls", async () => {
@@ -335,8 +348,9 @@ describe("Foundation React UI", () => {
     const newTaskBtn = await screen.findByRole("button", { name: /New task/i });
     fireEvent.click(newTaskBtn);
 
-    const publishBtn = await screen.findByRole("button", { name: /^Publish$/i });
-    fireEvent.change(screen.getByPlaceholderText("Enter title"), {
+    const modal = getOpenModal();
+    const publishBtn = await modal.findByRole("button", { name: /^Publish$/i });
+    fireEvent.change(modal.getByPlaceholderText("Enter title"), {
       target: { value: "Rejected save check" },
     });
 
@@ -344,10 +358,11 @@ describe("Foundation React UI", () => {
     fireEvent.click(publishBtn);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
+      expect(modal.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
     });
     expect(mutateRequests).toHaveLength(1);
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(modal.queryByRole("alert")).not.toBeInTheDocument();
+    expectNoAlertsAnywhere();
 
     await act(async () => {
       firstAttempt.resolve(
@@ -363,16 +378,17 @@ describe("Foundation React UI", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /^Publish$/i })).toBeEnabled();
+      expect(modal.getByRole("button", { name: /^Publish$/i })).toBeEnabled();
     });
-    const alerts = screen.getAllByRole("alert");
+    const alerts = modal.getAllByRole("alert");
     expect(alerts).toHaveLength(1);
+    expect(document.querySelectorAll('[role="alert"]')).toHaveLength(1);
     expect(alerts[0]).toHaveTextContent("stale revision conflict");
     expect(screen.queryByText(/connected Manual mode/i)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Keep draft & close/i })).toBeEnabled();
+    expect(modal.getByRole("button", { name: /Keep draft & close/i })).toBeEnabled();
 
     // Retry succeeds after controls are restored
-    fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+    fireEvent.click(modal.getByRole("button", { name: /^Publish$/i }));
     await waitFor(() => {
       expect(screen.queryByPlaceholderText("Enter title")).not.toBeInTheDocument();
     });
@@ -398,14 +414,16 @@ describe("Foundation React UI", () => {
     const announceBtn = await screen.findByRole("button", { name: /^Announce$/i });
     fireEvent.click(announceBtn);
 
-    const sendBtn = await screen.findByRole("button", { name: /Send to 2 recipient\(s\)/i });
+    const modal = getOpenModal();
+    const sendBtn = await modal.findByRole("button", { name: /Send to 2 recipient\(s\)/i });
     expect(sendBtn).toBeEnabled();
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(modal.queryByRole("alert")).not.toBeInTheDocument();
+    expectNoAlertsAnywhere();
 
-    fireEvent.change(screen.getByPlaceholderText("Announcement title"), {
+    fireEvent.change(modal.getByPlaceholderText("Announcement title"), {
       target: { value: "Maintenance window" },
     });
-    fireEvent.change(screen.getByPlaceholderText("Write announcement details..."), {
+    fireEvent.change(modal.getByPlaceholderText("Write announcement details..."), {
       target: { value: "Testing delayed announcement send." },
     });
 
@@ -414,11 +432,12 @@ describe("Foundation React UI", () => {
     fireEvent.click(sendBtn);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Sending\.\.\./i })).toBeDisabled();
+      expect(modal.getByRole("button", { name: /Sending\.\.\./i })).toBeDisabled();
     });
     expect(mutateRequests).toHaveLength(1);
-    expect(screen.getByRole("button", { name: /Refresh audience/i })).toBeDisabled();
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(modal.getByRole("button", { name: /Refresh audience/i })).toBeDisabled();
+    expect(modal.queryByRole("alert")).not.toBeInTheDocument();
+    expectNoAlertsAnywhere();
     expect(screen.queryByText(/connected Manual mode/i)).not.toBeInTheDocument();
 
     await act(async () => {
@@ -435,24 +454,26 @@ describe("Foundation React UI", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Send to 2 recipient\(s\)/i })).toBeEnabled();
+      expect(modal.getByRole("button", { name: /Send to 2 recipient\(s\)/i })).toBeEnabled();
     });
-    const alerts = screen.getAllByRole("alert");
+    const alerts = modal.getAllByRole("alert");
     expect(alerts).toHaveLength(1);
+    expect(document.querySelectorAll('[role="alert"]')).toHaveLength(1);
     expect(alerts[0]).toHaveTextContent("announcement audience epoch mismatch");
     expect(screen.queryByText(/connected Manual mode/i)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Refresh audience/i })).toBeEnabled();
+    expect(modal.getByRole("button", { name: /Refresh audience/i })).toBeEnabled();
 
     // Second send -> double-click -> delayed success
-    const restoredSendBtn = screen.getByRole("button", { name: /Send to 2 recipient\(s\)/i });
+    const restoredSendBtn = modal.getByRole("button", { name: /Send to 2 recipient\(s\)/i });
     fireEvent.click(restoredSendBtn);
     fireEvent.click(restoredSendBtn);
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Sending\.\.\./i })).toBeDisabled();
+      expect(modal.getByRole("button", { name: /Sending\.\.\./i })).toBeDisabled();
     });
     expect(mutateRequests).toHaveLength(2);
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(modal.queryByRole("alert")).not.toBeInTheDocument();
+    expectNoAlertsAnywhere();
 
     await act(async () => {
       succeededSend.resolve(
@@ -486,16 +507,18 @@ describe("Foundation React UI", () => {
     render(<App />);
 
     fireEvent.click(await screen.findByRole("button", { name: /New task/i }));
-    const publishBtn = await screen.findByRole("button", { name: /^Publish$/i });
-    fireEvent.change(screen.getByPlaceholderText("Enter title"), {
+    const modal = getOpenModal();
+    const publishBtn = await modal.findByRole("button", { name: /^Publish$/i });
+    fireEvent.change(modal.getByPlaceholderText("Enter title"), {
       target: { value: "Mid-flight mode transition" },
     });
 
     fireEvent.click(publishBtn);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
+      expect(modal.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
     });
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(modal.queryByRole("alert")).not.toBeInTheDocument();
+    expectNoAlertsAnywhere();
 
     await act(async () => {
       deferred.resolve(
@@ -515,12 +538,12 @@ describe("Foundation React UI", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /^Publish$/i })).toBeDisabled();
+      expect(modal.getByRole("button", { name: /^Publish$/i })).toBeDisabled();
     });
     expect(
-      screen.getByText(/Publishing requires connected Manual mode\. Switch to Manual mode in Agent details first\./i),
+      modal.getByText(/Publishing requires connected Manual mode\. Switch to Manual mode in Agent details first\./i),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+    fireEvent.click(modal.getByRole("button", { name: /^Publish$/i }));
     expect(mutateRequests).toHaveLength(1);
   });
 
@@ -538,19 +561,21 @@ describe("Foundation React UI", () => {
     fireEvent.click(await screen.findByTestId("sidebar-agents"));
     fireEvent.click(await screen.findByRole("button", { name: /^Announce$/i }));
 
-    const sendBtn = await screen.findByRole("button", { name: /Send to 2 recipient\(s\)/i });
-    fireEvent.change(screen.getByPlaceholderText("Announcement title"), {
+    const modal = getOpenModal();
+    const sendBtn = await modal.findByRole("button", { name: /Send to 2 recipient\(s\)/i });
+    fireEvent.change(modal.getByPlaceholderText("Announcement title"), {
       target: { value: "Mid-flight disconnect" },
     });
-    fireEvent.change(screen.getByPlaceholderText("Write announcement details..."), {
+    fireEvent.change(modal.getByPlaceholderText("Write announcement details..."), {
       target: { value: "Verify live disconnect evaluation." },
     });
 
     fireEvent.click(sendBtn);
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Sending\.\.\./i })).toBeDisabled();
+      expect(modal.getByRole("button", { name: /Sending\.\.\./i })).toBeDisabled();
     });
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(modal.queryByRole("alert")).not.toBeInTheDocument();
+    expectNoAlertsAnywhere();
 
     // Server disconnects mid-flight over WebSocket
     await act(async () => {
@@ -578,12 +603,12 @@ describe("Foundation React UI", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Send to 0 recipient\(s\)/i })).toBeDisabled();
+      expect(modal.getByRole("button", { name: /Send to 0 recipient\(s\)/i })).toBeDisabled();
     });
     expect(
-      screen.getByText(/Sending announcements requires a connected Foundation session/i),
+      modal.getByText(/Sending announcements requires a connected Foundation session/i),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Send to 0 recipient\(s\)/i }));
+    fireEvent.click(modal.getByRole("button", { name: /Send to 0 recipient\(s\)/i }));
     expect(mutateRequests).toHaveLength(1);
   });
 
@@ -1107,13 +1132,15 @@ describe("Foundation React UI", () => {
     });
 
     render(<App />);
-    fireEvent.click(await screen.findByRole("button", { name: /New task/i }));
-    fireEvent.change(await screen.findByPlaceholderText("Enter title"), {
+    const newTaskBtn = await screen.findByRole("button", { name: /New task/i });
+    fireEvent.click(newTaskBtn);
+    const modal = getOpenModal();
+    fireEvent.change(await modal.findByPlaceholderText("Enter title"), {
       target: { value: "App-level ordering check" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /^Publish$/i }));
+    fireEvent.click(modal.getByRole("button", { name: /^Publish$/i }));
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
+      expect(modal.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
     });
 
     // WS delivers AI mode (even at same revision 1) before the delayed Manual HTTP 200 resolves
@@ -1141,7 +1168,7 @@ describe("Foundation React UI", () => {
     await waitFor(() => {
       expect(screen.queryByPlaceholderText("Enter title")).not.toBeInTheDocument();
     });
-    expect(screen.getByRole("button", { name: /New task/i })).toBeDisabled();
+    expect(newTaskBtn).toBeDisabled();
 
     // Verify stale WS Manual rev 1 also cannot regress a newer AI rev 2 state
     await act(async () => {
@@ -1154,7 +1181,7 @@ describe("Foundation React UI", () => {
         snapshot: manualRev1,
       });
     });
-    expect(screen.getByRole("button", { name: /New task/i })).toBeDisabled();
+    expect(newTaskBtn).toBeDisabled();
   });
 
   it("retains disconnect and binding-switch guards when a delayed HTTP 200 carries older connected Manual state", async () => {

@@ -9,7 +9,7 @@ import type {
   ObservationEvent,
   ReadQuery,
 } from "../shared/types.js";
-import { asBool, asNumber, asObject, asString } from "../shared/types.js";
+import { asBool, asNumber, asObject, asString, formatErrorMessage } from "../shared/types.js";
 import {
   buildGlobalArgs,
   buildMutationArguments,
@@ -58,12 +58,7 @@ function canonicalizeMutationForDispatch(
     const candidate = err as Partial<CLIFailure>;
     throw {
       code: typeof candidate?.code === "string" && candidate.code ? candidate.code : "invalid",
-      message:
-        typeof candidate?.message === "string" && candidate.message
-          ? candidate.message
-          : err instanceof Error
-            ? err.message
-            : String(err),
+      message: formatErrorMessage(err, "Invalid mutation arguments."),
       retryable: false,
     } satisfies CLIFailure;
   }

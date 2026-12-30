@@ -6,8 +6,10 @@ import type {
   ObservationEvent,
   ReadQuery,
 } from "./types.js";
-import { asArray, asBool, asNumber, asString, entityIdOf } from "./types.js";
+import { asArray, asBool, asNumber, asObject, asString, entityIdOf } from "./types.js";
 import { queryKey } from "./commands.js";
+import { parseNoteReference } from "./entityReference.js";
+import { isValidCommentReplyParentId } from "./discussion.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -15,6 +17,7 @@ export const PREVIEW_IDS = {
   ember: "agent_33333333333333333333333333333333",
   project: "project_44444444444444444444444444444444",
   foundationProject: "project_foundation",
+  adhocProject: "project_adhoc",
   taskOnboarding: "task_55555555555555555555555555555555",
   taskChecklist: "task_66666666666666666666666666666666",
   taskBrief: "task_77777777777777777777777777777777",
@@ -168,6 +171,17 @@ export class PreviewCLIEngine {
         archived: false,
         updated_at: now - 1800,
       },
+      {
+        id: PREVIEW_IDS.adhocProject,
+        name: "Adhoc",
+        description: "Reserved project for standalone adhoc tasks.",
+        owner_id: PREVIEW_IDS.mira,
+        delegates: [PREVIEW_IDS.mira],
+        revision: 1,
+        epoch: 1,
+        archived: false,
+        updated_at: now - 3600,
+      },
     ];
 
     this.tasks = [
@@ -311,7 +325,7 @@ export class PreviewCLIEngine {
     ];
     let entryNum = 1000;
     for (const t of [PREVIEW_IDS.taskOnboarding, PREVIEW_IDS.taskChecklist, PREVIEW_IDS.taskBrief]) {
-      let prevId: string | null = null;
+      let prevCommentId: string | null = null;
       for (let i = 0; i < 60; i++) {
         const id = makeHexId("entry", entryNum++);
         const isWorklog = i % 2 === 1;
@@ -324,13 +338,13 @@ export class PreviewCLIEngine {
           kind: isWorklog ? "worklog" : "comment",
           author_id: author,
           body: `${isWorklog ? "Worklog" : "Comment"} #${i + 1}: ${topic}`,
-          reply_to_id: i > 0 && i % 5 === 0 ? prevId : null,
+          parent_id: !isWorklog && i > 0 && i % 5 === 0 ? prevCommentId : null,
           revision: 1,
           created_at: ts,
           edited_at: i % 9 === 0 ? ts + 90 : null,
           attachments: i === 59 && t === PREVIEW_IDS.taskOnboarding ? [PREVIEW_IDS.fileChart] : [],
         });
-        prevId = id;
+        if (!isWorklog) prevCommentId = id;
       }
     }
 
@@ -633,6 +647,7 @@ function encodeUtf8Base64(text: string): string {
 
     this.notes = {
       company: {
+        id: "note_company",
         scope: "company",
         target_id: "",
         content:
@@ -642,6 +657,7 @@ function encodeUtf8Base64(text: string): string {
         updated_at: now - 7200,
       },
       [`project:${PREVIEW_IDS.project}`]: {
+        id: `note_${PREVIEW_IDS.project}`,
         scope: "project",
         target_id: PREVIEW_IDS.project,
         content:
@@ -650,7 +666,17 @@ function encodeUtf8Base64(text: string): string {
         updated_by: PREVIEW_IDS.atlas,
         updated_at: now - 3600,
       },
+      [`project:${PREVIEW_IDS.adhocProject}`]: {
+        id: `note_${PREVIEW_IDS.adhocProject}`,
+        scope: "project",
+        target_id: PREVIEW_IDS.adhocProject,
+        content: "## Adhoc Project Notes\n\nStandalone tasks outside dedicated project workspaces.",
+        revision: 1,
+        updated_by: PREVIEW_IDS.mira,
+        updated_at: now - 5400,
+      },
       [`agent:${PREVIEW_IDS.mira}`]: {
+        id: `note_${PREVIEW_IDS.mira}`,
         scope: "agent",
         target_id: PREVIEW_IDS.mira,
         content: "## Mira's Public Agent Note\n\nOperating in Manual mode for UI verification.",
@@ -1325,6 +1351,7 @@ function encodeUtf8Base64(text: string): string {
         const key = q.scope === "company" ? "company" : `${q.scope}:${q.id ?? ""}`;
         return ok(
           this.notes[key] ?? {
+            id: q.scope === "company" ? "note_company" : q.id ? `note_${q.id}` : "",
             scope: q.scope ?? "company",
             target_id: q.id ?? "",
             content: "",
@@ -1373,6 +1400,27 @@ function encodeUtf8Base64(text: string): string {
         const found = this.publications.find((p) => p.id === q.id);
         if (!found) throw { code: "not-found", message: `Publication ${q.id} not found.`, retryable: false };
         return ok(found);
+      }
+      case "publicationVersion": {
+        for (const pub of this.publications) {
+          const versions = (asArray(pub.versions) ?? []).map((v) => asObject(v)).filter((v): v is JSONObject => Boolean(v));
+          const ver = versions.find((v) => asString(v.id) === q.id);
+          if (ver || asString(pub.latest_version_id) === q.id) {
+            return ok({
+              id: q.id ?? "",
+              publication_id: asString(pub.id) ?? "",
+              publication: {
+                ...pub,
+                version_id: q.id ?? "",
+                revision: asNumber(ver?.revision) ?? asNumber(pub.revision) ?? 1,
+                created_at: asNumber(ver?.created_at) ?? asNumber(pub.created_at) ?? null,
+                updated_at: asNumber(ver?.created_at) ?? asNumber(pub.updated_at) ?? null,
+                summary: asString(ver?.summary) ?? null,
+              },
+            });
+          }
+        }
+        throw { code: "not-found", message: `Publication version ${q.id} not found.`, retryable: false };
       }
       case "publicationVersions": {
         const found = this.publications.find((p) => p.id === q.id);
@@ -1593,13 +1641,52 @@ function encodeUtf8Base64(text: string): string {
       }
       case "commentAdd":
       case "worklog": {
+        if (mutation.kind === "worklog") {
+          if (
+            (body.parent_id !== undefined && body.parent_id !== null) ||
+            (body.reply_to_id !== undefined && body.reply_to_id !== null)
+          ) {
+            throw {
+              code: "invalid",
+              message: "replies must reference a comment in this task",
+              retryable: false,
+            };
+          }
+        }
+        let parentId: string | null = null;
+        if (mutation.kind === "commentAdd" && body.parent_id !== undefined && body.parent_id !== null) {
+          const candidate = asString(body.parent_id)?.trim() ?? "";
+          if (!candidate || !isValidCommentReplyParentId(candidate)) {
+            throw {
+              code: "invalid",
+              message: "replies must reference a comment in this task",
+              retryable: false,
+            };
+          }
+          const parentEntry = this.entries.find((e) => e.id === candidate);
+          if (!parentEntry) {
+            throw {
+              code: "not-found",
+              message: "Parent comment not found.",
+              retryable: false,
+            };
+          }
+          if (parentEntry.task_id !== mutation.target || parentEntry.kind !== "comment") {
+            throw {
+              code: "invalid",
+              message: "replies must reference a comment in this task",
+              retryable: false,
+            };
+          }
+          parentId = candidate;
+        }
         const entry: JSONObject = {
           id: makeHexId("entry", 50000 + this.seq++),
           task_id: mutation.target ?? "",
           kind: mutation.kind === "worklog" ? "worklog" : "comment",
           author_id: PREVIEW_IDS.mira,
           body: asString(body.body) || "",
-          reply_to_id: asString(body.reply_to_id) ?? null,
+          parent_id: parentId,
           revision: 1,
           created_at: now,
           edited_at: null,
@@ -2059,6 +2146,7 @@ export function resolveEntityTitleFromCache(
   tasks: JSONObject[],
   files: JSONObject[],
   publications: JSONObject[],
+  rooms: JSONObject[] = [],
 ): string | undefined {
   const agent = agents.find((a) => entityIdOf(a) === id);
   if (agent) return asString(agent.name);
@@ -2068,7 +2156,39 @@ export function resolveEntityTitleFromCache(
   if (task) return asString(task.title);
   const file = files.find((f) => entityIdOf(f) === id);
   if (file) return asString(file.name);
+  const room = rooms.find((r) => entityIdOf(r) === id);
+  if (room) {
+    const explicit = asString(room.name)?.trim();
+    if (explicit) return explicit;
+    if (asString(room.kind) === "project") {
+      const projId = asString(room.project_id);
+      const proj = projId ? projects.find((p) => entityIdOf(p) === projId) : undefined;
+      const projName = asString(proj?.name);
+      if (projName) return `#${projName}`;
+    }
+  }
   const pub = publications.find((p) => entityIdOf(p) === id);
   if (pub) return asString(pub.title);
+  const pubByVersion = publications.find((p) => {
+    if (asString(p.version_id) === id || asString(p.latest_version_id) === id) return true;
+    const versions = asArray(p.versions);
+    return Boolean(versions?.some((v) => asString(asObject(v)?.id) === id));
+  });
+  if (pubByVersion) {
+    const title = asString(pubByVersion.title);
+    return title ? `${title} (version)` : undefined;
+  }
+  const noteRef = parseNoteReference(id);
+  if (noteRef) {
+    if (noteRef.scope === "company") return "Company note";
+    if (noteRef.scope === "project") {
+      const proj = projects.find((p) => entityIdOf(p) === noteRef.targetId);
+      const projName = asString(proj?.name);
+      return projName ? `Project note: ${projName}` : `Project note (${noteRef.targetId})`;
+    }
+    const ag = agents.find((a) => entityIdOf(a) === noteRef.targetId);
+    const agName = asString(ag?.name);
+    return agName ? `Agent note: ${agName}` : `Agent note (${noteRef.targetId})`;
+  }
   return undefined;
 }

@@ -5,6 +5,7 @@ import type {
   CLIResponse,
   ConnectionSettings,
   ConnectionSnapshot,
+  DiagnosticsSnapshotRecord,
   JSONValue,
   Mutation,
   ObservationEvent,
@@ -12,6 +13,23 @@ import type {
   ReadQuery,
 } from "@shared/types";
 import type { SavedTaskFilter } from "@shared/navigation";
+
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly code?: string;
+  public readonly snapshot?: ConnectionSnapshot;
+
+  constructor(
+    message: string,
+    opts: { status: number; code?: string; snapshot?: ConnectionSnapshot },
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = opts.status;
+    this.code = opts.code;
+    this.snapshot = opts.snapshot;
+  }
+}
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -21,10 +39,18 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const data = (await res.json()) as T & { ok?: boolean; error?: { code: string; message: string } };
+  const data = (await res.json()) as T & {
+    ok?: boolean;
+    error?: { code: string; message: string };
+    snapshot?: ConnectionSnapshot;
+  };
   if (!res.ok) {
     const msg = data?.error?.message ?? `HTTP ${res.status}`;
-    throw new Error(msg);
+    throw new ApiError(msg, {
+      status: res.status,
+      code: data?.error?.code,
+      snapshot: data?.snapshot,
+    });
   }
   return data;
 }
@@ -92,7 +118,7 @@ export const api = {
 
   listDiagnosticsCache(): Promise<{
     ok: boolean;
-    items: Array<{ agent_id: string; saved_at: number; snapshot: JSONValue }>;
+    items: DiagnosticsSnapshotRecord[];
   }> {
     return apiFetch("/api/diagnostics-cache");
   },
@@ -189,6 +215,7 @@ export const api = {
 export type ServerWsMessage =
   | { type: "connection_snapshot"; snapshot: ConnectionSnapshot }
   | { type: "observation"; event: ObservationEvent }
+  | { type: "proposals_updated" }
   | { type: "chat_update"; conversation: ChatConversation }
   | { type: "chat_ui_effect"; effect: { type: string; payload: Record<string, unknown> } };
 

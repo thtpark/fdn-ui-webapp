@@ -1,7 +1,13 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
+import {
+  formatDiscussionParentId,
+  inspectCommentReplyTarget,
+  INVALID_REPLY_PARENT_ERROR,
+} from "@shared/discussion";
 import type { EditorRequest, Mutation, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString } from "@shared/types";
+import { getManualWriteEligibility } from "@shared/writePolicy";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
@@ -52,14 +58,30 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     agents,
     projects,
     snapshot,
-    manualAvailable,
     writing,
     getResource,
     loadResource,
   } = useApp();
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const init = request.initial ?? {};
-  const draftKey = request.draftKey ?? `${request.kind}:${request.target ?? "new"}`;
+  const replyTarget =
+    request.kind === "commentAdd"
+      ? inspectCommentReplyTarget(init)
+      : { hasParent: false, valid: true as const };
+  const draftKey =
+    request.draftKey ??
+    (request.kind === "commentAdd" && replyTarget.hasParent && replyTarget.valid && replyTarget.parentId
+      ? `commentReply:${request.target ?? "new"}:${replyTarget.parentId}`
+      : `${request.kind}:${request.target ?? "new"}`);
 
   const [title, setTitle] = useState(asString(init.title) ?? asString(init.name) ?? "");
   const [body, setBody] = useState(
@@ -121,12 +143,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const modelOptionsState = getResource({ kind: "modelOptions", id: modelTargetId });
   useEffect(() => {
     if (
+      snapshot.connected &&
       ["taskCreate", "taskProvider", "agentPreferences", "localPreferences"].includes(request.kind) &&
       modelTargetId
     ) {
       void loadResource({ kind: "modelOptions", id: modelTargetId });
     }
-  }, [request.kind, modelTargetId]);
+  }, [request.kind, modelTargetId, snapshot.connected]);
 
   const authenticatedModels = (() => {
     const computers = asArray(asObject(modelOptionsState.value)?.computers) ?? [];
@@ -183,8 +206,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     request.kind,
   );
 
-  const modeAllowed =
-    request.kind === "agentMode" || request.kind === "knowledgeEdit" ? true : manualAvailable;
+  const writeEligibility = getManualWriteEligibility(snapshot, {
+    actionLabel: "Publishing",
+    allowInAiMode: request.kind === "agentMode" || request.kind === "knowledgeEdit",
+    requireFounder: ["agentMode", "usageReset", "signInRequest"].includes(request.kind),
+  });
 
   const buildMutation = (): { mutation: Mutation; refresh: ReadQuery[] } => {
     const t = request.target ?? "";
@@ -315,8 +341,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         };
       case "commentAdd": {
         const fields: Record<string, string | string[]> = { body, attachment_ids: [] };
-        const parentId = asString(init.parent_id) ?? asString(init.reply_to_id);
-        if (parentId) fields.parent_id = parentId;
+        if (replyTarget.hasParent && replyTarget.valid && replyTarget.parentId) {
+          fields.parent_id = replyTarget.parentId;
+        }
         return {
           mutation: {
             kind: "commentAdd",
@@ -508,7 +535,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   };
 
   const handleSubmit = async (bypassEmptyNote = false) => {
+    if (!writeEligibility.eligible || writing || submittingRef.current) {
+      return;
+    }
     setError(null);
+    if (request.kind === "commentAdd" && !replyTarget.valid) {
+      setError(replyTarget.error ?? INVALID_REPLY_PARENT_ERROR);
+      return;
+    }
     if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
       setConfirmClearNote(true);
       return;
@@ -521,12 +555,18 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       setError("Please confirm the acknowledgement checkbox before publishing.");
       return;
     }
-    const { mutation, refresh } = buildMutation();
-    const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
-    if (res.ok) {
-      closeEditor();
-    } else {
-      setError(res.error ?? "Failed to publish change.");
+    submittingRef.current = true;
+    try {
+      const { mutation, refresh } = buildMutation();
+      const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
+      if (!mountedRef.current) return;
+      if (res.ok) {
+        closeEditor();
+      } else if (!res.ignoredBusy) {
+        setError(res.error ?? "Failed to publish change.");
+      }
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -536,6 +576,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         <div className="modal-header">
           <div>
             <strong>{editorTitle(request)}</strong>
+            {request.kind === "commentAdd" && replyTarget.hasParent && replyTarget.valid && replyTarget.parentId && (
+              <div className="small muted" data-reply-parent-id={replyTarget.parentId}>
+                Replying to comment <code className="inline-code">{formatDiscussionParentId(replyTarget.parentId)}</code>
+              </div>
+            )}
             {request.revision !== undefined && (
               <div className="small muted">Expected revision: {request.revision}</div>
             )}
@@ -551,10 +596,19 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
               Restored unpublished private draft for this identity.
             </div>
           )}
-          {!modeAllowed && (
-            <ErrorNotice message="Publishing requires connected Manual mode. Switch to Manual mode in Agent details first." />
+          {!writeEligibility.eligible && writeEligibility.reason && (
+            <ErrorNotice message={writeEligibility.reason} />
           )}
-          {error && <ErrorNotice message={error} />}
+          {request.kind === "commentAdd" && !replyTarget.valid && (
+            <ErrorNotice message={replyTarget.error ?? INVALID_REPLY_PARENT_ERROR} />
+          )}
+          {error &&
+            error !== writeEligibility.reason &&
+            !(
+              request.kind === "commentAdd" &&
+              !replyTarget.valid &&
+              error === (replyTarget.error ?? INVALID_REPLY_PARENT_ERROR)
+            ) && <ErrorNotice message={error} />}
 
           {["taskCreate", "taskEdit", "projectCreate", "projectEdit", "knowledgeEdit", "publicationCreate", "publicationEdit", "workspaceBind"].includes(request.kind) && (
             <div className="field-group">
@@ -850,10 +904,21 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
               <strong>Clear shared note content?</strong>
               <p className="small muted">Publishing empty content will clear the shared note.</p>
               <div className="row">
-                <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleSubmit(true)}>
-                  Confirm clear
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={!writeEligibility.eligible || writing}
+                  aria-busy={writing || undefined}
+                  onClick={() => void handleSubmit(true)}
+                >
+                  {writing ? "Publishing..." : "Confirm clear"}
                 </button>
-                <button type="button" className="btn btn-sm" onClick={() => setConfirmClearNote(false)}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={writing}
+                  onClick={() => setConfirmClearNote(false)}
+                >
                   Cancel
                 </button>
               </div>
@@ -865,13 +930,19 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           <button type="button" className="btn" onClick={handleCancel}>
             Cancel
           </button>
-          <button type="button" className="btn" onClick={() => void handleKeepDraftAndClose()}>
+          <button
+            type="button"
+            className="btn"
+            disabled={writing}
+            onClick={() => void handleKeepDraftAndClose()}
+          >
             Keep draft &amp; close
           </button>
           <button
             type="button"
             className="btn btn-primary"
-            disabled={!modeAllowed || writing}
+            disabled={!writeEligibility.eligible || writing || !replyTarget.valid}
+            aria-busy={writing || undefined}
             onClick={() => void handleSubmit(false)}
           >
             {writing ? "Publishing..." : "Publish"}

@@ -1,10 +1,15 @@
 import React, { useState } from "react";
 import { ShieldCheck, Terminal, X } from "lucide-react";
+import { getManualWriteEligibility } from "@shared/writePolicy";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
 
 export const AgentAdditionModal: React.FC = () => {
-  const { setShowAgentAddition, openProtectedTerminal, manualAvailable, isFounder } = useApp();
+  const { setShowAgentAddition, openProtectedTerminal, snapshot, writing } = useApp();
+  const writeEligibility = getManualWriteEligibility(snapshot, {
+    actionLabel: "Adding an agent",
+    requireFounder: true,
+  });
   const [name, setName] = useState("");
   const [host, setHost] = useState("");
   const [port, setPort] = useState("22");
@@ -85,8 +90,8 @@ export const AgentAdditionModal: React.FC = () => {
         </div>
 
         <div className="modal-body">
-          {(!isFounder || !manualAvailable) && (
-            <ErrorNotice message="Adding an agent requires an authenticated Founder in Manual mode." />
+          {!writeEligibility.eligible && writeEligibility.reason && (
+            <ErrorNotice message={writeEligibility.reason} />
           )}
           {error && <ErrorNotice message={error} />}
 
@@ -179,7 +184,7 @@ export const AgentAdditionModal: React.FC = () => {
           <button
             type="button"
             className="btn btn-primary"
-            disabled={!isFounder || !manualAvailable}
+            disabled={!writeEligibility.eligible || writing}
             onClick={handleLaunch}
           >
             <Terminal size={14} />

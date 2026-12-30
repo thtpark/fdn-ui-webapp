@@ -25,9 +25,9 @@ import {
   type WorkspaceRoute,
   type WorkspaceSection,
 } from "@shared/navigation";
-import { parseEntityId, type EntityReference } from "@shared/entityReference";
+import { parseEntityId, parseNoteReference, type EntityReference } from "@shared/entityReference";
 import { resolveEntityTitleFromCache } from "@shared/previewData";
-import { api, connectEventSocket } from "../api/client";
+import { api, ApiError, connectEventSocket } from "../api/client";
 
 declare global {
   interface Window {
@@ -69,6 +69,7 @@ export interface AppContextValue {
   setSelectedTaskId: (id: string | undefined) => void;
   selectedRoomId: string | undefined;
   setSelectedRoomId: (id: string | undefined) => void;
+  roomNavigationSeq: number;
   selectedChatId: string | undefined;
   setSelectedChatId: (id: string | undefined) => void;
   selectedAgentId: string | undefined;
@@ -77,6 +78,10 @@ export interface AppContextValue {
   setSelectedProjectId: (id: string | undefined) => void;
   selectedFileId: string | undefined;
   setSelectedFileId: (id: string | undefined) => void;
+  selectedNoteScope: "company" | "project" | "agent";
+  setSelectedNoteScope: (scope: "company" | "project" | "agent") => void;
+  selectedNoteTarget: string;
+  setSelectedNoteTarget: (target: string) => void;
   selectedReference: EntityReference | null;
   openEntityReference: (ref: EntityReference) => void;
   taskTab: "focus" | "board" | "list";
@@ -102,7 +107,13 @@ export interface AppContextValue {
   executeMutation: (
     mutation: Mutation,
     opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-  ) => Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }>;
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    operationId?: string;
+    result?: JSONValue;
+    ignoredBusy?: boolean;
+  }>;
   acknowledgeRoomRead: (roomId: string, upToMessageId?: string) => Promise<void>;
   proposals: ProposalRecord[];
   refreshProposals: () => Promise<void>;
@@ -115,6 +126,7 @@ export interface AppContextValue {
   publications: JSONObject[];
   totalUnreadMessages: number;
   manualAvailable: boolean;
+  canWrite: boolean;
   isFounder: boolean;
   resolveEntityLabel: (id: string) => string;
   resolveAgentByName: (name: string) => EntityReference | null;
@@ -152,18 +164,137 @@ export interface AppContextValue {
 
 const EMPTY_RESOURCE: ResourceState = { loading: false, warnings: [] };
 
+export function snapshotBindingKey(snap: ConnectionSnapshot): string | null {
+  if (!snap.connected || !snap.binding) return null;
+  return JSON.stringify([
+    snap.preview,
+    snap.binding.instance_id,
+    snap.binding.agent_id,
+    snap.binding.device_id,
+    snap.binding.generation,
+  ]);
+}
+
+function actorSnapshotsEqual(
+  a: ConnectionSnapshot["actor"],
+  b: ConnectionSnapshot["actor"],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.mode === b.mode &&
+    a.revision === b.revision &&
+    a.founder === b.founder &&
+    a.active === b.active
+  );
+}
+
+function sameBindingSnapshotStateEqual(a: ConnectionSnapshot, b: ConnectionSnapshot): boolean {
+  if (a === b) return true;
+  if (
+    a.connected !== b.connected ||
+    a.preview !== b.preview ||
+    a.unresolvedCount !== b.unresolvedCount
+  ) {
+    return false;
+  }
+  if (snapshotBindingKey(a) !== snapshotBindingKey(b)) return false;
+  if (!actorSnapshotsEqual(a.actor, b.actor)) return false;
+  if (a.availableCommands.length !== b.availableCommands.length) return false;
+  for (let i = 0; i < a.availableCommands.length; i += 1) {
+    if (a.availableCommands[i] !== b.availableCommands[i]) return false;
+  }
+  return true;
+}
+
+export function reconcileSameBindingSnapshot(
+  current: ConnectionSnapshot,
+  incoming: ConnectionSnapshot,
+  options?: { preferCurrentOnEqualRevision?: boolean },
+): ConnectionSnapshot {
+  if (!current.connected || !incoming.connected) {
+    return current;
+  }
+  const currentKey = snapshotBindingKey(current);
+  const incomingKey = snapshotBindingKey(incoming);
+  if (!currentKey || currentKey !== incomingKey) {
+    return current;
+  }
+  const curActor = current.actor;
+  const incActor = incoming.actor;
+  if (curActor && !incActor) {
+    return current;
+  }
+  if (!curActor && incActor) {
+    return incoming;
+  }
+  if (curActor && incActor) {
+    if (curActor.id !== incActor.id) {
+      return current;
+    }
+    if (incActor.revision < curActor.revision) {
+      return current;
+    }
+    if (incActor.revision > curActor.revision) {
+      return incoming;
+    }
+    if (options?.preferCurrentOnEqualRevision) {
+      return current;
+    }
+  }
+  return incoming;
+}
+
+function shouldAcceptSendAckConversation(
+  existing: ChatConversation | undefined,
+  incoming: ChatConversation,
+): boolean {
+  if (!existing) return true;
+  if (existing.turns.length < incoming.turns.length) return true;
+  if (existing.turns.length > incoming.turns.length) return false;
+  const curTurn = existing.turns[existing.turns.length - 1];
+  const incTurn = incoming.turns[incoming.turns.length - 1];
+  if (!curTurn || !incTurn) return true;
+  if (curTurn.id !== incTurn.id) return incoming.updatedAt >= existing.updatedAt;
+  if (curTurn.state !== "running" && incTurn.state === "running") return false;
+  if (curTurn.actions.length > incTurn.actions.length) return false;
+  if (curTurn.pendingConfirmation && !incTurn.pendingConfirmation) return false;
+  if ((curTurn.reply && !incTurn.reply) || (curTurn.error && !incTurn.error)) return false;
+  if (curTurn.completedAt && !incTurn.completedAt) return false;
+  const curProgressed = curTurn.actions.some((act, idx) => {
+    const incAct = incTurn.actions[idx];
+    return (
+      !incAct ||
+      (incAct.state === "running" && act.state !== "running") ||
+      (incAct.state === "awaiting_confirmation" &&
+        act.state !== "awaiting_confirmation" &&
+        act.state !== "running") ||
+      (Boolean(act.operationId) && !incAct.operationId) ||
+      (Boolean(act.result) && !incAct.result) ||
+      (Boolean(act.detail) && !incAct.detail)
+    );
+  });
+  return !curProgressed;
+}
+
+const INITIAL_SNAPSHOT: ConnectionSnapshot = {
+  connected: false,
+  preview: false,
+  settings: { executable: "/usr/local/bin/agent-cli", configuration: "" },
+  availableCommands: [],
+  unresolvedCount: 0,
+};
+
 const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [snapshot, setSnapshot] = useState<ConnectionSnapshot>({
-    connected: false,
-    preview: false,
-    settings: { executable: "/usr/local/bin/agent-cli", configuration: "" },
-    availableCommands: [],
-    unresolvedCount: 0,
-  });
+  const [snapshot, setSnapshot] = useState<ConnectionSnapshot>(INITIAL_SNAPSHOT);
+  const snapshotRef = useRef<ConnectionSnapshot>(INITIAL_SNAPSHOT);
   const [connecting, setConnecting] = useState(false);
   const [writing, setWriting] = useState(false);
+  const writingRef = useRef(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -198,10 +329,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [history, setHistory] = useState<WorkspaceRoute[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | undefined>();
   const [selectedRoomId, setSelectedRoomId] = useState<string | undefined>();
+  const [roomNavigationSeq, setRoomNavigationSeq] = useState(0);
   const [selectedChatId, setSelectedChatId] = useState<string | undefined>();
   const [selectedAgentId, setSelectedAgentId] = useState<string | undefined>();
   const [selectedProjectId, setSelectedProjectId] = useState<string | undefined>();
   const [selectedFileId, setSelectedFileId] = useState<string | undefined>();
+  const [selectedNoteScope, setSelectedNoteScope] = useState<"company" | "project" | "agent">("company");
+  const [selectedNoteTarget, setSelectedNoteTarget] = useState<string>("");
   const [selectedReference, setSelectedReference] = useState<EntityReference | null>(null);
   const [taskTab, setTaskTab] = useState<"focus" | "board" | "list">("focus");
   const [taskFilters, setTaskFilters] = useState<TaskFilters>(DEFAULT_TASK_FILTERS);
@@ -213,6 +347,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Resources & Proposals
   const [resources, setResources] = useState<Record<string, ResourceState>>({});
   const [proposals, setProposals] = useState<ProposalRecord[]>([]);
+  const bindingKeyRef = useRef<string | null>(null);
+  const connectionSeqRef = useRef(0);
+  const wsSnapshotSeqRef = useRef(0);
 
   // Founder Chat
   const [chatProviders, setChatProviders] = useState<ChatProviderOption[]>([]);
@@ -220,6 +357,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Modals / Sheets
   const [editorRequest, setEditorRequest] = useState<EditorRequest | null>(null);
+  const editorSeqRef = useRef(0);
   const [announcementRequest, setAnnouncementRequest] = useState<AnnouncementRequest | null>(null);
   const [showAgentAddition, setShowAgentAddition] = useState(false);
   const [humanHelpRequest, setHumanHelpRequest] = useState<HumanHelpRequest | null>(null);
@@ -237,6 +375,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     referenceId: selectedReference?.id,
     diagnosticsAgentId,
     usageAgentId,
+    noteScope: selectedNoteScope,
+    noteTarget: selectedNoteTarget,
     taskTab,
     roomFilter,
   };
@@ -245,11 +385,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setHistory((prev) => [...prev.slice(-30), currentRouteRef.current]);
     setSection(nextSection);
     if (opts?.taskId !== undefined) setSelectedTaskId(opts.taskId);
-    if (opts?.roomId !== undefined) setSelectedRoomId(opts.roomId);
+    if (opts?.roomId !== undefined) {
+      setSelectedRoomId(opts.roomId);
+      setRoomNavigationSeq((n) => n + 1);
+    }
     if (opts?.chatId !== undefined) setSelectedChatId(opts.chatId);
     if (opts?.agentId !== undefined) setSelectedAgentId(opts.agentId);
     if (opts?.projectId !== undefined) setSelectedProjectId(opts.projectId);
     if (opts?.fileId !== undefined) setSelectedFileId(opts.fileId);
+    if (opts?.referenceId !== undefined) {
+      const parsed = parseEntityId(opts.referenceId);
+      if (parsed) setSelectedReference(parsed);
+    }
+    if (opts?.noteScope !== undefined) {
+      setSelectedNoteScope(opts.noteScope);
+      if (opts.noteTarget === undefined && opts.noteScope === "company") {
+        setSelectedNoteTarget("");
+      }
+    }
+    if (opts?.noteTarget !== undefined) setSelectedNoteTarget(opts.noteTarget);
     if (opts?.taskTab !== undefined) setTaskTab(opts.taskTab);
     if (opts?.roomFilter !== undefined) setRoomFilter(opts.roomFilter);
     if (opts?.usageAgentId !== undefined) setUsageAgentId(opts.usageAgentId);
@@ -267,13 +421,37 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSelectedAgentId(last.agentId);
       setSelectedProjectId(last.projectId);
       setSelectedFileId(last.fileId);
+      if (last.noteScope !== undefined) setSelectedNoteScope(last.noteScope);
+      if (last.noteTarget !== undefined) setSelectedNoteTarget(last.noteTarget);
       if (last.taskTab) setTaskTab(last.taskTab);
       if (last.roomFilter) setRoomFilter(last.roomFilter);
       if (last.usageAgentId !== undefined) setUsageAgentId(last.usageAgentId);
       if (last.diagnosticsAgentId !== undefined) setDiagnosticsAgentId(last.diagnosticsAgentId);
-      if (last.referenceId) setSelectedReference(parseEntityId(last.referenceId));
+      setSelectedReference(last.referenceId ? parseEntityId(last.referenceId) : null);
+      if (last.section === "messages" && last.roomId) {
+        setRoomNavigationSeq((n) => n + 1);
+      }
       return prev.slice(0, -1);
     });
+  }, []);
+
+  const resetBindingScopedState = useCallback(() => {
+    setResources({});
+    setProposals([]);
+    setChats([]);
+    setSavedFilters([]);
+    setHistory([]);
+    setSelectedTaskId(undefined);
+    setSelectedRoomId(undefined);
+    setSelectedChatId(undefined);
+    setSelectedAgentId(undefined);
+    setSelectedProjectId(undefined);
+    setSelectedFileId(undefined);
+    setSelectedNoteScope("company");
+    setSelectedNoteTarget("");
+    setSelectedReference(null);
+    setUsageAgentId("");
+    setDiagnosticsAgentId("");
   }, []);
 
   const getResource = useCallback(
@@ -283,6 +461,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loadResource = useCallback(async (q: ReadQuery): Promise<ResourceState> => {
     const key = queryKey(q);
+    const keyAtStart = bindingKeyRef.current;
+    const seqAtStart = connectionSeqRef.current;
     setResources((prev) => ({
       ...prev,
       [key]: { ...(prev[key] ?? EMPTY_RESOURCE), loading: true, failure: undefined },
@@ -295,29 +475,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         value: response.data,
         warnings: response.warnings ?? [],
       };
-      setResources((prev) => ({ ...prev, [key]: next }));
+      if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
+        setResources((prev) => ({ ...prev, [key]: next }));
+      }
       return next;
     } catch (err) {
       const failure = err instanceof Error ? err.message : String(err);
       let nextState: ResourceState = { loading: false, failure, warnings: [] };
-      setResources((prev) => {
-        nextState = {
-          loading: false,
-          value: prev[key]?.value,
-          loadedAt: prev[key]?.loadedAt,
-          failure,
-          warnings: [],
-        };
-        return { ...prev, [key]: nextState };
-      });
+      if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
+        setResources((prev) => {
+          nextState = {
+            loading: false,
+            value: prev[key]?.value,
+            loadedAt: prev[key]?.loadedAt,
+            failure,
+            warnings: [],
+          };
+          return { ...prev, [key]: nextState };
+        });
+      }
       return nextState;
     }
   }, []);
 
   const refreshProposals = useCallback(async () => {
+    const keyAtStart = bindingKeyRef.current;
+    const seqAtStart = connectionSeqRef.current;
+    if (!keyAtStart) {
+      setProposals([]);
+      return;
+    }
     try {
       const res = await api.listProposals();
-      setProposals(res.items);
+      if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
+        setProposals(res.items);
+      }
     } catch {
       // Ignore
     }
@@ -420,15 +612,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setConnectionError(null);
       try {
         const res = await api.connect(opts);
+        const nextKey = snapshotBindingKey(res.snapshot);
+        bindingKeyRef.current = nextKey;
+        connectionSeqRef.current += 1;
+        wsSnapshotSeqRef.current += 1;
+        const seqAtConnect = connectionSeqRef.current;
+        resetBindingScopedState();
+        snapshotRef.current = res.snapshot;
         setSnapshot(res.snapshot);
-        setResources({});
         setSection("tasks");
         await refreshCore();
+        if (bindingKeyRef.current !== nextKey || connectionSeqRef.current !== seqAtConnect) {
+          return;
+        }
         const [filtersRes, chatsRes, providersRes] = await Promise.all([
           api.listSavedFilters().catch(() => ({ items: [] })),
           api.listChats().catch(() => ({ items: [] })),
           api.listChatProviders().catch(() => ({ providers: [] })),
         ]);
+        if (bindingKeyRef.current !== nextKey || connectionSeqRef.current !== seqAtConnect) {
+          return;
+        }
         setSavedFilters(filtersRes.items);
         setChats(chatsRes.items);
         setChatProviders(providersRes.providers);
@@ -438,53 +642,104 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setConnecting(false);
       }
     },
-    [refreshCore],
+    [refreshCore, resetBindingScopedState],
   );
 
   const disconnect = useCallback(async () => {
-    if (writing) return;
+    if (writing || writingRef.current) return;
     const res = await api.disconnect();
+    bindingKeyRef.current = null;
+    connectionSeqRef.current += 1;
+    wsSnapshotSeqRef.current += 1;
+    resetBindingScopedState();
+    snapshotRef.current = res.snapshot;
     setSnapshot(res.snapshot);
-    setResources({});
-    setProposals([]);
-    setChats([]);
     setSection("connection");
-  }, [writing]);
+  }, [writing, resetBindingScopedState]);
 
   const executeMutation = useCallback(
     async (
       mutation: Mutation,
       opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
-    ): Promise<{ ok: boolean; error?: string; operationId?: string; result?: JSONValue }> => {
+    ): Promise<{
+      ok: boolean;
+      error?: string;
+      operationId?: string;
+      result?: JSONValue;
+      ignoredBusy?: boolean;
+    }> => {
+      if (writingRef.current) {
+        return { ok: false, ignoredBusy: true };
+      }
+      const keyAtStart = bindingKeyRef.current;
+      const seqAtStart = connectionSeqRef.current;
+      const wsSeqAtStart = wsSnapshotSeqRef.current;
+      writingRef.current = true;
       setWriting(true);
+      const applyMutationSnapshot = (nextSnap: ConnectionSnapshot | undefined) => {
+        if (!nextSnap) return;
+        if (bindingKeyRef.current !== keyAtStart || connectionSeqRef.current !== seqAtStart) {
+          return;
+        }
+        const nextKey = snapshotBindingKey(nextSnap);
+        if (!nextSnap.connected) {
+          bindingKeyRef.current = null;
+          if (keyAtStart !== null) {
+            connectionSeqRef.current += 1;
+          }
+          wsSnapshotSeqRef.current += 1;
+          resetBindingScopedState();
+          snapshotRef.current = nextSnap;
+          setSnapshot(nextSnap);
+          return;
+        }
+        if (nextKey === keyAtStart && nextKey !== null) {
+          const preferCurrentOnEqualRevision = wsSnapshotSeqRef.current !== wsSeqAtStart;
+          const reconciled = reconcileSameBindingSnapshot(snapshotRef.current, nextSnap, {
+            preferCurrentOnEqualRevision,
+          });
+          if (!sameBindingSnapshotStateEqual(snapshotRef.current, reconciled)) {
+            snapshotRef.current = reconciled;
+            setSnapshot(reconciled);
+          }
+        }
+      };
       try {
         const res = await api.mutate({
           mutation,
           operationId: opts?.operationId,
           draftKey: opts?.draftKey,
         });
-        setSnapshot(res.snapshot);
-        await refreshProposals();
-        if (opts?.refreshQueries) {
-          await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
+        applyMutationSnapshot(res.snapshot);
+        if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
+          await refreshProposals();
+          if (opts?.refreshQueries) {
+            await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
+          }
+          await Promise.all([
+            loadResource({ kind: "agents" }),
+            loadResource({ kind: "rooms" }),
+            loadResource({ kind: "tasks", limit: 200 }),
+            loadResource({ kind: "taskSummary" }),
+          ]);
         }
-        await Promise.all([
-          loadResource({ kind: "agents" }),
-          loadResource({ kind: "rooms" }),
-          loadResource({ kind: "tasks", limit: 200 }),
-          loadResource({ kind: "taskSummary" }),
-        ]);
         return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
       } catch (err) {
+        if (err instanceof ApiError && err.snapshot) {
+          applyMutationSnapshot(err.snapshot);
+        }
         const msg = err instanceof Error ? err.message : String(err);
         setNotice(msg);
-        await refreshProposals();
+        if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
+          await refreshProposals();
+        }
         return { ok: false, error: msg };
       } finally {
+        writingRef.current = false;
         setWriting(false);
       }
     },
-    [loadResource, refreshProposals],
+    [loadResource, refreshProposals, resetBindingScopedState],
   );
 
   const saveTaskFilter = useCallback(
@@ -526,14 +781,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           navigate("projects", { projectId: ref.id });
           break;
         case "room":
-          navigate("messages", { roomId: ref.id });
+          navigate("messages", { roomId: ref.id, roomFilter: "all" });
           break;
         case "file":
           navigate("files", { fileId: ref.id });
           break;
-        case "note":
-          navigate("notes");
+        case "note": {
+          const parsed = parseNoteReference(ref.id);
+          if (!parsed) {
+            setNotice(`Invalid note reference: ${ref.id}`);
+            return;
+          }
+          navigate("notes", {
+            noteScope: parsed.scope,
+            noteTarget: parsed.scope === "company" ? "" : parsed.targetId,
+          });
           break;
+        }
         default:
           setSelectedReference(ref);
           navigate("reference", { referenceId: ref.id });
@@ -572,34 +836,92 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       provider: ChatProviderId,
       model: string,
     ) => {
-      const res = await api.sendChatPrompt({ conversationId, prompt, provider, model });
-      setChats((prev) => [res.conversation, ...prev.filter((c) => c.id !== res.conversation.id)]);
+      try {
+        const res = await api.sendChatPrompt({ conversationId, prompt, provider, model });
+        setChats((prev) => {
+          const existing = prev.find((c) => c.id === res.conversation.id);
+          if (!shouldAcceptSendAckConversation(existing, res.conversation)) {
+            return prev;
+          }
+          return [res.conversation, ...prev.filter((c) => c.id !== res.conversation.id)];
+        });
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : String(err));
+      }
     },
     [],
   );
 
-  const confirmChatAction = useCallback(async (confirmationId: string, approved: boolean) => {
-    await api.confirmChatAction(confirmationId, approved);
-  }, []);
+  const confirmChatAction = useCallback(
+    async (confirmationId: string, approved: boolean) => {
+      try {
+        await api.confirmChatAction(confirmationId, approved);
+      } catch (err) {
+        setNotice(err instanceof Error ? err.message : String(err));
+      } finally {
+        await refreshProposals();
+      }
+    },
+    [refreshProposals],
+  );
 
   // Boot: check server connection or ?preview=1
   useEffect(() => {
     let active = true;
+    const seqAtBootStart = connectionSeqRef.current;
+    const wsSeqAtBootStart = wsSnapshotSeqRef.current;
     (async () => {
       try {
         const { snapshot: initial } = await api.getConnection();
         if (!active) return;
-        setSnapshot(initial);
+        if (connectionSeqRef.current !== seqAtBootStart) {
+          if (bindingKeyRef.current !== null && currentRouteRef.current.section === "connection") {
+            setSection("tasks");
+          }
+          return;
+        }
+        const nextKey = snapshotBindingKey(initial);
+        const seqAtBoot = connectionSeqRef.current;
+        if (
+          wsSnapshotSeqRef.current !== wsSeqAtBootStart &&
+          nextKey !== null &&
+          nextKey === bindingKeyRef.current
+        ) {
+          const reconciled = reconcileSameBindingSnapshot(snapshotRef.current, initial, {
+            preferCurrentOnEqualRevision: true,
+          });
+          if (!sameBindingSnapshotStateEqual(snapshotRef.current, reconciled)) {
+            snapshotRef.current = reconciled;
+            setSnapshot(reconciled);
+          }
+        } else {
+          bindingKeyRef.current = nextKey;
+          snapshotRef.current = initial;
+          setSnapshot(initial);
+        }
         const urlParams = new URLSearchParams(window.location.search);
         if (initial.connected) {
           setSection("tasks");
           await refreshCore();
+          if (
+            !active ||
+            bindingKeyRef.current !== nextKey ||
+            connectionSeqRef.current !== seqAtBoot
+          ) {
+            return;
+          }
           const [f, c, p] = await Promise.all([
             api.listSavedFilters().catch(() => ({ items: [] })),
             api.listChats().catch(() => ({ items: [] })),
             api.listChatProviders().catch(() => ({ providers: [] })),
           ]);
-          if (!active) return;
+          if (
+            !active ||
+            bindingKeyRef.current !== nextKey ||
+            connectionSeqRef.current !== seqAtBoot
+          ) {
+            return;
+          }
           setSavedFilters(f.items);
           setChats(c.items);
           setChatProviders(p.providers);
@@ -620,8 +942,56 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return connectEventSocket(
       (msg) => {
         if (msg.type === "connection_snapshot") {
+          const prevKey = bindingKeyRef.current;
+          const nextKey = snapshotBindingKey(msg.snapshot);
+          if (msg.snapshot.connected && prevKey !== null && prevKey === nextKey) {
+            const reconciled = reconcileSameBindingSnapshot(snapshotRef.current, msg.snapshot);
+            if (!sameBindingSnapshotStateEqual(snapshotRef.current, reconciled)) {
+              wsSnapshotSeqRef.current += 1;
+              snapshotRef.current = reconciled;
+              setSnapshot(reconciled);
+            }
+            return;
+          }
+          bindingKeyRef.current = nextKey;
+          wsSnapshotSeqRef.current += 1;
+          snapshotRef.current = msg.snapshot;
           setSnapshot(msg.snapshot);
+          if (!msg.snapshot.connected) {
+            if (prevKey !== null) {
+              connectionSeqRef.current += 1;
+            }
+            resetBindingScopedState();
+          } else if (prevKey !== nextKey) {
+            connectionSeqRef.current += 1;
+            const seqAtSwitch = connectionSeqRef.current;
+            resetBindingScopedState();
+            void (async () => {
+              await refreshCore();
+              if (
+                bindingKeyRef.current !== nextKey ||
+                connectionSeqRef.current !== seqAtSwitch
+              ) {
+                return;
+              }
+              const [filtersRes, chatsRes, providersRes] = await Promise.all([
+                api.listSavedFilters().catch(() => ({ items: [] })),
+                api.listChats().catch(() => ({ items: [] })),
+                api.listChatProviders().catch(() => ({ providers: [] })),
+              ]);
+              if (
+                bindingKeyRef.current !== nextKey ||
+                connectionSeqRef.current !== seqAtSwitch
+              ) {
+                return;
+              }
+              setSavedFilters(filtersRes.items);
+              setChats(chatsRes.items);
+              setChatProviders(providersRes.providers);
+            })();
+          }
         } else if (msg.type === "observation") {
+          if (!bindingKeyRef.current) return;
           if (msg.event.type === "snapshot") {
             const { queryKey: qk, response } = msg.event;
             setResources((prev) => ({
@@ -634,7 +1004,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               },
             }));
           }
+        } else if (msg.type === "proposals_updated") {
+          void refreshProposals();
         } else if (msg.type === "chat_update") {
+          if (!bindingKeyRef.current) return;
           setChats((prev) => [
             msg.conversation,
             ...prev.filter((c) => c.id !== msg.conversation.id),
@@ -651,6 +1024,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       },
       () => {
+        if (!bindingKeyRef.current) return;
         // Re-sync live observer subscriptions and visible room state after a WS reconnect
         void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
         const roomId = currentRouteRef.current.roomId;
@@ -661,7 +1035,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       },
     );
-  }, [navigate, loadResource]);
+  }, [navigate, loadResource, refreshCore, refreshProposals, resetBindingScopedState]);
 
   // Re-sync subscriptions and visible data when returning to the browser tab
   useEffect(() => {
@@ -718,7 +1092,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       } else if (e.shiftKey && e.key.toLowerCase() === "m" && snapshot.connected) {
         e.preventDefault();
         navigate("messages");
-      } else if (e.shiftKey && e.key.toLowerCase() === "t" && snapshot.actor?.mode === "manual") {
+      } else if (
+        e.shiftKey &&
+        e.key.toLowerCase() === "t" &&
+        snapshot.connected &&
+        snapshot.actor?.active === true &&
+        snapshot.actor?.mode === "manual" &&
+        !writingRef.current
+      ) {
         e.preventDefault();
         setEditorRequest({ id: `ed_${Date.now()}`, kind: "taskCreate" });
       }
@@ -779,16 +1160,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const manualAvailable =
     snapshot.connected &&
     snapshot.actor?.active === true &&
-    snapshot.actor?.mode === "manual" &&
-    !writing;
+    snapshot.actor?.mode === "manual";
+  const canWrite = manualAvailable && !writing;
 
   const resolveEntityLabel = useCallback(
     (id: string): string => {
       return (
-        resolveEntityTitleFromCache(id, agents, projects, tasksCache, files, publications) ?? id
+        resolveEntityTitleFromCache(id, agents, projects, tasksCache, files, publications, rooms) ?? id
       );
     },
-    [agents, projects, tasksCache, files, publications],
+    [agents, projects, tasksCache, files, publications, rooms],
   );
 
   const resolveAgentByName = useCallback(
@@ -819,6 +1200,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSelectedTaskId,
     selectedRoomId,
     setSelectedRoomId,
+    roomNavigationSeq,
     selectedChatId,
     setSelectedChatId,
     selectedAgentId,
@@ -827,6 +1209,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSelectedProjectId,
     selectedFileId,
     setSelectedFileId,
+    selectedNoteScope,
+    setSelectedNoteScope,
+    selectedNoteTarget,
+    setSelectedNoteTarget,
     selectedReference,
     openEntityReference,
     taskTab,
@@ -858,6 +1244,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     publications,
     totalUnreadMessages,
     manualAvailable,
+    canWrite,
     isFounder,
     resolveEntityLabel,
     resolveAgentByName,
@@ -869,7 +1256,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     sendChatPrompt,
     confirmChatAction,
     editorRequest,
-    openEditor: (req) => setEditorRequest({ ...req, id: `ed_${Date.now()}` }),
+    openEditor: (req) =>
+      setEditorRequest({ ...req, id: `ed_${Date.now()}_${++editorSeqRef.current}` }),
     closeEditor: () => setEditorRequest(null),
     announcementRequest,
     openAnnouncement: (req) => setAnnouncementRequest({ ...req, id: `ann_${Date.now()}` }),

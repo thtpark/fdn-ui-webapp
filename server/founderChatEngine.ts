@@ -11,6 +11,11 @@ import type {
   ChatProviderId,
   ChatProviderOption,
   ChatTurn,
+  CLIFailure,
+  CLIResponse,
+  Mutation,
+  ProposalRecord,
+  ReadQuery,
 } from "../shared/types.js";
 import { asArray, asObject } from "../shared/types.js";
 import { classifyChatAction } from "../shared/chatCommandPolicy.js";
@@ -276,23 +281,103 @@ async function callOllama(
   return parseEnvelope(payload.message?.content ?? "");
 }
 
-export class FounderChatService {
-  private pendingConfirmations = new Map<
-    string,
-    {
-      confirmation: ChatPendingConfirmation;
-      resolve: (approved: boolean) => void;
+export interface ChatTurnPlan {
+  actions: ChatAction[];
+  reply: string;
+}
+
+export type ChatTurnPlanner = (input: {
+  prompt: string;
+  provider: ChatProviderId;
+  model: string;
+  preview: boolean;
+  actor: AgentSnapshot;
+}) => Promise<ChatTurnPlan> | ChatTurnPlan;
+
+export interface FounderChatServiceOptions {
+  planner?: ChatTurnPlanner;
+}
+
+export type ChatPolicyDecision =
+  | { allowed: true; actor: AgentSnapshot }
+  | { allowed: false; reason: string };
+
+export type ChatMutationExecutionOutcome =
+  | { outcome: "accepted"; response: CLIResponse; proposal: ProposalRecord }
+  | { outcome: "denied"; error: CLIFailure }
+  | { outcome: "rejected" | "uncertain"; error: CLIFailure; proposal: ProposalRecord };
+
+function formatFailureMessage(err: unknown): string {
+  if (err && typeof err === "object") {
+    const maybeMessage = (err as { message?: unknown }).message;
+    if (typeof maybeMessage === "string" && maybeMessage.trim()) {
+      return maybeMessage;
     }
-  >();
+    if (err instanceof Error && err.message) {
+      return err.message;
+    }
+  }
+  if (typeof err === "string" && err.trim()) {
+    return err;
+  }
+  return "Action failed.";
+}
+
+interface PendingConfirmationEntry {
+  confirmation: ChatPendingConfirmation;
+  sessionEpoch: number;
+  resolve: (decision: { approved: boolean; reason?: string }) => void;
+}
+
+export class FounderChatService {
+  private readonly planner?: ChatTurnPlanner;
+  private pendingConfirmations = new Map<string, PendingConfirmationEntry>();
+
+  constructor(options: FounderChatServiceOptions = {}) {
+    this.planner = options.planner;
+  }
+
+  public getPendingConfirmation(
+    confirmationId: string,
+    sessionEpoch?: number,
+  ): ChatPendingConfirmation | undefined {
+    const entry = this.pendingConfirmations.get(confirmationId);
+    if (!entry) return undefined;
+    if (sessionEpoch !== undefined && entry.sessionEpoch !== sessionEpoch) {
+      return undefined;
+    }
+    return entry.confirmation;
+  }
+
+  public cancelPendingConfirmation(confirmationId: string, reason: string): boolean {
+    const entry = this.pendingConfirmations.get(confirmationId);
+    if (!entry) return false;
+    this.pendingConfirmations.delete(confirmationId);
+    entry.resolve({ approved: false, reason });
+    return true;
+  }
+
+  public cancelAllPendingConfirmations(reason: string): void {
+    const entries = Array.from(this.pendingConfirmations.values());
+    this.pendingConfirmations.clear();
+    for (const entry of entries) {
+      entry.resolve({ approved: false, reason });
+    }
+  }
 
   public async resolveConfirmation(
     confirmationId: string,
     approved: boolean,
+    sessionEpoch?: number,
   ): Promise<boolean> {
     const entry = this.pendingConfirmations.get(confirmationId);
     if (!entry) return false;
     this.pendingConfirmations.delete(confirmationId);
-    entry.resolve(approved);
+    if (sessionEpoch !== undefined && entry.sessionEpoch !== sessionEpoch) {
+      entry.resolve({ approved: false, reason: "Connection changed before confirmation." });
+      return false;
+    }
+    entry.resolve({ approved });
     return true;
   }
 
@@ -303,7 +388,14 @@ export class FounderChatService {
     model: string;
     preview: boolean;
     actor: AgentSnapshot;
-    cli: AgentCLIAdapter;
+    sessionEpoch: number;
+    executeRead: (query: ReadQuery) => Promise<CLIResponse>;
+    checkAuthority: () => Promise<ChatPolicyDecision>;
+    checkMutationPolicy: (mutation: Mutation) => Promise<ChatPolicyDecision>;
+    executeMutation: (
+      mutation: Mutation,
+      opts?: { onProposalPrepared?: (proposal: ProposalRecord) => void },
+    ) => Promise<ChatMutationExecutionOutcome>;
     onUpdate: (conversation: ChatConversation) => void;
     onUiEffect: (effect: { type: string; payload: Record<string, unknown> }) => void;
   }): Promise<ChatTurn> {
@@ -330,7 +422,17 @@ export class FounderChatService {
       let actionsToRun: ChatAction[] = [];
       let finalReply = "";
 
-      if (options.preview) {
+      if (this.planner) {
+        const plan = await this.planner({
+          prompt: options.prompt,
+          provider: options.provider,
+          model: options.model,
+          preview: options.preview,
+          actor: options.actor,
+        });
+        actionsToRun = plan.actions;
+        finalReply = plan.reply;
+      } else if (options.preview) {
         const plan = this.buildPreviewPlan(options.prompt);
         actionsToRun = plan.actions;
         finalReply = plan.reply;
@@ -386,6 +488,26 @@ export class FounderChatService {
         }
 
         if (classification.decision === "confirm") {
+          if (action.type === "mutate" && action.mutation) {
+            const precheck = await options.checkMutationPolicy(action.mutation);
+            if (!precheck.allowed) {
+              record.state = "denied";
+              record.detail = precheck.reason;
+              observationSummaries.push(`Blocked (${record.summary}): ${precheck.reason}`);
+              options.onUpdate(options.conversation);
+              continue;
+            }
+          } else {
+            const authCheck = await options.checkAuthority();
+            if (!authCheck.allowed) {
+              record.state = "denied";
+              record.detail = authCheck.reason;
+              observationSummaries.push(`Blocked (${record.summary}): ${authCheck.reason}`);
+              options.onUpdate(options.conversation);
+              continue;
+            }
+          }
+
           record.state = "awaiting_confirmation";
           const confirmation: ChatPendingConfirmation = {
             id: `confirm_${crypto.randomUUID()}`,
@@ -405,43 +527,112 @@ export class FounderChatService {
           turn.pendingConfirmation = confirmation;
           options.onUpdate(options.conversation);
 
-          const approved = await new Promise<boolean>((resolve) => {
-            this.pendingConfirmations.set(confirmation.id, { confirmation, resolve });
+          const decision = await new Promise<{ approved: boolean; reason?: string }>((resolve) => {
+            this.pendingConfirmations.set(confirmation.id, {
+              confirmation,
+              sessionEpoch: options.sessionEpoch,
+              resolve,
+            });
           });
           turn.pendingConfirmation = undefined;
-          if (!approved) {
+          if (!decision.approved) {
             record.state = "denied";
-            record.result = "Denied by Founder.";
-            observationSummaries.push(`Founder denied destructive action: ${record.summary}`);
+            record.result = decision.reason ?? "Denied by Founder.";
+            observationSummaries.push(
+              decision.reason
+                ? `Blocked (${record.summary}): ${decision.reason}`
+                : `Founder denied destructive action: ${record.summary}`,
+            );
             options.onUpdate(options.conversation);
             continue;
+          }
+          if (action.type !== "mutate") {
+            const recheckAuth = await options.checkAuthority();
+            if (!recheckAuth.allowed) {
+              record.state = "denied";
+              record.detail = recheckAuth.reason;
+              observationSummaries.push(`Blocked (${record.summary}): ${recheckAuth.reason}`);
+              options.onUpdate(options.conversation);
+              continue;
+            }
           }
           record.state = "running";
           options.onUpdate(options.conversation);
         }
 
         // Execute approved action
-        const outcome = await this.runAction(action, options.cli, options.preview, options.onUiEffect);
+        if (action.type === "mutate" && action.mutation) {
+          const outcome = await options.executeMutation(action.mutation, {
+            onProposalPrepared: (proposal) => {
+              record.operationId = proposal.id;
+              options.onUpdate(options.conversation);
+            },
+          });
+          if (outcome.outcome === "denied") {
+            record.state = "denied";
+            record.operationId = undefined;
+            record.detail = outcome.error.message;
+            observationSummaries.push(`Blocked (${record.summary}): ${outcome.error.message}`);
+          } else if (outcome.outcome === "accepted") {
+            record.state = "completed";
+            record.operationId = outcome.proposal.id;
+            record.result = `Executed ${action.mutation.kind} (${outcome.proposal.id}).`;
+            observationSummaries.push(record.result);
+          } else if (outcome.outcome === "uncertain") {
+            record.state = "uncertain";
+            record.operationId = outcome.proposal.id;
+            record.detail = outcome.error.message;
+            record.result = `Uncertain outcome (${outcome.error.code}): ${outcome.error.message} Retained proposal ${outcome.proposal.id} for exact reconciliation without automatic retry.`;
+            observationSummaries.push(record.result);
+          } else {
+            record.state = "failed";
+            record.operationId = outcome.proposal.id;
+            record.detail = outcome.error.message;
+            record.result = `Rejected (${outcome.error.code}): ${outcome.error.message}`;
+            observationSummaries.push(
+              `Rejected ${action.mutation.kind} (${outcome.proposal.id}): ${outcome.error.message}`,
+            );
+          }
+          options.onUpdate(options.conversation);
+          continue;
+        }
+
+        const outcome = await this.runNonMutateAction(
+          action,
+          options.executeRead,
+          options.preview,
+          options.onUiEffect,
+        );
         record.state = outcome.ok ? "completed" : "failed";
-        record.operationId = outcome.operationId;
         record.result = outcome.summary;
         observationSummaries.push(outcome.summary);
         options.onUpdate(options.conversation);
       }
 
+      const hadBlockedOrFailed = turn.actions.some(
+        (a) => a.state === "denied" || a.state === "failed" || a.state === "uncertain",
+      );
       turn.reply =
-        finalReply ||
-        (observationSummaries.length > 0
-          ? observationSummaries.join("\n\n")
-          : "Done.");
+        !hadBlockedOrFailed && finalReply
+          ? finalReply
+          : observationSummaries.length > 0
+            ? observationSummaries.join("\n\n")
+            : finalReply || "Done.";
       turn.state = "completed";
       turn.completedAt = Math.floor(Date.now() / 1000);
       options.conversation.updatedAt = turn.completedAt;
       options.onUpdate(options.conversation);
       return turn;
     } catch (err) {
+      turn.pendingConfirmation = undefined;
+      for (const act of turn.actions) {
+        if (act.state === "running" || act.state === "awaiting_confirmation") {
+          act.state = "failed";
+          act.detail = formatFailureMessage(err);
+        }
+      }
       turn.state = "failed";
-      turn.error = err instanceof Error ? err.message : String(err);
+      turn.error = formatFailureMessage(err);
       turn.completedAt = Math.floor(Date.now() / 1000);
       options.conversation.updatedAt = turn.completedAt;
       options.onUpdate(options.conversation);
@@ -458,29 +649,24 @@ export class FounderChatService {
     return action.type;
   }
 
-  private async runAction(
+  private async runNonMutateAction(
     action: ChatAction,
-    cli: AgentCLIAdapter,
+    executeRead: (query: ReadQuery) => Promise<CLIResponse>,
     preview: boolean,
     onUiEffect: (effect: { type: string; payload: Record<string, unknown> }) => void,
-  ): Promise<{ ok: boolean; summary: string; operationId?: string }> {
+  ): Promise<{ ok: boolean; summary: string }> {
     if (action.type === "read" && action.query) {
-      const res = await cli.query(action.query);
-      const dataObj = asObject(res.data);
-      const items = asArray(dataObj?.items);
-      const summary = items
-        ? `Loaded ${items.length} ${action.query.kind} record(s).`
-        : `Loaded ${action.query.kind}.`;
-      return { ok: true, summary };
-    }
-    if (action.type === "mutate" && action.mutation) {
-      const opId = `ui_${crypto.randomUUID()}`;
-      await cli.mutate(action.mutation, opId);
-      return {
-        ok: true,
-        operationId: opId,
-        summary: `Executed ${action.mutation.kind} (${opId}).`,
-      };
+      try {
+        const res = await executeRead(action.query);
+        const dataObj = asObject(res.data);
+        const items = asArray(dataObj?.items);
+        const summary = items
+          ? `Loaded ${items.length} ${action.query.kind} record(s).`
+          : `Loaded ${action.query.kind}.`;
+        return { ok: true, summary };
+      } catch (err) {
+        return { ok: false, summary: formatFailureMessage(err) };
+      }
     }
     if (action.type === "ui_navigate") {
       onUiEffect({

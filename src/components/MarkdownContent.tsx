@@ -1,8 +1,23 @@
 import React from "react";
-import { tokenizeEntityReferences } from "@shared/entityReference";
+import { parseEntityUrl, tokenizeEntityReferences } from "@shared/entityReference";
 import { asString } from "@shared/types";
 import { useApp } from "../state/AppContext";
 import { EntityLinkButton } from "./EntityLink";
+
+function renderEntityTokens(
+  text: string,
+  resolveAgentByName: (name: string) => ReturnType<ReturnType<typeof useApp>["resolveAgentByName"]>,
+  keyPrefix: string,
+): React.ReactNode[] {
+  const segs = tokenizeEntityReferences(text, resolveAgentByName);
+  return segs.map((seg, sidx) =>
+    seg.type === "text" ? (
+      <React.Fragment key={`${keyPrefix}-t-${sidx}`}>{seg.value}</React.Fragment>
+    ) : (
+      <EntityLinkButton key={`${keyPrefix}-e-${sidx}`} reference={seg.ref} />
+    ),
+  );
+}
 
 function renderInline(
   text: string,
@@ -23,15 +38,41 @@ function renderInline(
       return;
     }
 
-    // Parse bold/italic & http(s) links, then entity references inside text runs
-    const tokens = part.split(/(\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\(https?:\/\/[^)]+\))/g);
+    // Parse bold/italic, http(s) links, and foundation://entity links, then entity references inside text runs
+    const tokens = part.split(
+      /(\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\((?:https?:\/\/|foundation:\/\/entity\/)[^)]+\))/g,
+    );
     tokens.forEach((tok, tidx) => {
-      if (tok.startsWith("**") && tok.endsWith("**")) {
-        out.push(<strong key={`${keyPrefix}-b-${idx}-${tidx}`}>{tok.slice(2, -2)}</strong>);
+      if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
+        out.push(
+          <strong key={`${keyPrefix}-b-${idx}-${tidx}`}>
+            {renderEntityTokens(tok.slice(2, -2), resolveAgentByName, `${keyPrefix}-b-${idx}-${tidx}`)}
+          </strong>,
+        );
         return;
       }
       if (tok.startsWith("*") && tok.endsWith("*") && tok.length > 2) {
-        out.push(<em key={`${keyPrefix}-i-${idx}-${tidx}`}>{tok.slice(1, -1)}</em>);
+        out.push(
+          <em key={`${keyPrefix}-i-${idx}-${tidx}`}>
+            {renderEntityTokens(tok.slice(1, -1), resolveAgentByName, `${keyPrefix}-i-${idx}-${tidx}`)}
+          </em>,
+        );
+        return;
+      }
+      const entityLinkMatch = /^\[([^\]]+)\]\((foundation:\/\/entity\/[^)]+)\)$/.exec(tok);
+      if (entityLinkMatch) {
+        const ref = parseEntityUrl(entityLinkMatch[2]);
+        if (ref) {
+          out.push(
+            <EntityLinkButton
+              key={`${keyPrefix}-el-${idx}-${tidx}`}
+              reference={ref}
+              label={entityLinkMatch[1]}
+            />,
+          );
+        } else {
+          out.push(<React.Fragment key={`${keyPrefix}-et-${idx}-${tidx}`}>{tok}</React.Fragment>);
+        }
         return;
       }
       const linkMatch = /^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/.exec(tok);
@@ -50,19 +91,9 @@ function renderInline(
         return;
       }
 
-      const segs = tokenizeEntityReferences(tok, resolveAgentByName);
-      segs.forEach((seg, sidx) => {
-        if (seg.type === "text") {
-          out.push(<React.Fragment key={`${keyPrefix}-t-${idx}-${tidx}-${sidx}`}>{seg.value}</React.Fragment>);
-        } else {
-          out.push(
-            <EntityLinkButton
-              key={`${keyPrefix}-e-${idx}-${tidx}-${sidx}`}
-              reference={seg.ref}
-            />,
-          );
-        }
-      });
+      out.push(
+        ...renderEntityTokens(tok, resolveAgentByName, `${keyPrefix}-r-${idx}-${tidx}`),
+      );
     });
   });
 

@@ -1026,7 +1026,7 @@ describe("Foundation React UI", () => {
     expect(mutateRequests).toHaveLength(1);
   });
 
-  it("preserves newer AI-mode and switched/disconnected state across AnnouncementModal and App on delayed responses", async () => {
+  it("preserves newer AI-mode snapshot when a delayed AnnouncementModal HTTP 400 rejection carries older Manual state", async () => {
     const manualRev1 = makeSnapshot();
     const aiRev2 = makeSnapshot({
       actor: { ...manualRev1.actor!, mode: "ai", revision: 2 },
@@ -1037,7 +1037,7 @@ describe("Foundation React UI", () => {
       onMutate: () => deferredAnn.promise,
     });
 
-    const { unmount } = render(
+    render(
       <AppProvider>
         <ActorStateProbe />
         <AnnouncementModal request={{ id: "ann_order_reject", scope: "global" }} />
@@ -1093,10 +1093,13 @@ describe("Foundation React UI", () => {
     expect(screen.getByText(/project epoch changed/i)).toBeInTheDocument();
     fireEvent.click(blockedSend);
     expect(annMutates).toHaveLength(1);
-    unmount();
+  });
 
-    // Full App: delayed HTTP 200 success after WS AI mode update keeps workspace controls disabled,
-    // and binding switches / disconnects still reject stale responses from the prior connection.
+  it("preserves newer AI-mode state across App on delayed HTTP 200 and rejects stale WS snapshots", async () => {
+    const manualRev1 = makeSnapshot();
+    const aiRev2 = makeSnapshot({
+      actor: { ...manualRev1.actor!, mode: "ai", revision: 2 },
+    });
     const deferredApp = createDeferred<MockResponse>();
     setupMockApi({
       snapshot: manualRev1,

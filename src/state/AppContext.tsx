@@ -388,6 +388,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [resources, setResources] = useState<Record<string, ResourceState>>({});
   const [proposals, setProposals] = useState<ProposalRecord[]>([]);
   const requestSeqRef = useRef<Record<string, number>>({});
+  const clearedSeqRef = useRef<Record<string, number>>({});
   const observerLiveRef = useRef<boolean | null>(null);
   const assistanceAgentIdRef = useRef(assistanceAgentId);
   assistanceAgentIdRef.current = assistanceAgentId;
@@ -484,6 +485,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const resetBindingScopedState = useCallback(() => {
     requestSeqRef.current = {};
+    clearedSeqRef.current = {};
     observerLiveRef.current = null;
     setResources({});
     setProposals([]);
@@ -512,11 +514,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const loadResource = useCallback(async (q: ReadQuery): Promise<ResourceState> => {
     const key = queryKey(q);
+    const isProjectQuery = parseProjectQueryTarget(key, q) !== null;
     const keyAtStart = bindingKeyRef.current;
     const seqAtStart = connectionSeqRef.current;
     const seq = (requestSeqRef.current[key] ?? 0) + 1;
     requestSeqRef.current[key] = seq;
     const wsProjectSeqAtStart = wsProjectSeqRef.current;
+    const clearedSeqAtStart = clearedSeqRef.current[key] ?? 0;
     setResources((prev) => ({
       ...prev,
       [key]: {
@@ -541,11 +545,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (
         bindingKeyRef.current !== keyAtStart ||
         connectionSeqRef.current !== seqAtStart ||
-        requestSeqRef.current[key] !== seq
+        (isProjectQuery
+          ? (clearedSeqRef.current[key] ?? 0) !== clearedSeqAtStart
+          : requestSeqRef.current[key] !== seq)
       ) {
         return next;
       }
-      const preferCurrentOnEqualVersion = wsProjectSeqRef.current !== wsProjectSeqAtStart;
+      const preferCurrentOnEqualVersion =
+        wsProjectSeqRef.current !== wsProjectSeqAtStart ||
+        requestSeqRef.current[key] !== seq;
       setResources((prev) => {
         const nextMap = reconcileProjectResourceSnapshot(prev, key, q, next, {
           preferCurrentOnEqualVersion,
@@ -570,6 +578,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         requestSeqRef.current[key] !== seq
       ) {
         return nextState;
+      }
+      if (clearValue) {
+        clearedSeqRef.current[key] = (clearedSeqRef.current[key] ?? 0) + 1;
       }
       setResources((prev) => {
         nextState = {
@@ -1174,6 +1185,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const { queryKey: qk, query, failure } = msg.event;
             requestSeqRef.current[qk] = (requestSeqRef.current[qk] ?? 0) + 1;
             const clearValue = shouldClearValueOnFailure(query?.kind, failure.code);
+            if (clearValue) {
+              clearedSeqRef.current[qk] = (clearedSeqRef.current[qk] ?? 0) + 1;
+            }
             setResources((prev) => ({
               ...prev,
               [qk]: {

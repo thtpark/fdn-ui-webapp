@@ -946,6 +946,91 @@ describe("AssistanceWorkspace sharing contract UI", () => {
     expect(screen.getByTestId("terminal-row-term_fresh_v6")).toBeInTheDocument();
     expect(screen.queryByTestId("terminal-row-term_stale_v5")).not.toBeInTheDocument();
 
+    // Also verify a stale sharing HTTP response is discarded after a same-key WS snapshot arrives
+    const slowPreWsResponse = createDeferred<Response>();
+    let wsRaceIntercepted = false;
+    fixture.queryHook = (q) => {
+      if (q.kind === "sharing" && q.id === TARGET_A_ID && !wsRaceIntercepted) {
+        wsRaceIntercepted = true;
+        return slowPreWsResponse.promise;
+      }
+      return null;
+    };
+    fireEvent.click(screen.getByTestId("refresh-assistance-btn"));
+    await waitFor(() => {
+      expect(wsRaceIntercepted).toBe(true);
+    });
+
+    const sharingQuery: ReadQuery = { kind: "sharing", id: TARGET_A_ID };
+    act(() => {
+      ws.sendJson({
+        type: "observation",
+        event: {
+          type: "snapshot",
+          queryKey: queryKey(sharingQuery),
+          query: sharingQuery,
+          response: {
+            data: {
+              agent_id: TARGET_A_ID,
+              terminals: [
+                {
+                  id: "term_ws_snapshot_v6b",
+                  name: "WS Snapshot Terminal Rev 6b",
+                  generation: "g2b",
+                  kind: "shell",
+                  can_input: true,
+                  protected: false,
+                },
+              ],
+              terminal_id: "term_ws_snapshot_v6b",
+              screen_id: "",
+              revision: 6,
+              selection_revision: 6,
+              server_observed_at: fixture.serverNow,
+            },
+            warnings: [],
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("terminal-row-term_ws_snapshot_v6b")).toBeInTheDocument();
+    });
+
+    await act(async () => {
+      slowPreWsResponse.resolve(
+        jsonResponse({
+          ok: true,
+          response: {
+            data: {
+              agent_id: TARGET_A_ID,
+              terminals: [
+                {
+                  id: "term_stale_pre_ws",
+                  name: "Stale Pre-WS Terminal",
+                  generation: "g1b",
+                  kind: "shell",
+                  can_input: true,
+                  protected: false,
+                },
+              ],
+              terminal_id: "term_stale_pre_ws",
+              screen_id: "",
+              revision: 5,
+              selection_revision: 5,
+              server_observed_at: fixture.serverNow,
+            },
+            warnings: [],
+          },
+        }),
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("terminal-row-term_ws_snapshot_v6b")).toBeInTheDocument();
+    expect(screen.queryByTestId("terminal-row-term_stale_pre_ws")).not.toBeInTheDocument();
+
     // Also verify WebSocket transport drop + reconnect refreshes fresh server state
     fixture.queryHook = undefined;
     fixture.sharingByAgent[TARGET_A_ID].terminals = [
@@ -971,7 +1056,7 @@ describe("AssistanceWorkspace sharing contract UI", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("terminal-row-term_ws_reconnected_v7")).toBeInTheDocument();
-      expect(screen.queryByTestId("terminal-row-term_fresh_v6")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("terminal-row-term_ws_snapshot_v6b")).not.toBeInTheDocument();
     });
   });
 

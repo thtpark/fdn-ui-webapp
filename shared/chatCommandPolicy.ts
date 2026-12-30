@@ -1,5 +1,11 @@
 import type { ChatAction, Mutation } from "./types.js";
 import { asString } from "./types.js";
+import {
+  isIdentityChangingCommand,
+  isIdentityChangingFlag,
+  resolveCliCommand,
+  SUPPORTED_TYPED_MUTATION_KINDS,
+} from "./commandPolicy.js";
 
 export type CommandClassification =
   | { decision: "auto" }
@@ -71,6 +77,29 @@ export function classifyShellCommand(command: string): CommandClassification {
 }
 
 export function classifyMutation(mutation: Mutation): CommandClassification {
+  if (!mutation || typeof mutation !== "object" || typeof mutation.kind !== "string") {
+    return { decision: "forbidden", reason: "Mutation payload is missing or invalid." };
+  }
+  if (mutation.kind === "cliCommand") {
+    const resolved = resolveCliCommand(mutation);
+    if (resolved.status === "denied") {
+      return { decision: "forbidden", reason: resolved.reason };
+    }
+    if (resolved.status === "protected_terminal") {
+      return {
+        decision: "protected_human_flow",
+        sheet: resolved.sheet,
+        reason: resolved.reason,
+      };
+    }
+    return classifyMutation(resolved.mutation);
+  }
+  if (!SUPPORTED_TYPED_MUTATION_KINDS.has(mutation.kind)) {
+    return {
+      decision: "forbidden",
+      reason: `Unsupported mutation kind: ${String(mutation.kind)}`,
+    };
+  }
   if (PROTECTED_MUTATION_KINDS.has(mutation.kind)) {
     return {
       decision: "protected_human_flow",
@@ -121,7 +150,37 @@ export function classifyChatAction(action: ChatAction): CommandClassification {
       }
       return classifyMutation(action.mutation);
     case "cli": {
-      const joined = (action.arguments ?? []).join(" ");
+      const args = (action.arguments ?? []).filter((a): a is string => typeof a === "string");
+      if (args.some((arg) => isIdentityChangingFlag(arg))) {
+        return {
+          decision: "forbidden",
+          reason: "Overriding CLI configuration (--config) outside the connected account is not permitted.",
+        };
+      }
+      if (isIdentityChangingCommand(args)) {
+        return {
+          decision: "forbidden",
+          reason: `Identity-changing command '${args.slice(0, 2).join(" ")}' is not permitted from AI Chat.`,
+        };
+      }
+      const resolved = resolveCliCommand({
+        kind: "cliCommand",
+        body: { arguments: args },
+      });
+      if (resolved.status === "protected_terminal") {
+        return {
+          decision: "protected_human_flow",
+          sheet: resolved.sheet,
+          reason: "Protected CLI flows must launch in the interactive human terminal.",
+        };
+      }
+      if (resolved.status === "mutation") {
+        const classified = classifyMutation(resolved.mutation);
+        if (classified.decision !== "auto") {
+          return classified;
+        }
+      }
+      const joined = args.join(" ");
       if (/\b(agent\s+add|assistance\s+open|share\s+open|provider\s+login)\b/.test(joined)) {
         return {
           decision: "protected_human_flow",

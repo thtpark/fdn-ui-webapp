@@ -5,7 +5,22 @@ import type {
   ReadQuery,
   ReadQueryKind,
 } from "./types.js";
-import { asArray, asBool, asNumber, asString } from "./types.js";
+import { asBool, asNumber, asString } from "./types.js";
+import { INVALID_REPLY_PARENT_ERROR, isValidCommentReplyParentId } from "./discussion.js";
+import { isIdentityChangingFlag, resolveCliCommand } from "./commandPolicy.js";
+
+function invalidMutationError(message: string): Error & { code: "invalid"; retryable: false } {
+  return Object.assign(new Error(message), { code: "invalid" as const, retryable: false as const });
+}
+
+function permissionDeniedError(
+  message: string,
+): Error & { code: "permission-denied"; retryable: false } {
+  return Object.assign(new Error(message), {
+    code: "permission-denied" as const,
+    retryable: false as const,
+  });
+}
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
 const MAX_CHANGE_REASON_BYTES = 8192;
@@ -29,10 +44,6 @@ const TASK_VERIFY_ALLOWED_KEYS = new Set([
   "reason",
 ]);
 
-function invalidCommandError(message: string): Error & { code: string; retryable: boolean } {
-  return Object.assign(new Error(message), { code: "invalid", retryable: false });
-}
-
 function isPositiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
 }
@@ -44,19 +55,19 @@ export function buildTaskVerifyPayload(input: {
   reason: string;
 }): TaskVerifyPayload {
   if (input.decision !== "accept" && input.decision !== "rework") {
-    throw invalidCommandError("Verification decision must be accept or rework.");
+    throw invalidMutationError("Verification decision must be accept or rework.");
   }
   if (!isPositiveInteger(input.specGeneration) || !isPositiveInteger(input.resultGeneration)) {
-    throw invalidCommandError(
+    throw invalidMutationError(
       "A current specification generation and completed result generation are required to verify this task.",
     );
   }
   const reason = input.reason.trim();
   if (!reason) {
-    throw invalidCommandError("A clear non-secret reason is required.");
+    throw invalidMutationError("A clear non-secret reason is required.");
   }
   if (reason.includes("\0") || new TextEncoder().encode(reason).length > MAX_CHANGE_REASON_BYTES) {
-    throw invalidCommandError("Verification reason is too long or contains a NUL byte.");
+    throw invalidMutationError("Verification reason is too long or contains a NUL byte.");
   }
   return {
     kind: "verify",
@@ -69,11 +80,11 @@ export function buildTaskVerifyPayload(input: {
 
 export function validateTaskVerifyBody(body: JSONObject): TaskVerifyPayload {
   if (asString(body.kind) !== "verify") {
-    throw invalidCommandError("Task verification requires kind 'verify'.");
+    throw invalidMutationError("Task verification requires kind 'verify'.");
   }
   for (const key of Object.keys(body)) {
     if (!TASK_VERIFY_ALLOWED_KEYS.has(key)) {
-      throw invalidCommandError(`Field '${key}' is not supported for task verification.`);
+      throw invalidMutationError(`Field '${key}' is not supported for task verification.`);
     }
   }
   const decision = asString(body.decision) ?? "";
@@ -385,6 +396,10 @@ export function buildReadArguments(query: ReadQuery): string[] {
     case "publicationVersions":
       args = ["publication", "versions", assertEntityId(query.id, "publication ID")];
       break;
+    default:
+      throw invalidMutationError(
+        `Unsupported read query kind: ${String((query as { kind?: unknown }).kind)}`,
+      );
   }
 
   args.push("--limit", String(limit));
@@ -395,14 +410,28 @@ export function buildReadArguments(query: ReadQuery): string[] {
 }
 
 export function requiresProtectedTerminal(mutation: Mutation): boolean {
-  return (
+  if (
     mutation.kind === "agentAdd" ||
     mutation.kind === "assistanceOpen" ||
     mutation.kind === "sharingOpen"
-  );
+  ) {
+    return true;
+  }
+  if (mutation.kind === "cliCommand") {
+    return resolveCliCommand(mutation).status === "protected_terminal";
+  }
+  return false;
 }
 
 export function supportsExactReplay(mutation: Mutation): boolean {
+  let kind: Mutation["kind"] = mutation.kind;
+  if (kind === "cliCommand") {
+    const resolved = resolveCliCommand(mutation);
+    if (resolved.status !== "mutation") {
+      return false;
+    }
+    kind = resolved.mutation.kind;
+  }
   return ![
     "knowledgePut",
     "preferences",
@@ -412,7 +441,7 @@ export function supportsExactReplay(mutation: Mutation): boolean {
     "agentAdd",
     "assistanceOpen",
     "sharingOpen",
-  ].includes(mutation.kind);
+  ].includes(kind);
 }
 
 export function buildMutationArguments(mutation: Mutation): { args: string[]; usesStdin: boolean } {
@@ -420,13 +449,16 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
   const target = mutation.target;
 
   if (mutation.kind === "cliCommand") {
-    const rawArgs = asArray(body.arguments)?.map((a) => asString(a) ?? "").filter(Boolean) ?? [];
-    if (rawArgs.length === 0) throw new Error("CLI command requires arguments.");
-    const hasInput = body.input !== undefined;
-    return {
-      args: hasInput ? [...rawArgs, "--input", "-"] : rawArgs,
-      usesStdin: hasInput,
-    };
+    const resolved = resolveCliCommand(mutation);
+    if (resolved.status === "protected_terminal") {
+      throw invalidMutationError(resolved.reason);
+    }
+    if (resolved.status === "denied") {
+      throw resolved.code === "permission-denied"
+        ? permissionDeniedError(resolved.reason)
+        : invalidMutationError(resolved.reason);
+    }
+    return buildMutationArguments(resolved.mutation);
   }
 
   if (mutation.kind === "diagnosticRefresh") {
@@ -518,6 +550,23 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     return { args, usesStdin: false };
   }
 
+  if (mutation.kind === "commentAdd") {
+    if (body.parent_id !== undefined && body.parent_id !== null) {
+      const parentId = asString(body.parent_id)?.trim();
+      if (!parentId || !isValidCommentReplyParentId(parentId)) {
+        throw invalidMutationError(INVALID_REPLY_PARENT_ERROR);
+      }
+    }
+  }
+  if (mutation.kind === "worklog") {
+    if (
+      (body.parent_id !== undefined && body.parent_id !== null) ||
+      (body.reply_to_id !== undefined && body.reply_to_id !== null)
+    ) {
+      throw invalidMutationError("Worklogs cannot submit a reply parent ID.");
+    }
+  }
+
   const table: Partial<Record<Mutation["kind"], { prefix: string[]; needsTarget?: boolean }>> = {
     taskCreate: { prefix: ["task", "create"] },
     taskChange: { prefix: ["task", "change"], needsTarget: true },
@@ -576,7 +625,7 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
 
   const spec = table[mutation.kind];
   if (!spec) {
-    throw new Error(`Unsupported mutation kind: ${mutation.kind}`);
+    throw invalidMutationError(`Unsupported mutation kind: ${String(mutation.kind)}`);
   }
   const args = [...spec.prefix];
   if (spec.needsTarget) {
@@ -594,6 +643,27 @@ export function buildGlobalArgs(
   commandArgs: string[],
   options?: { operationId?: string; revision?: number; timeoutSeconds?: number },
 ): string[] {
+  validateSettings(settings);
+  if (!Array.isArray(commandArgs) || commandArgs.length === 0) {
+    throw invalidMutationError("CLI command arguments must be a non-empty array.");
+  }
+  for (const arg of commandArgs) {
+    if (typeof arg !== "string" || arg.includes("\0")) {
+      throw invalidMutationError("CLI command arguments must be strings without NUL bytes.");
+    }
+    if (isIdentityChangingFlag(arg)) {
+      throw permissionDeniedError(
+        "Overriding CLI configuration (--config) outside the connected account is not permitted.",
+      );
+    }
+  }
+  if (
+    commandArgs[0].startsWith("-") &&
+    !(commandArgs.length === 1 && commandArgs[0] === "--version")
+  ) {
+    throw invalidMutationError("CLI invocation must begin with a supported subcommand.");
+  }
+
   const args = [
     "--json",
     "--non-interactive",

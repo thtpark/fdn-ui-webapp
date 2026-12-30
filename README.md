@@ -1,6 +1,12 @@
 # Foundation Web & Linux Desktop App (`fdn-ui-webapp`)
 
-[The Foundation Philosophy](MANIFESTO.md) · [Apache License 2.0](LICENSE)
+[The Foundation Philosophy](MANIFESTO.md) · [Foundation Community License 1.0](LICENSE)
+
+Foundation is source-available. You can self-host it, adapt it privately, and
+sell the work your team produces. You can share copies for free under the
+same terms. Selling Foundation or a modified version, or charging for hosted
+access to either, requires separate written permission. Earlier versions
+retain the licenses under which they were released.
 
 A **React + TypeScript + Vite** replication of `../fdn-ui-macos` (v`0.4.32`, pinned to Foundation `0.3.84`), strictly accessible on **localhost (`127.0.0.1`)** and packaged with **Electron** as a native desktop app for **Linux (Ubuntu)** (`.deb` and `AppImage`).
 

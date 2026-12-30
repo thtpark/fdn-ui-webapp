@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { AlertTriangle, RefreshCw, RotateCcw, ShieldAlert, Wrench } from "lucide-react";
 import type { JSONObject, MutationKind } from "@shared/types";
 import { asArray, asNumber, asObject, asString } from "@shared/types";
-import { useApp } from "../state/AppContext";
+import { snapshotBindingKey, useApp } from "../state/AppContext";
 import { EntityTimestamp, ErrorNotice, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
 
 export const AgentDiagnosticsView: React.FC = () => {
@@ -13,6 +13,7 @@ export const AgentDiagnosticsView: React.FC = () => {
     getResource,
     loadResource,
     executeMutation,
+    writing,
     isFounder,
     snapshot,
   } = useApp();
@@ -31,14 +32,15 @@ export const AgentDiagnosticsView: React.FC = () => {
     }
   }, [diagnosticsAgentId, agents, setDiagnosticsAgentId]);
 
+  const bindingKey = snapshotBindingKey(snapshot);
   const query = { kind: "diagnostics" as const, id: diagnosticsAgentId };
   const state = getResource(query);
 
   useEffect(() => {
-    if (diagnosticsAgentId && snapshot.connected) {
-      void loadResource(query);
+    if (diagnosticsAgentId && snapshot.connected && bindingKey) {
+      void loadResource({ kind: "diagnostics", id: diagnosticsAgentId });
     }
-  }, [diagnosticsAgentId, snapshot.connected]);
+  }, [diagnosticsAgentId, snapshot.connected, bindingKey, loadResource]);
 
   const submitControl = async () => {
     if (!pendingControl || !diagnosticsAgentId || !controlReason.trim() || !controlConfirmed) return;
@@ -88,6 +90,7 @@ export const AgentDiagnosticsView: React.FC = () => {
                 <button
                   type="button"
                   className="btn btn-sm"
+                  disabled={writing}
                   onClick={() =>
                     void executeMutation(
                       { kind: "diagnosticRefresh", target: diagnosticsAgentId },
@@ -174,10 +177,11 @@ export const AgentDiagnosticsView: React.FC = () => {
             <button
               type="button"
               className="btn btn-danger btn-sm"
-              disabled={!controlReason.trim() || !controlConfirmed}
+              disabled={!controlReason.trim() || !controlConfirmed || writing}
+              aria-busy={writing || undefined}
               onClick={() => void submitControl()}
             >
-              Confirm &amp; dispatch
+              {writing ? "Dispatching..." : "Confirm & dispatch"}
             </button>
             <button type="button" className="btn btn-sm" onClick={() => setPendingControl(null)}>
               Cancel

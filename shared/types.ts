@@ -336,8 +336,10 @@ export interface ProposalRecord {
 export interface ResourceState {
   loading: boolean;
   loadedAt?: number;
+  receivedSeq?: number;
   value?: JSONValue;
   failure?: string;
+  failureCode?: string;
   warnings: string[];
 }
 

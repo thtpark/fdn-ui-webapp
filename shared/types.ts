@@ -339,6 +339,7 @@ export interface ResourceState {
   receivedSeq?: number;
   value?: JSONValue;
   failure?: string;
+  failureCode?: string;
   warnings: string[];
 }
 

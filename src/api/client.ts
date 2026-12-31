@@ -24,15 +24,15 @@ export class ApiError extends Error {
   constructor(
     message: string,
     opts: {
-      status: number;
+      status?: number;
       code?: string;
       retryable?: boolean;
       snapshot?: ConnectionSnapshot;
-    },
+    } = {},
   ) {
     super(message);
     this.name = "ApiError";
-    this.status = opts.status;
+    this.status = opts.status ?? 500;
     this.code = opts.code ?? "internal";
     this.retryable = opts.retryable ?? false;
     this.snapshot = opts.snapshot;
@@ -47,6 +47,16 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
+  const fallbackCode =
+    res.status === 403
+      ? "permission-denied"
+      : res.status === 404
+        ? "not-found"
+        : res.status === 409
+          ? "conflict"
+          : res.status === 400
+            ? "invalid"
+            : "internal";
   let data: (T & { ok?: boolean; error?: unknown; snapshot?: ConnectionSnapshot }) | undefined;
   let rawText = "";
   if (typeof res.text === "function") {
@@ -85,7 +95,7 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       typeof errObj?.retryable === "boolean" ? errObj.retryable : res.status >= 500;
     throw new ApiError(msg, {
       status: res.status,
-      code: errCode,
+      code: errCode ?? fallbackCode,
       retryable: errRetryable,
       snapshot: data?.snapshot,
     });

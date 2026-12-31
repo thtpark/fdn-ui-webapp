@@ -329,7 +329,15 @@ class ObserverSession {
   }
 
   public async subscribe(queries: ReadQuery[]): Promise<void> {
-    const filtered = queries.filter((q) => isSubscribableQuery(q.kind));
+    const filtered = queries.filter((q) => {
+      if (!q || typeof q !== "object" || !isSubscribableQuery(q.kind)) return false;
+      try {
+        buildReadArguments(q);
+        return true;
+      } catch {
+        return false;
+      }
+    });
     const map = new Map<string, ReadQuery>();
     for (const q of filtered) {
       map.set(queryKey(q), q);
@@ -541,6 +549,7 @@ export class PreviewCLIAdapter implements AgentCLIAdapter {
   public readonly engine = new PreviewCLIEngine();
 
   public async query(q: ReadQuery): Promise<CLIResponse> {
+    buildReadArguments(q);
     return this.engine.query(q);
   }
 

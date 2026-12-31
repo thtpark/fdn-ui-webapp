@@ -199,6 +199,9 @@ function failureCodeFromError(err: unknown): string | undefined {
     if (err.status === 404) return "not-found";
     if (err.code) return err.code;
   }
+  if (typeof (err as { code?: unknown })?.code === "string") {
+    return String((err as { code: string }).code);
+  }
   return undefined;
 }
 

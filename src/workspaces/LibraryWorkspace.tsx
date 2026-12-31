@@ -1,17 +1,21 @@
 import React, { useEffect, useState } from "react";
-import { Activity, Book, Folder, Lock, Plus } from "lucide-react";
+import { Activity, Book, Folder, Lock, Package, Plus } from "lucide-react";
 import { LIBRARY_SECTIONS, type LibrarySection } from "@shared/navigation";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
-import { useApp } from "../state/AppContext";
+import { snapshotBindingKey, useApp } from "../state/AppContext";
 import { EntityTimestamp, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
 import { FilesWorkspace } from "./FilesWorkspace";
+import { DeliveryWorkspace } from "./DeliveryWorkspace";
 import { InformationWorkspace } from "./InformationWorkspace";
 
 export const LibraryWorkspace: React.FC = () => {
-  const { section, navigate } = useApp();
+  const { section, navigate, snapshot } = useApp();
+  const bindingKey = snapshotBindingKey(snapshot) ?? "disconnected";
   const activeLib: LibrarySection = (
-    ["files", "notes", "publications", "activity", "knowledge"].includes(section) ? section : "files"
+    ["files", "notes", "publications", "delivery", "activity", "knowledge"].includes(section)
+      ? section
+      : "files"
   ) as LibrarySection;
 
   const iconFor = (id: LibrarySection) => {
@@ -22,6 +26,8 @@ export const LibraryWorkspace: React.FC = () => {
         return <Book size={15} />;
       case "publications":
         return <Book size={15} />;
+      case "delivery":
+        return <Package size={15} />;
       case "activity":
         return <Activity size={15} />;
       case "knowledge":
@@ -38,6 +44,7 @@ export const LibraryWorkspace: React.FC = () => {
             <button
               key={s.id}
               type="button"
+              data-testid={`library-nav-${s.id}`}
               className={`nav-btn ${activeLib === s.id ? "active" : ""}`}
               onClick={() => navigate(s.id)}
             >
@@ -54,6 +61,7 @@ export const LibraryWorkspace: React.FC = () => {
             <button
               key={s.id}
               type="button"
+              data-testid={`library-nav-${s.id}`}
               className={`nav-btn ${activeLib === s.id ? "active" : ""}`}
               onClick={() => navigate(s.id)}
             >
@@ -71,6 +79,7 @@ export const LibraryWorkspace: React.FC = () => {
         {activeLib === "files" && <FilesWorkspace />}
         {activeLib === "notes" && <NotesView />}
         {activeLib === "publications" && <PublicationsView />}
+        {activeLib === "delivery" && <DeliveryWorkspace key={bindingKey} />}
         {activeLib === "activity" && <InformationWorkspace section="activity" />}
         {activeLib === "knowledge" && <PrivateKnowledgeView />}
       </div>

@@ -231,13 +231,21 @@ export type ReadQueryKind =
   | "publicationVersion"
   | "sharing"
   | "sharingSessions"
-  | "sharingStatus";
+  | "sharingStatus"
+  | "repositories"
+  | "repository"
+  | "products"
+  | "product"
+  | "build"
+  | "releases"
+  | "release";
 
 export interface ReadQuery {
   kind: ReadQueryKind;
   id?: string;
   scope?: string;
   project?: string;
+  product?: string;
   assignee?: string;
   status?: string;
   cursor?: string;

@@ -17,6 +17,7 @@ import { snapshotBindingKey, useApp } from "../state/AppContext";
 import { EntityTimestamp, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
 import { AgentDiagnosticsView } from "./AgentDiagnosticsView";
+import { VersionHistory } from "../components/VersionHistory";
 
 export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ section }) => {
   const {
@@ -296,6 +297,9 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
             </button>
           </div>
 
+          {snapshot.connected && (
+            <VersionHistory key={`history-${bindingKey ?? "connected"}`} loadResource={loadResource} />
+          )}
           {snapshot.connected && <AgentDiagnosticsView key={bindingKey ?? "connected"} />}
 
           {/* Retained Private Proposals & Exact Reconciliation */}

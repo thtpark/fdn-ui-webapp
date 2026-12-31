@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import type {
   ChatConversation,
+  CLIResponse,
+  ReadQuery,
   ConnectionSettings,
   DiagnosticsSnapshotRecord,
   IdentityBinding,
@@ -11,6 +13,7 @@ import type {
   ProposalRecord,
 } from "../shared/types.js";
 import { identityBindingsEqual, isValidIdentityBinding } from "../shared/types.js";
+import { historyArguments, historyPage } from "../shared/versionHistory.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { isValidExecutablePath, pickBestInstalledCLI } from "./cliDiscovery.js";
 
@@ -215,6 +218,49 @@ export class PrivateStore {
       fs.unlinkSync(path.join(this.root, "chats", scope, `${safeId}.json`));
     } catch {
       // Ignore missing chat
+    }
+  }
+
+  // Electron binds an ephemeral origin on each launch. Keep server pages in
+  // the private bridge store so offline browsing does not depend on the port.
+  private historyKey(binding: IdentityBinding, q: ReadQuery): string | undefined {
+    if (this.preview || !isValidIdentityBinding(binding) || q.kind !== "serverHistory" || q.search) return;
+    return stableHash({ scope: this.bindingScope(binding), args: historyArguments(q) });
+  }
+
+  public cachedHistory(binding: IdentityBinding, q: ReadQuery): CLIResponse | undefined {
+    try {
+      const key = this.historyKey(binding, q);
+      if (!key) return;
+      const record = this.readJson<{ key: string; at: number; page: JSONValue }>(
+        path.join(this.root, "history", key + ".json"),
+      );
+      if (record?.key !== key || !Number.isSafeInteger(record.at) || record.at < 1) return;
+      const page = historyPage(record.page, q);
+      return { data: page, historyCachedAt: record.at, warnings: ["Showing saved Foundation history."] };
+    } catch {
+      return;
+    }
+  }
+
+  public saveHistory(binding: IdentityBinding, q: ReadQuery, data: JSONValue, at: number): void {
+    try {
+      const key = this.historyKey(binding, q);
+      if (!key) return;
+      const dir = path.join(this.root, "history");
+      const file = path.join(dir, key + ".json");
+      const record = { key, at, page: historyPage(data, q) };
+      if (Buffer.byteLength(JSON.stringify(record, null, 2)) > 512 * 1024) return;
+      if ((this.readJson<{ at: number }>(file)?.at ?? 0) > at) return;
+      this.writeAtomicJson(file, record);
+      const pages = fs.readdirSync(dir)
+        .filter((name) => /^[a-f0-9]{32}\.json$/.test(name))
+        .map((name) => path.join(dir, name))
+        .map((file) => ({ file, time: fs.lstatSync(file).mtimeMs }))
+        .sort((a, b) => b.time - a.time);
+      for (const { file } of pages.slice(32)) fs.unlinkSync(file);
+    } catch {
+      // An inaccessible cache must not interfere with a live read.
     }
   }
 

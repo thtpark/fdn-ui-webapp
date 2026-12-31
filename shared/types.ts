@@ -96,6 +96,7 @@ export function isOutcomeUnknown(failure: CLIFailure): boolean {
 }
 
 export interface CLIResponse {
+  historyCachedAt?: number;
   data: JSONValue;
   operation_id?: string | null;
   warnings: string[];
@@ -157,6 +158,8 @@ export interface AgentSnapshot {
 
 export type ReadQueryKind =
   | "version"
+  | "foundationHistory"
+  | "serverHistory"
   | "help"
   | "status"
   | "identity"
@@ -228,13 +231,21 @@ export type ReadQueryKind =
   | "publicationVersion"
   | "sharing"
   | "sharingSessions"
-  | "sharingStatus";
+  | "sharingStatus"
+  | "repositories"
+  | "repository"
+  | "products"
+  | "product"
+  | "build"
+  | "releases"
+  | "release";
 
 export interface ReadQuery {
   kind: ReadQueryKind;
   id?: string;
   scope?: string;
   project?: string;
+  product?: string;
   assignee?: string;
   status?: string;
   cursor?: string;
@@ -248,6 +259,8 @@ export interface ReadQuery {
   publication_kind?: string;
   start?: string;
   end?: string;
+  view?: "releases" | "overview" | "impact";
+  search?: string;
 }
 
 export type MutationKind =
@@ -334,6 +347,7 @@ export interface ProposalRecord {
 }
 
 export interface ResourceState {
+  historyCachedAt?: number;
   loading: boolean;
   loadedAt?: number;
   receivedSeq?: number;

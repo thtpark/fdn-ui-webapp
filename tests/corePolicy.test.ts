@@ -4,6 +4,7 @@ import {
   buildMutationArguments,
   buildReadArguments,
   buildTaskVerifyPayload,
+  isPagedQuery,
   queryKey,
   requiresProtectedTerminal,
   validateNoteChangeReason,
@@ -715,6 +716,99 @@ describe("CLI commands, policies, and entity references", () => {
         reason: "bad\0reason",
       }),
     ).toThrow(/NUL byte|too long/i);
+  });
+
+  it("builds exact read CLI arguments for supported hosted delivery queries and rejects unsupported ones", () => {
+    expect(
+      buildReadArguments({
+        kind: "repositories",
+        project: "project_44444444444444444444444444444444",
+        limit: 2,
+        cursor: "cur_repo_1",
+      }),
+    ).toEqual([
+      "repository",
+      "list",
+      "--project",
+      "project_44444444444444444444444444444444",
+      "--limit",
+      "2",
+      "--cursor",
+      "cur_repo_1",
+    ]);
+    expect(buildReadArguments({ kind: "repository", id: "repository_11111111111111111111111111111111" })).toEqual([
+      "repository",
+      "show",
+      "repository_11111111111111111111111111111111",
+    ]);
+    expect(buildReadArguments({ kind: "products", limit: 10 })).toEqual([
+      "software",
+      "list",
+      "--limit",
+      "10",
+    ]);
+    expect(buildReadArguments({ kind: "product", id: "product_11111111111111111111111111111111" })).toEqual([
+      "software",
+      "show",
+      "product_11111111111111111111111111111111",
+    ]);
+    expect(buildReadArguments({ kind: "build", id: "build_11111111111111111111111111111111" })).toEqual([
+      "build",
+      "show",
+      "build_11111111111111111111111111111111",
+    ]);
+    expect(
+      buildReadArguments({
+        kind: "releases",
+        product: "product_11111111111111111111111111111111",
+        limit: 5,
+        cursor: "cur_rel_1",
+      }),
+    ).toEqual([
+      "release",
+      "list",
+      "--product",
+      "product_11111111111111111111111111111111",
+      "--limit",
+      "5",
+      "--cursor",
+      "cur_rel_1",
+    ]);
+    expect(buildReadArguments({ kind: "release", id: "release_11111111111111111111111111111111" })).toEqual([
+      "release",
+      "show",
+      "release_11111111111111111111111111111111",
+    ]);
+
+    expect(isPagedQuery("repositories")).toBe(true);
+    expect(isPagedQuery("products")).toBe(true);
+    expect(isPagedQuery("releases")).toBe(true);
+    expect(isPagedQuery("build")).toBe(false);
+    expect(isPagedQuery("repository")).toBe(false);
+    expect(isPagedQuery("product")).toBe(false);
+    expect(isPagedQuery("release")).toBe(false);
+
+    // Unsupported plural `builds` and invalid filters must fail with code "invalid"
+    const invalidCases = [
+      { kind: "builds" },
+      { kind: "releases" },
+      { kind: "releases", product: "product_11111111111111111111111111111111", project: "project_foundation" },
+      { kind: "repositories", product: "product_11111111111111111111111111111111" },
+      { kind: "products", product: "product_11111111111111111111111111111111" },
+      { kind: "build" },
+      { kind: "build", id: "--flag" },
+      { kind: "repositories", limit: 0 },
+      { kind: "repositories", limit: 201 },
+    ];
+    for (const bad of invalidCases) {
+      let caught: { code?: string } | undefined;
+      try {
+        buildReadArguments(bad as Parameters<typeof buildReadArguments>[0]);
+      } catch (err) {
+        caught = err as { code?: string };
+      }
+      expect(caught?.code).toBe("invalid");
+    }
   });
 
   it("parses, maps, and tokenizes real fdn room messages, publication versions, notes, Adhoc, rooms, and projects", () => {

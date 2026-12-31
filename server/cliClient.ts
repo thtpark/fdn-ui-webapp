@@ -419,11 +419,23 @@ export class LocalCLIAdapter implements AgentCLIAdapter {
         } satisfies CLIFailure);
       }, timeoutMs);
 
-      child.stdout.on("data", (d: Buffer) => {
-        stdout += d.toString("utf8");
+      // Decode across chunk boundaries. A history page has a 256 KiB
+      // payload budget, plus envelope, escaping and diagnostic overhead.
+      let bytes = 0;
+      const collect = (chunk: string) => {
+        if (commandArgs[0] !== "history") return true;
+        bytes += Buffer.byteLength(chunk);
+        if (bytes <= 1024 * 1024) return true;
+        child.kill("SIGTERM");
+        reject({ code: "incompatible", message: "History page exceeds the output limit.",
+          retryable: false } satisfies CLIFailure);
+        return false;
+      };
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+        if (collect(chunk)) stdout += chunk;
       });
-      child.stderr.on("data", (d: Buffer) => {
-        stderr += d.toString("utf8");
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+        if (collect(chunk)) stderr += chunk;
       });
       child.on("error", (err) => {
         clearTimeout(timer);
@@ -459,7 +471,10 @@ export class LocalCLIAdapter implements AgentCLIAdapter {
   }
 
   public async query(q: ReadQuery): Promise<CLIResponse> {
-    const direct = ["additionStatus", "assistanceStatus", "sharingStatus", "provider"].includes(q.kind);
+    const direct = [
+      "additionStatus", "assistanceStatus", "sharingStatus", "provider",
+      "foundationHistory", "serverHistory",
+    ].includes(q.kind);
     const offline = ["version", "help", "guides", "guide"].includes(q.kind);
     if (!direct && (!offline || this.observer.started)) {
       try {

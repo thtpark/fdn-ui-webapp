@@ -2,6 +2,7 @@ import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./t
 import { asBool, asNumber, asString } from "./types.js";
 import { INVALID_REPLY_PARENT_ERROR, isValidCommentReplyParentId } from "./discussion.js";
 import { isIdentityChangingFlag, resolveCliCommand } from "./commandPolicy.js";
+import { historyArguments } from "./versionHistory.js";
 
 function invalidMutationError(message: string): Error & { code: "invalid"; retryable: false } {
   return Object.assign(new Error(message), { code: "invalid" as const, retryable: false as const });
@@ -36,6 +37,8 @@ export function validateNoteChangeReason(reason: string): string | null {
 }
 
 export const PAGED_QUERY_KINDS = new Set<ReadQueryKind>([
+  "foundationHistory",
+  "serverHistory",
   "tasks",
   "taskOccurrences",
   "inbox",
@@ -55,6 +58,8 @@ export const NON_SUBSCRIBABLE_QUERY_KINDS = new Set<ReadQueryKind>([
   "inventoryRefresh",
   "doctor",
   "version",
+  "foundationHistory",
+  "serverHistory",
   "help",
   "additionStatus",
   "assistanceStatus",
@@ -123,6 +128,9 @@ export function buildReadArguments(query: ReadQuery): string[] {
   switch (query.kind) {
     case "version":
       return ["--version"];
+    case "foundationHistory":
+    case "serverHistory":
+      return historyArguments(query);
     case "help":
       return ["help"];
     case "status":

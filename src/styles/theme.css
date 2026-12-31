@@ -892,6 +892,41 @@ textarea {
   font-family: var(--font-mono);
 }
 
+.version-browser,
+.version-changes {
+  margin-top: 12px;
+}
+
+.version-range {
+  align-items: flex-end;
+  margin: 14px 0;
+  gap: 16px;
+}
+
+.version-range .field-group {
+  flex: 1 1 160px;
+}
+
+.version-changes {
+  max-height: 48vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.version-changes article {
+  border-top: 1px solid var(--border);
+  padding: 14px 0 8px;
+  line-height: 1.55;
+}
+
+.version-changes p {
+  margin: 6px 0 10px;
+}
+
+.version-changes strong.small {
+  color: var(--accent);
+}
+
 /* Files grid */
 .files-grid {
   display: grid;

@@ -513,6 +513,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const loadResource = useCallback(async (q: ReadQuery): Promise<ResourceState> => {
+    // History owns its current page. Retaining a global resource for every
+    // cursor and prefix would eventually materialize the entire archive.
+    if (q.kind === "serverHistory" || q.kind === "foundationHistory") {
+      try {
+        const { response } = await api.query(q);
+        return { loading: false, value: response.data, warnings: response.warnings,
+          historyCachedAt: response.historyCachedAt };
+      } catch (err) {
+        return { loading: false, failure: formatErrorMessage(err, "History unavailable."),
+          failureCode: failureCodeFromError(err), warnings: [] };
+      }
+    }
     const key = queryKey(q);
     const isProjectQuery = parseProjectQueryTarget(key, q) !== null;
     const keyAtStart = bindingKeyRef.current;

@@ -12,11 +12,20 @@ A **React + TypeScript + Vite** replication of `../fdn-ui-macos` (v`0.4.32`, pin
 
 ## Foundation version history
 
-Open **Account → Diagnostics & maintenance → Version history** to compare
-releases and read migration notes. The connected bridge requests server
-history first and can use the local CLI's embedded catalog. The source label
-shows which timeline is displayed. The `history` command requires the
-history-enabled Foundation CLI (0.3.99 source or later).
+Open **Account → Diagnostics & maintenance → Version history**. Releases shows
+the latest 50 entries. Use Older and Newer for adjacent pages. Type a version
+prefix for up to eight suggestions, then compare changes after one version
+through another. Overview groups milestones. Upgrade impact shows entries
+with migration guidance. All three views use bounded server queries.
+
+The bridge needs the history-enabled Foundation CLI (0.3.99 source or later).
+While a local identity is connected, a temporary server outage can show the
+exact previously viewed page with its saved time. The private local cache
+retains at most 32 pages of up to 512 KiB apiece across identities. Access
+requires the same instance, agent, device and generation. Prefix searches
+are never saved. A missing first page can fall back to the CLI's recent
+bundled history. The viewer labels that source and its available range.
+Reload retries the server from the first page.
 
 ## Architecture
 

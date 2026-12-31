@@ -298,7 +298,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
           </div>
 
           {snapshot.connected && (
-            <VersionHistory key={bindingKey ?? "connected"} loadResource={loadResource} />
+            <VersionHistory key={`history-${bindingKey ?? "connected"}`} loadResource={loadResource} />
           )}
           {snapshot.connected && <AgentDiagnosticsView key={bindingKey ?? "connected"} />}
 

@@ -1223,7 +1223,19 @@ export class FoundationLocalServer {
       const binding = this.binding;
       const store = this.store;
       const epoch = this.connectionEpoch;
-      const result = await cli.query(query);
+      const startedAt = Date.now();
+      let result: CLIResponse;
+      try {
+        result = await cli.query(query);
+      } catch (err) {
+        const failure = normalizeCliFailure(err);
+        if (query.kind !== "serverHistory" || !["transport", "unavailable", "timeout"].includes(failure.code)) {
+          throw err;
+        }
+        const cached = store.cachedHistory(binding, query);
+        if (!cached) throw err;
+        result = cached;
+      }
       if (!this.isCurrentConnection(epoch, cli)) {
         return sendJson(res, 403, {
           ok: false,
@@ -1233,6 +1245,9 @@ export class FoundationLocalServer {
             retryable: false,
           },
         });
+      }
+      if (query.kind === "serverHistory" && !result.historyCachedAt) {
+        store.saveHistory(binding, query, result.data, startedAt);
       }
       if (query.kind === "diagnostics" && query.id && binding) {
         store.saveDiagnosticsSnapshot(binding, query.id, result.data);

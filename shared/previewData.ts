@@ -7,7 +7,7 @@ import type {
   ReadQuery,
 } from "./types.js";
 import { asArray, asBool, asNumber, asObject, asString, entityIdOf } from "./types.js";
-import { historyRange, historyVersion } from "./versionHistory.js";
+import { historyArguments, historyPrefix, historyVersion, type HistoryEntry } from "./versionHistory.js";
 import {
   MAX_NOTE_CONTENT_BYTES,
   queryKey,
@@ -1130,15 +1130,34 @@ function encodeUtf8Base64(text: string): string {
     switch (q.kind) {
       case "foundationHistory":
       case "serverHistory": {
+        historyArguments(q);
         const from = historyVersion(q.start);
         const to = historyVersion(q.end) || "0.3.84";
-        const entries = historyRange([
+        const catalog: HistoryEntry[] = [
           { version: "0.3.82", status: "tagged", summary: "New feedback can reopen completed work." },
           { version: "0.3.83", status: "tagged", summary: "Local cleanup can preview its changes." },
           { version: "0.3.84", status: "tagged", summary: "Clients can request task counts directly.",
             migrations: ["Use matching embedded clients to read task summaries."] },
-        ], from, to);
-        return ok({ from, to, summary: entries.map((item) => item.summary).join("\n") || "No changes.", entries });
+        ];
+        const position = (v: string) => {
+          const i = catalog.findIndex((e) => e.version === v);
+          if (i < 0) throw new Error("Unknown version.");
+          return i + 1;
+        };
+        const view = q.view ?? "releases";
+        const all = catalog.slice(from ? position(from) : 0, position(to)).reverse()
+          .filter((e) => e.version.startsWith(historyPrefix(q.search)));
+        const results = view === "impact" ? all.filter((e) => e.migrations?.length)
+          : view === "overview" && all.length
+            ? [{ version: all[0].version, status: "milestone", summary: all.map((e) => e.summary).join(" ") }]
+            : all;
+        const offset = q.cursor ? Number(q.cursor.replace(/^h1\./, "")) : 0;
+        const entries = results.slice(offset, offset + (q.limit ?? 50));
+        const after = offset + entries.length;
+        return ok({ from, to, earliest: "0.3.82", latest: "0.3.84", view, entries,
+          summary: from === to ? "No changes between identical versions." : "Foundation preview", total: results.length,
+          partial: q.kind === "foundationHistory",
+          ...(after < results.length ? { next_cursor: "h1." + after } : {}) });
       }
       case "version":
         return ok({

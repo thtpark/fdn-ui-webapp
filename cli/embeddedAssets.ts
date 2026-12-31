@@ -5,4 +5,4 @@ export function loadEmbeddedWebAssets(): Map<string, EmbeddedAsset> {
   return new Map();
 }
 
-export const CLI_VERSION = "0.4.33";
+export const CLI_VERSION = "0.4.34";

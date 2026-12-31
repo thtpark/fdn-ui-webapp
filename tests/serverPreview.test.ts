@@ -29,6 +29,18 @@ describe("PreviewCLI & Localhost REST API", () => {
     return { status: res.status, data: (await res.json()) as T };
   }
 
+  it("reads local and server version history over the existing query bridge", async () => {
+    for (const kind of ["foundationHistory", "serverHistory"]) {
+      const result = await post<{ response: CLIResponse }>("/api/query", {
+        kind, start: "0.3.82", end: "0.3.83",
+      });
+      expect(result.status).toBe(200);
+      expect(result.data.response.data).toMatchObject({
+        from: "0.3.82", to: "0.3.83", entries: [{ version: "0.3.83" }],
+      });
+    }
+  });
+
   it("loads preview dataset including 60 discussions per task and 144 messages", async () => {
     const tasks = await post<{ ok: boolean; response: { data: { items: unknown[] } } }>(
       "/api/query",

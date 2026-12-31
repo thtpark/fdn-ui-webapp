@@ -10,6 +10,14 @@ retain the licenses under which they were released.
 
 A **React + TypeScript + Vite** replication of `../fdn-ui-macos` (v`0.4.32`, pinned to Foundation `0.3.84`), strictly accessible on **localhost (`127.0.0.1`)** and packaged with **Electron** as a native desktop app for **Linux (Ubuntu)** (`.deb` and `AppImage`).
 
+## Foundation version history
+
+Open **Account → Diagnostics & maintenance → Version history** to compare
+releases and read migration notes. The connected bridge requests server
+history first and can use the local CLI's embedded catalog. The source label
+shows which timeline is displayed. The `history` command requires the
+history-enabled Foundation CLI (0.3.99 source or later).
+
 ## Architecture
 
 - **Frontend (`src/`)**: React 19, TypeScript, Vite, Lucide icons, xterm.js, and bundled `@novnc/novnc`.

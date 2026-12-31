@@ -157,6 +157,8 @@ export interface AgentSnapshot {
 
 export type ReadQueryKind =
   | "version"
+  | "foundationHistory"
+  | "serverHistory"
   | "help"
   | "status"
   | "identity"

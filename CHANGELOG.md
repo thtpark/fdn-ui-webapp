@@ -1,5 +1,15 @@
 # Release notes
 
+## 0.4.35
+
+- **Hosted delivery view:** Added a read-only **Hosted delivery** section under
+  **Library** backed by Foundation `observe` for repositories, software
+  products, individual builds, and paginated releases, with strict read-query
+  validation.
+- **Typed task verification:** Added accept and rework decision controls in
+  task verification, sending typed verification payloads with required rework
+  feedback while preserving stale-revision and authorization checks.
+
 ## 0.4.34
 
 Open **Account → Diagnostics & maintenance → Version history** to see how

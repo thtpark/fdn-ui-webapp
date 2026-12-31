@@ -1053,4 +1053,200 @@ describe("Web announcement controls aligned with fdn announcementAuthority", () 
       getSplitDetail().queryByRole("button", { name: /Announce to project/i }),
     ).not.toBeInTheDocument();
   });
+
+  it("applies a newer single-project HTTP revocation response after an older same-key project observation arrives in flight", async () => {
+    let nowMs = 1_798_660_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+
+    const delegateSnapshot = makeSnapshot({ id: DELEGATE_ID, name: "SimDelegate", founder: false });
+    const rev2Project = defaultProjects().find((p) => p.id === PROJECT_ACTIVE_DELEGATED_ID)!;
+    const rev3RevokedProject = {
+      ...rev2Project,
+      delegates: [FOUNDER_ID],
+      revision: 3,
+      epoch: 3,
+    };
+    let projectReadCount = 0;
+    let releaseDeferredProjectRead: ((res: MockResponse) => void) | null = null;
+
+    const { pushProjectObservation, setProjects, mutateRequests } = setupAnnouncementApi({
+      snapshot: delegateSnapshot,
+      onProjectQuery: (projectId) => {
+        if (projectId !== PROJECT_ACTIVE_DELEGATED_ID) return undefined;
+        projectReadCount += 1;
+        if (projectReadCount === 2) {
+          return new Promise<MockResponse>((resolve) => {
+            releaseDeferredProjectRead = resolve;
+          });
+        }
+        return undefined;
+      },
+    });
+
+    render(<App />);
+    await openProjectsView();
+    await getSplitDetail().findByRole("heading", { name: "Active Delegated Project" });
+    await waitFor(() => {
+      expect(projectReadCount).toBe(1);
+    });
+
+    // Open project announcement modal with rev-2 / epoch-2 delegated authority cached
+    fireEvent.click(getSplitDetail().getByRole("button", { name: /Announce to project/i }));
+    const modal = getOpenModal();
+    expect(await modal.findByRole("button", { name: /Send to 2 recipient\(s\)/i })).toBeEnabled();
+
+    // Defer the second single-project read (via Refresh audience)
+    nowMs += 100;
+    fireEvent.click(modal.getByRole("button", { name: /Refresh audience/i }));
+    await waitFor(() => {
+      expect(projectReadCount).toBe(2);
+      expect(releaseDeferredProjectRead).not.toBeNull();
+    });
+
+    // Emit an older same-key rev-2 project observation while the HTTP read is still pending
+    nowMs += 100;
+    await act(async () => {
+      pushProjectObservation(rev2Project);
+    });
+    expect(modal.getByRole("button", { name: /Send to 2 recipient\(s\)/i })).toBeEnabled();
+
+    // Resolve the deferred single-project HTTP read with newer rev-3 / epoch-3 removing delegation
+    nowMs += 100;
+    setProjects(
+      defaultProjects().map((p) =>
+        p.id === PROJECT_ACTIVE_DELEGATED_ID ? rev3RevokedProject : p,
+      ),
+    );
+    await act(async () => {
+      releaseDeferredProjectRead?.(
+        jsonResponse({ ok: true, response: { data: rev3RevokedProject, warnings: [] } }),
+      );
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(modal.getByRole("button", { name: /Send to 0 recipient\(s\)/i })).toBeDisabled();
+    });
+    expect(modal.getByText(/Audience preview unavailable/i)).toBeInTheDocument();
+    expect(modal.queryByText("SimFounder")).not.toBeInTheDocument();
+    expect(modal.queryByText("SimObserver")).not.toBeInTheDocument();
+    expect(modal.getByRole("alert")).toHaveTextContent(
+      /Project announcements require current authority for that active project/i,
+    );
+    fireEvent.click(modal.getByRole("button", { name: /Send to 0 recipient\(s\)/i }));
+    expect(mutateRequests).toHaveLength(0);
+
+    // Close modal -> Projects, Agents, and Messages controls reflect rev-3 revocation
+    fireEvent.click(modal.getByRole("button", { name: /^Cancel$/i }));
+    await waitFor(() => {
+      expect(document.querySelector(".modal-panel")).toBeNull();
+    });
+    expect(getSplitDetail().getByText(/Epoch 3 · Rev 3/i)).toBeInTheDocument();
+    expect(
+      getSplitDetail().queryByRole("button", { name: /Announce to project/i }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("sidebar-agents"));
+    await screen.findByPlaceholderText("Search agents...");
+    expect(getSplitHeader().queryByRole("button", { name: /^Announce$/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("sidebar-messages"));
+    await screen.findByPlaceholderText("Search conversations...");
+    expect(
+      getSplitHeader().queryByRole("button", { name: /Announce to all active agents/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("applies a newer projects-list HTTP revocation response after an older same-key projects observation arrives in flight", async () => {
+    let nowMs = 1_798_660_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+
+    const delegateSnapshot = makeSnapshot({ id: DELEGATE_ID, name: "SimDelegate", founder: false });
+    const rev2Projects = defaultProjects();
+    const rev3RevokedProjects = rev2Projects.map((p) =>
+      p.id === PROJECT_ACTIVE_DELEGATED_ID
+        ? { ...p, delegates: [FOUNDER_ID], revision: 3, epoch: 3 }
+        : p,
+    );
+    let projectsListCalls = 0;
+    let releaseDeferredListRead: ((res: MockResponse) => void) | null = null;
+
+    const { pushProjectsObservation, setProjects, mutateRequests } = setupAnnouncementApi({
+      snapshot: delegateSnapshot,
+      onProjectsQuery: () => {
+        projectsListCalls += 1;
+        if (projectsListCalls === 2) {
+          return new Promise<MockResponse>((resolve) => {
+            releaseDeferredListRead = resolve;
+          });
+        }
+        return undefined;
+      },
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByTestId("sidebar-messages"));
+    const globalAnnounceBtn = await screen.findByRole("button", {
+      name: /Announce to all active agents/i,
+    });
+    fireEvent.click(globalAnnounceBtn);
+
+    const modal = getOpenModal();
+    expect(await modal.findByRole("button", { name: /Send to 2 recipient\(s\)/i })).toBeEnabled();
+
+    // Defer the second projects-list read (via Refresh audience)
+    nowMs += 100;
+    fireEvent.click(modal.getByRole("button", { name: /Refresh audience/i }));
+    await waitFor(() => {
+      expect(projectsListCalls).toBe(2);
+      expect(releaseDeferredListRead).not.toBeNull();
+    });
+
+    // Emit an older same-key rev-2 projects observation while the HTTP read is still pending
+    nowMs += 100;
+    await act(async () => {
+      pushProjectsObservation(rev2Projects);
+    });
+    expect(modal.getByRole("button", { name: /Send to 2 recipient\(s\)/i })).toBeEnabled();
+
+    // Resolve the deferred projects-list HTTP read with newer rev-3 / epoch-3 removing delegation
+    nowMs += 100;
+    setProjects(rev3RevokedProjects);
+    await act(async () => {
+      releaseDeferredListRead?.(
+        jsonResponse({ ok: true, response: { data: { items: rev3RevokedProjects }, warnings: [] } }),
+      );
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(modal.getByRole("button", { name: /Send to 0 recipient\(s\)/i })).toBeDisabled();
+    });
+    expect(modal.getByText(/Audience preview unavailable/i)).toBeInTheDocument();
+    expect(modal.getByRole("alert")).toHaveTextContent(
+      /Global announcements require Founder or a current active-project delegate/i,
+    );
+    fireEvent.click(modal.getByRole("button", { name: /Send to 0 recipient\(s\)/i }));
+    expect(mutateRequests).toHaveLength(0);
+
+    fireEvent.click(modal.getByRole("button", { name: /^Cancel$/i }));
+    await waitFor(() => {
+      expect(document.querySelector(".modal-panel")).toBeNull();
+    });
+    expect(
+      getSplitHeader().queryByRole("button", { name: /Announce to all active agents/i }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("sidebar-agents"));
+    await screen.findByPlaceholderText("Search agents...");
+    expect(getSplitHeader().queryByRole("button", { name: /^Announce$/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("sidebar-tasks"));
+    await openProjectsView();
+    await getSplitDetail().findByRole("heading", { name: "Active Delegated Project" });
+    expect(getSplitDetail().getByText(/Epoch 3 · Rev 3/i)).toBeInTheDocument();
+    expect(
+      getSplitDetail().queryByRole("button", { name: /Announce to project/i }),
+    ).not.toBeInTheDocument();
+  });
 });

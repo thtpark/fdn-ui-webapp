@@ -58,9 +58,19 @@ export const StateBadge: React.FC<{ text: string }> = ({ text }) => {
     cls = "badge badge-blue";
     icon = lower === "completed" || lower === "awaiting verification" ? <Clock size={12} /> : <PlayCircle size={12} />;
   } else if (
-    ["paused", "blocked", "deferred", "uncertain", "sending", "stale", "queued", "unavailable", "unsupported", "chat unsupported"].includes(
-      lower,
-    )
+    [
+      "paused",
+      "blocked",
+      "deferred",
+      "uncertain",
+      "sending",
+      "stale",
+      "queued",
+      "unavailable",
+      "unsupported",
+      "chat unsupported",
+      "rework",
+    ].includes(lower) || lower.startsWith("rework")
   ) {
     cls = "badge badge-orange";
     icon = lower === "paused" ? <PauseCircle size={12} /> : <AlertTriangle size={12} />;

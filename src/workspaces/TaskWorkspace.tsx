@@ -333,6 +333,8 @@ export const TaskWorkspace: React.FC = () => {
     const tid = asString(selectedTask.id) ?? "";
     const status = asString(selectedTask.status) ?? "todo";
     const rev = asNumber(selectedTask.revision) ?? 1;
+    const resultObj = asObject(selectedTask.result);
+    const verificationObj = asObject(selectedTask.verification);
     const projectId = asString(selectedTask.project_id)?.trim() ?? "";
     const assigneeId = asString(selectedTask.assignee_id)?.trim() ?? "";
     const submittedResult = extractSubmittedResult(selectedTask);
@@ -372,6 +374,7 @@ export const TaskWorkspace: React.FC = () => {
                     kind: "taskVerify",
                     target: tid,
                     revision: rev,
+                    initial: selectedTask,
                     contextTitle: asString(selectedTask.title),
                   })
                 }
@@ -523,7 +526,12 @@ export const TaskWorkspace: React.FC = () => {
                   data-testid="task-submitted-result"
                   style={{ borderColor: "var(--accent)" }}
                 >
-                  <div className="card-title">Submitted result</div>
+                  <div className="card-title">
+                    <span>Submitted result</span>
+                    <span className="small muted">
+                      Spec v{asNumber(resultObj?.spec_generation) ?? asNumber(selectedTask.spec_generation) ?? 1} · Result v{asNumber(selectedTask.result_generation) ?? 0}
+                    </span>
+                  </div>
                   {submittedResult.summary ? (
                     <p
                       data-testid="task-result-summary"
@@ -681,6 +689,9 @@ export const TaskWorkspace: React.FC = () => {
                     }
                     const authorId = asString(item.data.author_id) ?? "";
                     const isMine = authorId === snapshot.actor?.id;
+                    const reviewObj = asObject(item.data.review);
+                    const reviewDecision = asString(reviewObj?.decision);
+                    const reviewResultGen = asNumber(reviewObj?.result_generation);
                     const replyTargetId =
                       item.kind === "comment" ? getReplyableCommentId(item.data) : undefined;
                     const canEditComment = isMine && item.kind === "comment";
@@ -710,9 +721,18 @@ export const TaskWorkspace: React.FC = () => {
                         }}
                       >
                         <div className="row-between">
-                          <div className="row">
+                          <div className="row wrap">
                             <strong>{resolveEntityLabel(authorId)}</strong>
                             <StateBadge text={item.kind} />
+                            {reviewDecision && (
+                              <StateBadge
+                                text={
+                                  reviewResultGen
+                                    ? `${reviewDecision} · result v${reviewResultGen}`
+                                    : reviewDecision
+                                }
+                              />
+                            )}
                             <EntityTimestamp seconds={item.ts} />
                             {asNumber(item.data.edited_at) && <span className="small muted">(edited)</span>}
                           </div>
@@ -890,6 +910,17 @@ export const TaskWorkspace: React.FC = () => {
                   Spec v{asNumber(selectedTask.spec_generation) ?? 1} · Result v{asNumber(selectedTask.result_generation) ?? 0} · Rev {rev}
                 </span>
               </div>
+              {verificationObj && (
+                <div className="field-group">
+                  <span className="field-label">Verification</span>
+                  <span className="small">
+                    Accepted by {resolveEntityLabel(asString(verificationObj.actor_id) ?? "")}
+                  </span>
+                  <span className="small muted">
+                    Spec v{asNumber(verificationObj.spec_generation) ?? asNumber(selectedTask.spec_generation) ?? 1} · Result v{asNumber(verificationObj.result_generation) ?? asNumber(selectedTask.result_generation) ?? 0}
+                  </span>
+                </div>
+              )}
               <div className="field-group">
                 <span className="field-label">Created</span>
                 <EntityTimestamp seconds={asNumber(selectedTask.created_at)} />

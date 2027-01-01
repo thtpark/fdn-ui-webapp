@@ -17,6 +17,8 @@ import { DEFAULT_TASK_PRIORITY_RANK, priorityForRank, TASK_PRIORITIES } from "@s
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
+import { canSupportTask, taskCoordinationAccess } from "@shared/taskCoordination";
+import { coordinationEditors, useCoordinationFields } from "./CoordinationFields";
 
 function createOperationId(): string {
   if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function") {
@@ -36,6 +38,11 @@ function editorTitle(req: EditorRequest): string {
   const titles: Record<EditorRequest["kind"], string> = {
     taskCreate: "New task",
     taskEdit: "Edit task details",
+    taskCompletion: "Change completion mode",
+    taskSupport: "Request support",
+    taskDismiss: "Dismiss support request",
+    taskInherit: "Use parent priority",
+    projectRoutes: "Edit support routes",
     taskAssign: "Assign task",
     taskProvider: "Task provider & model preference",
     taskWorkspace: "Override local workspace",
@@ -111,9 +118,15 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [projectId, setProjectId] = useState(
     asString(init.project_id) ?? asString(projects[0]?.id) ?? "",
   );
+  useEffect(() => {
+    if (request.kind === "taskCreate" && !projectId && projects.length) setProjectId(asString(projects[0].id) ?? "");
+  }, [request.kind, projectId, projects]);
   const [assigneeId, setAssigneeId] = useState(
-    asString(init.assignee_id) ?? snapshot.actor?.id ?? "",
+    asString(init.assignee_id) ?? (init.support_for ? "" : snapshot.actor?.id ?? ""),
   );
+  const selectedProject = projects.find((p) => p.id === projectId);
+  const assignees = init.support_for ? agents.filter((agent) => canSupportTask(agent, init, selectedProject)) : agents;
+  const missingSupporter = !!init.support_for && !assignees.some((a) => a.id === assigneeId);
   const [status, setStatus] = useState(
     init.status === "backlog" ? "backlogged" : asString(init.status) ?? "todo",
   );
@@ -166,6 +179,8 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
       if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
       if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      if (request.kind === "taskCreate" && typeof d.project_id === "string") setProjectId(d.project_id);
+      coordination.restore(d);
       if (request.kind === "taskCreate" || request.kind === "taskEdit") {
         const saved = priorityForRank(d.priority);
         if (saved) setPriorityRank(saved.rank);
@@ -220,12 +235,15 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     setDirty(true);
     setDraftSavedNotice(null);
   };
+  const coordination = useCoordinationFields(request, projectId, markDirty);
 
   const persistDraft = async (): Promise<{ ok: true } | { ok: false; detail: string }> => {
     try {
       const draft: JSONObject = request.kind === "taskVerify"
         ? { reason, verifyDecision }
-        : { title, body, criteria, reason };
+        : coordinationEditors.includes(request.kind)
+          ? { reason, ...coordination.draft() }
+          : { title, body, criteria, reason, ...coordination.draft() };
       if ((request.kind === "taskCreate" || request.kind === "taskEdit") &&
           priorityRank !== undefined && priorityRank !== initialRank) {
         draft.priority = priorityRank;
@@ -323,11 +341,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     "taskArchive",
     "taskStop",
     "taskWithdraw",
+    "taskDismiss",
+    "taskApprove",
     "taskVerify",
     "usageReset",
   ].includes(request.kind);
 
-  const needsReason = ["noteEdit", "usageReset", "signInRequest", "taskStop", "taskArchive", "taskVerify"].includes(
+  const needsReason = ["noteEdit", "usageReset", "signInRequest", "taskStop", "taskArchive", "taskVerify", "projectRoutes", "taskDismiss", "taskApprove"].includes(
     request.kind,
   );
 
@@ -340,6 +360,12 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const buildMutation = (): { mutation: Mutation; refresh: ReadQuery[] } => {
     const t = request.target ?? "";
     switch (request.kind) {
+      case "taskCompletion":
+      case "taskSupport":
+      case "taskDismiss":
+      case "taskInherit":
+      case "projectRoutes":
+        return coordination.build(reason.trim());
       case "taskCreate":
         return {
           mutation: {
@@ -348,6 +374,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
               title: title.trim(),
               project_id: projectId,
               priority: priorityRank ?? DEFAULT_TASK_PRIORITY_RANK,
+              ...coordination.modeFields(),
               ...(provider ? { provider, model } : {}),
               description: body,
               acceptance_criteria: criteria,
@@ -358,9 +385,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       case "taskEdit": {
         // Sending any specification field resets readiness, even if its value is unchanged.
         const changes: JSONObject = {};
-        if (title !== (asString(init.title) ?? "")) changes.title = title.trim();
-        if (body !== (asString(init.description) ?? "")) changes.description = body;
-        if (criteria !== (asString(init.acceptance_criteria) ?? "")) changes.acceptance_criteria = criteria;
+        if (!init.support_for && title !== (asString(init.title) ?? "")) changes.title = title.trim();
+        if (!init.support_for && body !== (asString(init.description) ?? "")) changes.description = body;
+        if (!init.support_for && criteria !== (asString(init.acceptance_criteria) ?? "")) changes.acceptance_criteria = criteria;
         if (priorityRank !== undefined && priorityRank !== initialRank) changes.priority = priorityRank;
         if (Object.keys(changes).length === 0) throw new Error("Choose a change before publishing.");
         return {
@@ -374,6 +401,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         };
       }
       case "taskAssign":
+        if (missingSupporter) {
+          throw new Error("Choose an eligible supporter for this project.");
+        }
         return {
           mutation: {
             kind: "taskChange",
@@ -409,16 +439,23 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           },
           refresh: [{ kind: "task", id: t }, { kind: "tasks", limit: 200 }, { kind: "taskSummary" }],
         };
-      case "taskApprove":
+      case "taskApprove": {
+        const project = selectedProject;
+        if (!project || init.project_epoch !== project.epoch || init.id !== t || request.revision !== init.revision ||
+            !taskCoordinationAccess(init, snapshot.actor, project).approve) {
+          throw new Error("Refresh the task and review project authority before approving.");
+        }
         return {
           mutation: {
-            kind: "taskChange",
-            target: t,
-            revision: request.revision,
-            body: { status: "todo", approved: true },
+            kind: "taskChange", target: t, revision: request.revision,
+            body: {
+              kind: "approve", reason: reason.trim(), spec_generation: init.spec_generation,
+              ...(snapshot.actor?.founder && { project_epoch: project.epoch }),
+            },
           },
-          refresh: [{ kind: "task", id: t }],
+          refresh: [{ kind: "task", id: t }, { kind: "tasks", limit: 200 }],
         };
+      }
       case "taskVerify": {
         const payload = buildTaskVerifyPayload({
           decision: verifyDecision,
@@ -864,7 +901,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </div>
           )}
 
-          {["taskCreate", "taskEdit", "projectCreate", "projectEdit", "knowledgeEdit", "publicationCreate", "publicationEdit", "workspaceBind"].includes(request.kind) && (
+          {!(request.kind === "taskEdit" && init.support_for) && ["taskCreate", "taskEdit", "projectCreate", "projectEdit", "knowledgeEdit", "publicationCreate", "publicationEdit", "workspaceBind"].includes(request.kind) && (
             <div className="field-group">
               <label className="field-label">
                 {request.kind === "workspaceBind" ? "Local workspace absolute path" : "Title / Name"}
@@ -901,19 +938,33 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </div>
           )}
 
+          {coordination.fields()}
+
+          {request.kind === "taskApprove" && (
+            <div className="card" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+              <strong>Specification v{asNumber(init.spec_generation)}</strong>
+              <p>Assignee · {asString(agents.find((a) => a.id === init.assignee_id)?.name) ?? asString(init.assignee_id)}</p>
+              <p>{asString(init.description)}</p>
+              <strong>Acceptance criteria</strong>
+              <p>{asString(init.acceptance_criteria)}</p>
+              <span className="small muted">Readiness authorizes the current specification. Verification is a separate decision.</span>
+            </div>
+          )}
+
           {request.kind === "taskAssign" && (
             <div className="field-group">
               <label htmlFor="task-assignee" className="field-label">Assignee</label>
               <select
                 id="task-assignee"
                 className="select"
-                value={assigneeId}
+                value={missingSupporter ? "" : assigneeId}
                 onChange={(e) => {
                   setAssigneeId(e.target.value);
                   markDirty();
                 }}
               >
-                {agents.map((a) => (
+                {missingSupporter && <option value="">Choose a supporter</option>}
+                {assignees.map((a) => (
                   <option key={asString(a.id)} value={asString(a.id)}>
                     {asString(a.name)} ({asString(a.mode)})
                   </option>
@@ -962,8 +1013,8 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                 {initialRank === undefined && request.kind === "taskEdit" && <option value="">Keep existing</option>}
                 {TASK_PRIORITIES.map((p) => <option key={p.label} value={p.label}>{p.title}</option>)}
               </select>
-              {request.kind === "taskCreate" && (
-                <span className="small muted">Use task details to change assignment and status after creation.</span>
+              {request.kind === "taskEdit" && init.support_for && (
+                <span className="small muted">Changing priority here overrides the parent’s priority.</span>
               )}
             </div>
           )}
@@ -1147,7 +1198,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </>
           )}
 
-          {!["taskAssign", "taskProvider", "taskStatus", "taskVerify", "agentMode", "agentPreferences", "localPreferences", "usageReset", "signInRequest", "workspaceBind", "taskRecurrence"].includes(request.kind) && (
+          {!(request.kind === "taskEdit" && init.support_for) && ![...coordinationEditors, "taskApprove", "taskAssign", "taskProvider", "taskStatus", "taskVerify", "agentMode", "agentPreferences", "localPreferences", "usageReset", "signInRequest", "workspaceBind", "taskRecurrence"].includes(request.kind) && (
             <div className="field-group">
               <label className="field-label" htmlFor="editor-content">
                 {request.kind === "agentStatus" ? "Status text" : "Markdown content"}
@@ -1166,7 +1217,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </div>
           )}
 
-          {["taskCreate", "taskEdit"].includes(request.kind) && (
+          {["taskCreate", "taskEdit"].includes(request.kind) && !init.support_for && (
             <div className="field-group">
               <label className="field-label">Acceptance criteria</label>
               <textarea

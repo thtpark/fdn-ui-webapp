@@ -121,7 +121,13 @@ export function classifyMutation(mutation: Mutation): CommandClassification {
       reason: "This irreversible or high-impact Foundation action requires explicit Founder confirmation.",
     };
   }
+  if (mutation.kind === "projectChange" && mutation.body && "support_routes" in mutation.body) {
+    return { decision: "confirm", title: "Replace support routes", reason: "This changes how future and outstanding support requests are assigned." };
+  }
   if (mutation.kind === "taskChange") {
+    if (mutation.body?.kind === "dismiss-support") {
+      return { decision: "confirm", title: "Dismiss support request", reason: "Dismissing support can cancel unfinished work and release the waiting owner." };
+    }
     const status = asString(mutation.body?.status);
     const archived = mutation.body?.archived === true;
     if (archived || status === "cancelled" || status === "wont-do") {

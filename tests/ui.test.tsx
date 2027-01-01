@@ -11,6 +11,8 @@ import type {
 import { App } from "../src/App";
 import { MarkdownContent } from "../src/components/MarkdownContent";
 import { AppProvider, reconcileSameBindingSnapshot, useApp } from "../src/state/AppContext";
+import { TaskCoordination } from "../src/components/TaskCoordination";
+import { ProjectSupportRoutes } from "../src/components/SupportRoutes";
 import { EditorModal } from "../src/components/EditorModal";
 import { AnnouncementModal } from "../src/components/AnnouncementModal";
 import { PreviewCLIEngine, PREVIEW_IDS } from "../shared/previewData";
@@ -751,6 +753,159 @@ describe("Foundation React UI", () => {
       expect(mutation.body).not.toHaveProperty("model");
     },
   );
+
+  it("creates a finish-it task for an explicit owner at the chosen priority", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    render(<AppProvider>
+      <EditorModal request={{ id: "new", kind: "taskCreate", initial: { project_id: PREVIEW_IDS.project, title: "Inspect" } }} />
+    </AppProvider>);
+    fireEvent.change(await screen.findByLabelText("Completion mode"), { target: { value: "finish-it" } });
+    const publish = screen.getByRole("button", { name: "Publish" });
+    fireEvent.click(publish);
+    expect(await screen.findByText("Choose an active outcome owner.")).toBeInTheDocument();
+    expect(backend.mutateCalls).toHaveLength(0);
+    await screen.findByRole("option", { name: "Ember" });
+    fireEvent.change(screen.getByLabelText("Outcome owner"), { target: { value: PREVIEW_IDS.ember } });
+    fireEvent.change(screen.getByLabelText("Priority"), { target: { value: "P2" } });
+    fireEvent.click(publish);
+    await waitFor(() => expect(backend.mutateCalls[0]?.mutation).toMatchObject({
+      kind: "taskCreate",
+      body: { title: "Inspect", completion_mode: "finish-it", coordination: { owner_id: PREVIEW_IDS.ember }, priority: 3 },
+    }));
+    expect(backend.mutateCalls[0].mutation.body).not.toHaveProperty("assignee_id");
+  });
+
+  it("sends review-only on the selected revision without assigning or approving", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const target = PREVIEW_IDS.taskBrief;
+    const initial = backend.engine.query({ kind: "task", id: target }).data as JSONObject;
+    render(<AppProvider>
+      <EditorModal request={{ id: "review", kind: "taskCompletion", target, revision: Number(initial.revision), initial }} />
+    </AppProvider>);
+    const option = await screen.findByRole("option", { name: "Review only" });
+    await waitFor(() => expect(option).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("Completion mode"), { target: { value: "review-only" } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    await waitFor(() => expect(backend.mutateCalls[0]?.mutation).toEqual({
+      kind: "taskChange", target, revision: initial.revision,
+      body: { kind: "completion-mode", completion_mode: "review-only", reason: expect.any(String) },
+    }));
+  });
+
+  it("links a scoped support request to its owner, shows escalation and protects pending work", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const target = PREVIEW_IDS.taskBrief;
+    const initial = backend.engine.mutate({
+      kind: "taskChange", target, revision: 2,
+      body: { kind: "completion-mode", completion_mode: "finish-it", agent_id: PREVIEW_IDS.ember, reason: "Continuity" },
+    }, "set_mode").data as JSONObject;
+    const read = () => backend.engine.query({ kind: "task", id: target }).data as JSONObject;
+    const view = render(<AppProvider>
+      <TaskCoordination task={initial} />
+      <EditorModal request={{ id: "request", kind: "taskSupport", target, revision: Number(initial.revision), initial }} />
+    </AppProvider>);
+    await screen.findByRole("button", { name: "Request support" });
+    fireEvent.change(screen.getByLabelText("Required capability"), { target: { value: "  Independent assessment " } });
+    fireEvent.change(screen.getByLabelText("Requested outcome"), { target: { value: "Inspect a sample" } });
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Provide a signed report" } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    await waitFor(() => expect(read().support_requests).toHaveLength(1));
+    expect(backend.mutateCalls[0].mutation).toMatchObject({
+      kind: "taskChange", target, revision: 3,
+      body: { kind: "request-support", support_request: {
+        capability: "Independent assessment", outcome: "Inspect a sample", acceptance_criteria: "Provide a signed report",
+      }},
+    });
+    expect(read()).toMatchObject({ assignee_id: PREVIEW_IDS.ember, coordination: { owner_id: PREVIEW_IDS.ember } });
+    view.rerender(<AppProvider><TaskCoordination task={read()} /></AppProvider>);
+    expect(screen.getByText("Waiting for support · 1")).toBeInTheDocument();
+    expect(screen.getByText("Inspect a sample")).toBeInTheDocument();
+    expect(screen.getByText(/Preview has no live workers/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Change mode" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Dismiss request" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /Independent assessment/ })).toBeEnabled();
+  });
+
+  it("opens Finish it from task details and keeps the current owner and priority", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    render(<App />);
+    fireEvent.click(await screen.findByText("Review the project brief"));
+    fireEvent.click(await screen.findByRole("button", { name: "Finish it" }));
+    expect(await screen.findByLabelText("Completion mode")).toHaveValue("finish-it");
+    expect(screen.getByLabelText("Outcome owner")).toHaveValue(PREVIEW_IDS.mira);
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    await waitFor(() => expect(backend.mutateCalls[0]?.mutation).toEqual({
+      kind: "taskChange", target: PREVIEW_IDS.taskBrief, revision: 2,
+      body: { kind: "completion-mode", completion_mode: "finish-it", agent_id: PREVIEW_IDS.mira, reason: expect.any(String) },
+    }));
+    const task = backend.engine.query({ kind: "task", id: PREVIEW_IDS.taskBrief }).data;
+    expect(task).toMatchObject({ status: "todo", priority: 3, coordination: { owner_id: PREVIEW_IDS.mira } });
+    expect(await screen.findByRole("button", { name: "Request support" })).toBeEnabled();
+  });
+
+  it("renews readiness separately against the exact revision and specification after a mode change", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const target = PREVIEW_IDS.taskBrief;
+    const task = backend.engine.mutate({
+      kind: "taskChange", target, revision: 2,
+      body: { kind: "completion-mode", completion_mode: "finish-it", agent_id: PREVIEW_IDS.ember, reason: "One owner" },
+    }, "initial_mode").data as JSONObject;
+    const initial = { ...task, project_epoch: 1 };
+    render(<AppProvider>
+      <TaskCoordination task={task} />
+      <EditorModal request={{ id: "approve", kind: "taskApprove", target, revision: Number(task.revision), initial }} />
+    </AppProvider>);
+    await screen.findByRole("button", { name: "Review readiness" });
+    expect(screen.getByText("Specification v2")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/Non-secret reason/), { target: { value: "Inspected the latest specification" } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    expect(backend.mutateCalls).toHaveLength(0);
+    fireEvent.click(screen.getByRole("checkbox", { name: /intentionally authorize/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    await waitFor(() => expect(backend.mutateCalls[0]?.mutation).toEqual({
+      kind: "taskChange", target, revision: 3, body: {
+        kind: "approve", reason: "Inspected the latest specification", spec_generation: 2, project_epoch: 1,
+      },
+    }));
+  });
+
+  it("replaces project routes against their reviewed revision and preserves existing pools", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const target = PREVIEW_IDS.project;
+    const original = { capability: "Inspection", agent_ids: [PREVIEW_IDS.ember], automatic: false };
+    const initial = backend.engine.mutate({
+      kind: "projectChange", target, revision: 3, body: { support_routes: [original], reason: "Existing" },
+    }, "set_routes").data as JSONObject;
+    render(<AppProvider>
+      <ProjectSupportRoutes project={initial} />
+      <EditorModal request={{ id: "routes", kind: "projectRoutes", target, revision: Number(initial.revision), initial }} />
+    </AppProvider>);
+    await screen.findByRole("button", { name: "Edit routes" });
+    fireEvent.click(screen.getByRole("button", { name: "Add route" }));
+    const route = within(screen.getByRole("group", { name: "Route 2" }));
+    fireEvent.change(route.getByLabelText("Capability"), { target: { value: "Spatial analysis" } });
+    fireEvent.click(await route.findByRole("checkbox", { name: "Atlas" }));
+    fireEvent.click(route.getByLabelText("Assign automatically"));
+    fireEvent.change(screen.getByLabelText(/Non-secret reason/), { target: { value: "Direct suitable work" } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    await waitFor(() => expect(backend.mutateCalls[0]?.mutation).toEqual({
+      kind: "projectChange", target, revision: 4,
+      body: { support_routes: [original, { capability: "Spatial analysis", agent_ids: [PREVIEW_IDS.atlas], automatic: true }],
+        reason: "Direct suitable work" },
+    }));
+  });
 
   it("retains an explicit provider and model when creating a P1 task", async () => {
     const { mutateRequests } = setupMockApi({ snapshot: makeSnapshot() });

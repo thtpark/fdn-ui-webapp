@@ -1841,10 +1841,74 @@ function encodeUtf8Base64(text: string): string {
         return ok(found);
       }
       case "roomMessages": {
-        const list = this.roomMessages
-          .filter((m) => m.room_id === q.id)
-          .sort((a, b) => (asNumber(a.created_at) ?? 0) - (asNumber(b.created_at) ?? 0));
-        return ok({ items: list, next_cursor: null });
+        const roomId = q.id ?? "";
+        const limit = q.limit ?? 50;
+        const indexed = this.roomMessages
+          .map((msg, idx) => ({ msg, rowid: idx + 1 }))
+          .filter((entry) => entry.msg.room_id === roomId);
+
+        let ceiling = indexed.length > 0 ? indexed[indexed.length - 1].rowid : 0;
+        let cursorTime: number | undefined;
+        let cursorId: string | undefined;
+
+        if (q.cursor) {
+          const parts = q.cursor.split(":");
+          if (parts.length !== 5 || parts[0] !== "rm1") {
+            throw { code: "invalid", message: "Invalid room message pagination cursor.", retryable: false };
+          }
+          let parsedRoom: string;
+          let parsedId: string;
+          try {
+            parsedRoom = decodeURIComponent(parts[1]);
+            parsedId = decodeURIComponent(parts[4]);
+          } catch {
+            throw { code: "invalid", message: "Invalid room message pagination cursor.", retryable: false };
+          }
+          const parsedCeiling = Number(parts[2]);
+          const parsedTime = Number(parts[3]);
+          if (
+            parsedRoom !== roomId ||
+            !Number.isInteger(parsedCeiling) ||
+            parsedCeiling < 0 ||
+            !Number.isFinite(parsedTime) ||
+            !parsedId
+          ) {
+            throw { code: "invalid", message: "Invalid room message pagination cursor.", retryable: false };
+          }
+          ceiling = parsedCeiling;
+          cursorTime = parsedTime;
+          cursorId = parsedId;
+        }
+
+        const filtered = indexed
+          .filter(({ msg, rowid }) => {
+            if (rowid > ceiling) return false;
+            if (cursorTime !== undefined && cursorId !== undefined) {
+              const t = asNumber(msg.created_at) ?? 0;
+              const id = asString(msg.id) ?? "";
+              return t < cursorTime || (t === cursorTime && id < cursorId);
+            }
+            return true;
+          })
+          .sort((a, b) => {
+            const tb = asNumber(b.msg.created_at) ?? 0;
+            const ta = asNumber(a.msg.created_at) ?? 0;
+            if (tb !== ta) return tb - ta;
+            const idb = asString(b.msg.id) ?? "";
+            const ida = asString(a.msg.id) ?? "";
+            if (idb < ida) return -1;
+            if (idb > ida) return 1;
+            return 0;
+          });
+
+        const hasMore = filtered.length > limit;
+        const page = (hasMore ? filtered.slice(0, limit) : filtered).map((e) => e.msg);
+        const last = page[page.length - 1];
+        const next_cursor =
+          hasMore && last
+            ? `rm1:${encodeURIComponent(roomId)}:${ceiling}:${asNumber(last.created_at) ?? 0}:${encodeURIComponent(asString(last.id) ?? "")}`
+            : null;
+        return ok({ items: page, next_cursor });
       }
       case "roomMessage": {
         const found = this.roomMessages.find((m) => m.id === q.id);

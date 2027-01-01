@@ -528,6 +528,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           failureCode: failureCodeFromError(err), warnings: [] };
       }
     }
+    // Cursor-paginated room history pages belong to MessagesWorkspace's per-room
+    // timeline state so older pages never accumulate unboundedly in global cache
+    // or collide with live first-page refreshes.
+    if (q.kind === "roomMessages" && q.cursor) {
+      const keyAtStart = bindingKeyRef.current;
+      const seqAtStart = connectionSeqRef.current;
+      try {
+        const { response } = await api.query(q);
+        if (bindingKeyRef.current !== keyAtStart || connectionSeqRef.current !== seqAtStart) {
+          return {
+            loading: false,
+            failure: "Connection changed before older messages finished loading.",
+            failureCode: "permission-denied",
+            warnings: [],
+          };
+        }
+        return {
+          loading: false,
+          loadedAt: Date.now(),
+          receivedSeq: ++resourceSeqRef.current,
+          value: response.data,
+          warnings: response.warnings ?? [],
+        };
+      } catch (err) {
+        return {
+          loading: false,
+          failure: formatErrorMessage(err, "Could not load older messages."),
+          failureCode: failureCodeFromError(err),
+          warnings: [],
+        };
+      }
+    }
     const key = queryKey(q);
     const isProjectQuery = parseProjectQueryTarget(key, q) !== null;
     const keyAtStart = bindingKeyRef.current;

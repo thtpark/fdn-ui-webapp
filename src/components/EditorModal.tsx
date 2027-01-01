@@ -470,6 +470,10 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           { kind: "tasks", limit: 200 },
           { kind: "taskSummary" },
         ];
+        const supportParentId = asString(asObject(init.support_for)?.task_id);
+        if (supportParentId) {
+          refresh.push({ kind: "task", id: supportParentId });
+        }
         if (reviewedProjectId) {
           refresh.push({ kind: "tasks", project: reviewedProjectId, limit: 200 });
           refresh.push({ kind: "taskSummary", project: reviewedProjectId });

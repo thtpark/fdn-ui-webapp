@@ -352,6 +352,191 @@ describe("PreviewCLI & Localhost REST API", () => {
     }
   });
 
+  it("synchronizes Finish it parent support state over Preview API on child rework, accept, and replay", async () => {
+    const isolated = new FoundationLocalServer({ port: 0, initialPreview: true });
+    const bound = await isolated.start();
+    const postIso = async <T>(p: string, body: unknown): Promise<{ status: number; data: T }> => {
+      const res = await fetch(`${bound.url}${p}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, data: (await res.json()) as T };
+    };
+    const readTask = async (id: string) => {
+      const res = await postIso<{ ok: boolean; response: { data: Record<string, unknown> } }>("/api/query", {
+        kind: "task",
+        id,
+      });
+      expect(res.status).toBe(200);
+      return res.data.response.data;
+    };
+
+    try {
+      const createdParent = await postIso<{ ok: boolean; response: { data: Record<string, unknown> } }>("/api/mutate", {
+        mutation: {
+          kind: "taskCreate",
+          body: {
+            title: "Preview HTTP Finish it parent",
+            project_id: PREVIEW_IDS.project,
+            completion_mode: "finish-it",
+            coordination: { owner_id: PREVIEW_IDS.ember },
+            priority: 4,
+            status: "todo",
+            description: "Deliver verified measurement package",
+            acceptance_criteria: "Support evidence accepted independently",
+          },
+        },
+        operationId: "http_sup_parent",
+      });
+      expect(createdParent.status).toBe(200);
+      const parentId = String(createdParent.data.response.data.id);
+
+      const reqSupport = await postIso<{ ok: boolean; response: { data: Record<string, unknown> } }>("/api/mutate", {
+        mutation: {
+          kind: "taskChange",
+          target: parentId,
+          revision: 1,
+          body: {
+            kind: "request-support",
+            support_request: {
+              capability: "Measurement",
+              outcome: "Measure thermal drift",
+              acceptance_criteria: "Report drift in Celsius",
+            },
+          },
+        },
+        operationId: "http_sup_req",
+      });
+      expect(reqSupport.status).toBe(200);
+      const childId = String(
+        ((reqSupport.data.response.data.support_requests as Array<Record<string, unknown>>)[0] ?? {}).task_id,
+      );
+
+      // Assign child to Atlas and complete v1
+      await postIso("/api/mutate", {
+        mutation: {
+          kind: "taskChange",
+          target: childId,
+          revision: 1,
+          body: { kind: "assign", agent_id: PREVIEW_IDS.atlas, reason: "Assign eligible helper" },
+        },
+        operationId: "http_sup_assign",
+      });
+      const seededV1 = await postIso<{ ok: boolean; response: { data: Record<string, unknown> } }>("/api/mutate", {
+        mutation: {
+          kind: "taskChange",
+          target: childId,
+          revision: 2,
+          body: {
+            status: "completed",
+            result_generation: 1,
+            result: { spec_generation: 1, summary: "Unverified draft", evidence: ["Preliminary reading"] },
+          },
+        },
+        operationId: "http_sup_complete_1",
+      });
+      expect(seededV1.status).toBe(200);
+
+      // Rework updates parent summary to todo, retains dependency, and blocks parent approval
+      const reworkPayload = {
+        mutation: {
+          kind: "taskChange",
+          target: childId,
+          revision: Number(seededV1.data.response.data.revision),
+          body: {
+            kind: "verify",
+            spec_generation: 1,
+            result_generation: 1,
+            decision: "rework",
+            reason: "Add ambient temperature baseline.",
+          },
+        },
+        operationId: "http_sup_rework_1",
+      };
+      const reworkRes = await postIso<{ ok: boolean; response: { data: Record<string, unknown> } }>(
+        "/api/mutate",
+        reworkPayload,
+      );
+      expect(reworkRes.status).toBe(200);
+      expect(reworkRes.data.response.data.status).toBe("todo");
+
+      const parentAfterRework = await readTask(parentId);
+      const reworkSummary = (parentAfterRework.support_requests as Array<Record<string, unknown>>)[0];
+      expect(reworkSummary.status).toBe("todo");
+      expect(reworkSummary.evidence).toBeUndefined();
+      expect(parentAfterRework.pending_dependencies).toEqual([childId]);
+
+      // Exact replay of rework keeps parent and child unchanged
+      const replayRework = await postIso<{ ok: boolean; response: { warnings: string[] } }>(
+        "/api/mutate",
+        reworkPayload,
+      );
+      expect(replayRework.status).toBe(200);
+      expect(replayRework.data.response.warnings.some((w) => w.includes("Replayed"))).toBe(true);
+      expect((await readTask(parentId)).revision).toBe(parentAfterRework.revision);
+
+      // Complete v2 and independently accept -> parent receives evidence and clears dependency
+      const seededV2 = await postIso<{ ok: boolean; response: { data: Record<string, unknown> } }>("/api/mutate", {
+        mutation: {
+          kind: "taskChange",
+          target: childId,
+          revision: Number(reworkRes.data.response.data.revision),
+          body: {
+            status: "completed",
+            result_generation: 2,
+            result: {
+              spec_generation: 2,
+              summary: "Thermal drift within spec.",
+              evidence: ["Baseline 22.0C", "Max drift +0.05C"],
+            },
+          },
+        },
+        operationId: "http_sup_complete_2",
+      });
+      expect(seededV2.status).toBe(200);
+
+      const acceptPayload = {
+        mutation: {
+          kind: "taskChange",
+          target: childId,
+          revision: Number(seededV2.data.response.data.revision),
+          body: {
+            kind: "verify",
+            spec_generation: 2,
+            result_generation: 2,
+            decision: "accept",
+            reason: "Verified thermal drift evidence.",
+          },
+        },
+        operationId: "http_sup_accept_2",
+      };
+      const acceptRes = await postIso<{ ok: boolean; response: { data: Record<string, unknown> } }>(
+        "/api/mutate",
+        acceptPayload,
+      );
+      expect(acceptRes.status).toBe(200);
+      expect(acceptRes.data.response.data.status).toBe("done");
+
+      const parentAfterAccept = await readTask(parentId);
+      const acceptSummary = (parentAfterAccept.support_requests as Array<Record<string, unknown>>)[0];
+      expect(acceptSummary.status).toBe("done");
+      expect(acceptSummary.evidence).toBe("Thermal drift within spec.\nBaseline 22.0C\nMax drift +0.05C");
+      expect(parentAfterAccept.pending_dependencies).toEqual([]);
+
+      // Exact replay of accept preserves parent revision and evidence
+      const replayAccept = await postIso<{ ok: boolean; response: { warnings: string[] } }>(
+        "/api/mutate",
+        acceptPayload,
+      );
+      expect(replayAccept.status).toBe(200);
+      expect(replayAccept.data.response.warnings.some((w) => w.includes("Replayed"))).toBe(true);
+      expect((await readTask(parentId)).revision).toBe(parentAfterAccept.revision);
+    } finally {
+      await isolated.stop();
+    }
+  });
+
   it("passes strict typed task verify JSON over stdin to LocalCLIAdapter for accept and rework", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-verify-cli-"));
     const scriptPath = path.join(tmpDir, "strict-agent-cli.mjs");

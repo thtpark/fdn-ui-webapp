@@ -907,6 +907,153 @@ describe("Foundation React UI", () => {
     }));
   });
 
+  it("refreshes the parent task view after preview verification rework and acceptance across multiple support requests", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    let opSeq = 1;
+    const nextOp = (prefix: string) => `${prefix}_${opSeq++}`;
+    const read = (id: string) => backend.engine.query({ kind: "task", id }).data as JSONObject;
+    const change = (id: string, body: JSONObject) =>
+      backend.engine.mutate(
+        { kind: "taskChange", target: id, revision: Number(read(id).revision), body },
+        nextOp("ui_sup"),
+      ).data as JSONObject;
+
+    const parent = backend.engine.mutate({
+      kind: "taskCreate",
+      body: {
+        title: "Ship calibrated build",
+        project_id: PREVIEW_IDS.project,
+        completion_mode: "finish-it",
+        coordination: { owner_id: PREVIEW_IDS.ember },
+        priority: 4,
+        status: "todo",
+        description: "Publish calibrated build after both checks pass",
+        acceptance_criteria: "Thermal and acoustic support evidence accepted",
+        policy: { required_actors: [], independent_readiness: true, independent_verification: true },
+      },
+    }, nextOp("ui_parent")).data as JSONObject;
+    const parentId = String(parent.id);
+
+    change(parentId, {
+      kind: "request-support",
+      support_request: {
+        capability: "Thermal check",
+        outcome: "Measure board thermals",
+        acceptance_criteria: "Record load temperatures",
+      },
+    });
+    change(parentId, {
+      kind: "request-support",
+      support_request: {
+        capability: "Acoustic check",
+        outcome: "Measure fan noise",
+        acceptance_criteria: "Record dBA at idle and load",
+      },
+    });
+    const reqs = read(parentId).support_requests as JSONObject[];
+    const childThermal = String(reqs[0].task_id);
+    const childAcoustic = String(reqs[1].task_id);
+
+    change(childThermal, { kind: "assign", agent_id: PREVIEW_IDS.atlas });
+    change(childThermal, {
+      status: "completed",
+      result_generation: 1,
+      result: {
+        spec_generation: 1,
+        summary: "Thermal draft submitted.",
+        evidence: ["Missing soak duration"],
+      },
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "List" }));
+    fireEvent.click((await screen.findAllByText("Ship calibrated build"))[0]);
+    const coordSection = () => screen.getByRole("region", { name: "Task coordination" });
+    await waitFor(() => expect(within(coordSection()).getByText("Waiting for support · 2")).toBeInTheDocument());
+    expect(within(coordSection()).getByText("Awaiting verification")).toBeInTheDocument();
+    expect(within(coordSection()).queryByText("Evidence")).not.toBeInTheDocument();
+    expect(within(coordSection()).queryByRole("button", { name: "Review readiness" })).not.toBeInTheDocument();
+
+    // Open Thermal support child and request rework via Review & Verify
+    fireEvent.click(within(coordSection()).getByRole("button", { name: /Thermal check/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Review & Verify/i }));
+    const reworkModal = screen.getByText(/Reviewing/i).closest(".modal-panel") as HTMLElement;
+    fireEvent.click(within(reworkModal).getByRole("radio", { name: /Request rework/i }));
+    fireEvent.change(within(reworkModal).getByLabelText(/Rework feedback \(required\)/i), {
+      target: { value: "Include a 30-minute soak duration." },
+    });
+    fireEvent.click(within(reworkModal).getByRole("checkbox"));
+    fireEvent.click(within(reworkModal).getByRole("button", { name: /Request rework/i }));
+    await waitFor(() => expect(read(childThermal).status).toBe("todo"));
+
+    // Navigate back to the parent task and confirm refreshed rework state
+    fireEvent.click(within(coordSection()).getByRole("button", { name: /Ship calibrated build/ }));
+    await waitFor(() => expect(within(coordSection()).getByText("Waiting for support · 2")).toBeInTheDocument());
+    expect(within(coordSection()).queryByText("Awaiting verification")).not.toBeInTheDocument();
+    expect(within(coordSection()).getByText("todo")).toBeInTheDocument();
+    expect(within(coordSection()).queryByText("Evidence")).not.toBeInTheDocument();
+    expect(within(coordSection()).queryByRole("button", { name: "Review readiness" })).not.toBeInTheDocument();
+
+    // Complete v2 on Thermal child, navigate to it, and independently accept
+    change(childThermal, {
+      status: "completed",
+      result_generation: 2,
+      result: {
+        spec_generation: 2,
+        summary: "Thermal soak passed.",
+        evidence: ["64C peak after 30m soak"],
+      },
+    });
+    fireEvent.click(within(coordSection()).getByRole("button", { name: /Thermal check/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Review & Verify/i }));
+    const acceptModal1 = screen.getByText(/Reviewing/i).closest(".modal-panel") as HTMLElement;
+    fireEvent.change(within(acceptModal1).getByLabelText(/Verification reason \(required\)/i), {
+      target: { value: "Verified 30m soak temperatures." },
+    });
+    fireEvent.click(within(acceptModal1).getByRole("checkbox"));
+    fireEvent.click(within(acceptModal1).getByRole("button", { name: /Accept result/i }));
+    await waitFor(() => expect(read(childThermal).status).toBe("done"));
+
+    // Return to parent: Thermal shows done + accepted evidence; Acoustic keeps parent waiting & blocked
+    fireEvent.click(within(coordSection()).getByRole("button", { name: /Ship calibrated build/ }));
+    await waitFor(() => expect(within(coordSection()).getByText("Waiting for support · 1")).toBeInTheDocument());
+    expect(within(coordSection()).getByText("done")).toBeInTheDocument();
+    expect(within(coordSection()).getByText(/Thermal soak passed\./)).toBeInTheDocument();
+    expect(within(coordSection()).getByText(/64C peak after 30m soak/)).toBeInTheDocument();
+    expect(within(coordSection()).getByText("draft")).toBeInTheDocument();
+    expect(within(coordSection()).queryByRole("button", { name: "Review readiness" })).not.toBeInTheDocument();
+
+    // Complete and accept second support child -> parent clears wait and enables Review readiness
+    change(childAcoustic, { kind: "assign", agent_id: PREVIEW_IDS.atlas });
+    change(childAcoustic, {
+      status: "completed",
+      result_generation: 1,
+      result: {
+        spec_generation: 1,
+        summary: "Acoustic profile verified.",
+        evidence: ["31 dBA under full load"],
+      },
+    });
+    fireEvent.click(within(coordSection()).getByRole("button", { name: /Acoustic check/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Review & Verify/i }));
+    const acceptModal2 = screen.getByText(/Reviewing/i).closest(".modal-panel") as HTMLElement;
+    fireEvent.change(within(acceptModal2).getByLabelText(/Verification reason \(required\)/i), {
+      target: { value: "Verified acoustic log." },
+    });
+    fireEvent.click(within(acceptModal2).getByRole("checkbox"));
+    fireEvent.click(within(acceptModal2).getByRole("button", { name: /Accept result/i }));
+    await waitFor(() => expect(read(childAcoustic).status).toBe("done"));
+
+    fireEvent.click(within(coordSection()).getByRole("button", { name: /Ship calibrated build/ }));
+    await waitFor(() => expect(within(coordSection()).queryByText(/Waiting for support/)).not.toBeInTheDocument());
+    expect(within(coordSection()).getByText(/Thermal soak passed\./)).toBeInTheDocument();
+    expect(within(coordSection()).getByText(/Acoustic profile verified\./)).toBeInTheDocument();
+    expect(within(coordSection()).getByText(/31 dBA under full load/)).toBeInTheDocument();
+    expect(within(coordSection()).getByRole("button", { name: "Review readiness" })).toBeEnabled();
+  });
+
   it("retains an explicit provider and model when creating a P1 task", async () => {
     const { mutateRequests } = setupMockApi({ snapshot: makeSnapshot() });
     render(

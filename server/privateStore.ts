@@ -31,6 +31,20 @@ function defaultDataRoot(preview: boolean): string {
   return path.join(os.homedir(), ".foundation-ui");
 }
 
+export function defaultConnectionSettings(): ConnectionSettings {
+  const discovered = pickBestInstalledCLI();
+  if (discovered) {
+    return {
+      executable: discovered.executable,
+      configuration: discovered.configuration,
+    };
+  }
+  return {
+    executable: path.join(os.homedir(), ".foundation", "bin", "agent-cli"),
+    configuration: "",
+  };
+}
+
 function stableHash(value: unknown): string {
   return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
 }

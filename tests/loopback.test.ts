@@ -1,5 +1,8 @@
 // @vitest-environment node
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   isLoopbackAddress,
@@ -10,17 +13,28 @@ import { FoundationLocalServer } from "../server/appServer";
 
 describe("Localhost-only enforcement", () => {
   let server: FoundationLocalServer;
+  let storeRoot = "";
   let port = 0;
 
   beforeAll(async () => {
-    server = new FoundationLocalServer({ port: 0, initialPreview: true });
+    storeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-loopback-store-"));
+    server = new FoundationLocalServer({ port: 0, initialPreview: true, storeRoot });
     const bound = await server.start();
     port = bound.port;
     expect(bound.host).toBe("127.0.0.1");
+    if (process.env.XDG_DATA_HOME) {
+      expect(fs.existsSync(path.join(process.env.XDG_DATA_HOME, "foundation-ui"))).toBe(false);
+    }
   });
 
   afterAll(async () => {
-    await server.stop();
+    try {
+      await server?.stop();
+    } finally {
+      if (storeRoot) {
+        fs.rmSync(storeRoot, { recursive: true, force: true });
+      }
+    }
   });
 
   it("validates loopback addresses, hosts, and origins strictly", () => {

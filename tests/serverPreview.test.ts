@@ -11,16 +11,24 @@ import { PREVIEW_IDS } from "../shared/previewData";
 
 describe("PreviewCLI & Localhost REST API", () => {
   let server: FoundationLocalServer;
+  let serverStoreRoot = "";
   let baseUrl = "";
 
   beforeAll(async () => {
-    server = new FoundationLocalServer({ port: 0, initialPreview: true });
+    serverStoreRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-preview-store-"));
+    server = new FoundationLocalServer({ port: 0, initialPreview: true, storeRoot: serverStoreRoot });
     const bound = await server.start();
     baseUrl = bound.url;
   });
 
   afterAll(async () => {
-    await server.stop();
+    try {
+      await server?.stop();
+    } finally {
+      if (serverStoreRoot) {
+        fs.rmSync(serverStoreRoot, { recursive: true, force: true });
+      }
+    }
   });
 
   async function post<T>(path: string, body: unknown): Promise<{ status: number; data: T }> {
@@ -127,18 +135,23 @@ describe("PreviewCLI & Localhost REST API", () => {
   });
 
   it("enforces typed accept and rework verification, stale conflicts, and authorization in Preview API", async () => {
-    const isolated = new FoundationLocalServer({ port: 0, initialPreview: true });
-    const bound = await isolated.start();
-    const postIso = async <T>(p: string, body: unknown): Promise<{ status: number; data: T }> => {
-      const res = await fetch(`${bound.url}${p}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      return { status: res.status, data: (await res.json()) as T };
-    };
+    const isolatedStoreRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-preview-verify-store-"));
+    const isolated = new FoundationLocalServer({
+      port: 0,
+      initialPreview: true,
+      storeRoot: isolatedStoreRoot,
+    });
 
     try {
+      const bound = await isolated.start();
+      const postIso = async <T>(p: string, body: unknown): Promise<{ status: number; data: T }> => {
+        const res = await fetch(`${bound.url}${p}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        return { status: res.status, data: (await res.json()) as T };
+      };
       const beforeRes = await postIso<{
         ok: boolean;
         response: { data: Record<string, unknown> };
@@ -349,6 +362,7 @@ describe("PreviewCLI & Localhost REST API", () => {
       expect(afterDenied.data.response.data.revision).toBe(selfRev);
     } finally {
       await isolated.stop();
+      fs.rmSync(isolatedStoreRoot, { recursive: true, force: true });
     }
   });
 
@@ -1034,37 +1048,52 @@ process.stdout.write(JSON.stringify({
       async close(): Promise<void> {},
     };
 
+    const orderedStoreRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-order-store-"));
+    const orderedConfigPath = path.join(orderedStoreRoot, "order-test.json");
     const orderedServer = new FoundationLocalServer({
       port: 0,
+      storeRoot: orderedStoreRoot,
       createCliAdapter: () => stubAdapter,
     });
-    const bound = await orderedServer.start();
-    const wsSnapshots: Array<{ mode?: string; revision?: number }> = [];
-    const ws = new WebSocket(`ws://127.0.0.1:${bound.port}/ws`);
-    await new Promise<void>((resolve, reject) => {
-      ws.once("open", () => resolve());
-      ws.once("error", reject);
-    });
-    ws.on("message", (raw) => {
-      const parsed = JSON.parse(raw.toString("utf8")) as {
-        type?: string;
-        snapshot?: { actor?: { mode?: string; revision?: number } };
-      };
-      if (parsed.type === "connection_snapshot") {
-        wsSnapshots.push({
-          mode: parsed.snapshot?.actor?.mode,
-          revision: parsed.snapshot?.actor?.revision,
-        });
-      }
-    });
-
+    let ws: WebSocket | null = null;
     try {
+      const bound = await orderedServer.start();
+      const wsSnapshots: Array<{ mode?: string; revision?: number }> = [];
+      ws = new WebSocket(`ws://127.0.0.1:${bound.port}/ws`);
+      await new Promise<void>((resolve, reject) => {
+        ws!.once("open", () => resolve());
+        ws!.once("error", reject);
+      });
+      ws.on("message", (raw) => {
+        const parsed = JSON.parse(raw.toString("utf8")) as {
+          type?: string;
+          snapshot?: { actor?: { mode?: string; revision?: number } };
+        };
+        if (parsed.type === "connection_snapshot") {
+          wsSnapshots.push({
+            mode: parsed.snapshot?.actor?.mode,
+            revision: parsed.snapshot?.actor?.revision,
+          });
+        }
+      });
+
       await orderedServer.connect({
         preview: false,
-        settings: { executable: "/usr/bin/agent-cli", configuration: "/tmp/order-test.json" },
+        settings: { executable: "/usr/bin/agent-cli", configuration: orderedConfigPath },
       });
       expect(orderedServer.getConnectionSnapshot().actor?.mode).toBe("manual");
       expect(orderedServer.getConnectionSnapshot().actor?.revision).toBe(1);
+
+      const isolatedSettings = JSON.parse(
+        fs.readFileSync(path.join(orderedStoreRoot, "settings.json"), "utf8"),
+      ) as { executable?: string; configuration?: string };
+      expect(isolatedSettings).toEqual({
+        executable: "/usr/bin/agent-cli",
+        configuration: orderedConfigPath,
+      });
+      if (process.env.XDG_DATA_HOME) {
+        expect(fs.existsSync(path.join(process.env.XDG_DATA_HOME, "foundation-ui", "settings.json"))).toBe(false);
+      }
 
       // Advance to AI mode at revision 2 via observer event
       const aiStatus = {
@@ -1109,8 +1138,9 @@ process.stdout.write(JSON.stringify({
       expect(orderedServer.getConnectionSnapshot().actor?.revision).toBe(2);
       expect(wsSnapshots).toEqual([]);
     } finally {
-      ws.close();
+      ws?.close();
       await orderedServer.stop();
+      fs.rmSync(orderedStoreRoot, { recursive: true, force: true });
     }
   });
 });

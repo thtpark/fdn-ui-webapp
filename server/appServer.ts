@@ -37,7 +37,7 @@ import { checkTerminalLaunchPolicy, checkWritePolicy } from "../shared/writePoli
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
 import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "./cliClient.js";
-import { PrivateStore } from "./privateStore.js";
+import { defaultConnectionSettings, PrivateStore } from "./privateStore.js";
 import {
   checkChatProviderReadiness,
   discoverChatProviders,
@@ -252,7 +252,9 @@ export class FoundationLocalServer {
   private readonly chatService: FounderChatService;
   private readonly terminalManager: TerminalSessionManager;
 
-  private store: PrivateStore;
+  private store: PrivateStore | null = null;
+  private readonly ephemeralPreviewRoots = new Set<string>();
+  private loadedPersistedSettings = false;
   private cli: AgentCLIAdapter | null = null;
   private mutationGate: MutationGate | null = null;
   private unsubObserver: (() => void) | null = null;
@@ -276,8 +278,15 @@ export class FoundationLocalServer {
     this.embeddedAssets = options.embeddedAssets;
     this.chatService = options.chatService ?? new FounderChatService();
     this.terminalManager = options.terminalManager ?? new TerminalManager();
-    this.store = new PrivateStore({ root: options.storeRoot, preview: false });
-    this.settings = this.store.getSettings();
+    if (options.initialPreview) {
+      this.store = null;
+      this.settings = defaultConnectionSettings();
+      this.loadedPersistedSettings = false;
+    } else {
+      this.store = new PrivateStore({ root: options.storeRoot, preview: false });
+      this.settings = this.store.getSettings();
+      this.loadedPersistedSettings = true;
+    }
 
     this.httpServer = http.createServer((req, res) => {
       void this.handleHttp(req, res);
@@ -328,6 +337,45 @@ export class FoundationLocalServer {
     };
   }
 
+  private createPreviewStore(): PrivateStore {
+    if (this.options.storeRoot) {
+      const previewBase = path.join(this.options.storeRoot, ".preview");
+      fs.mkdirSync(previewBase, { recursive: true, mode: 0o700 });
+      try {
+        fs.chmodSync(previewBase, 0o700);
+      } catch {
+        // Best-effort on filesystems without POSIX permissions
+      }
+      const root = fs.mkdtempSync(path.join(previewBase, "session-"));
+      this.ephemeralPreviewRoots.add(root);
+      return new PrivateStore({ root, preview: true });
+    }
+    const store = new PrivateStore({ preview: true });
+    this.ephemeralPreviewRoots.add(store.root);
+    return store;
+  }
+
+  private cleanupEphemeralPreviewRoots(): void {
+    for (const root of this.ephemeralPreviewRoots) {
+      try {
+        fs.rmSync(root, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of disposable preview directories
+      }
+    }
+    this.ephemeralPreviewRoots.clear();
+    if (this.options.storeRoot) {
+      const previewBase = path.join(this.options.storeRoot, ".preview");
+      try {
+        if (fs.existsSync(previewBase) && fs.readdirSync(previewBase).length === 0) {
+          fs.rmdirSync(previewBase);
+        }
+      } catch {
+        // Best-effort cleanup of empty preview container
+      }
+    }
+  }
+
   public async stop(): Promise<void> {
     await this.disconnect();
     this.terminalManager.closeAll();
@@ -335,12 +383,18 @@ export class FoundationLocalServer {
       ws.close();
     }
     this.clients.clear();
-    await new Promise<void>((resolve) => this.httpServer.close(() => resolve()));
+    if (this.httpServer.listening) {
+      await new Promise<void>((resolve) => this.httpServer.close(() => resolve()));
+    }
+    if (this.store?.preview) {
+      this.store = null;
+    }
+    this.cleanupEphemeralPreviewRoots();
   }
 
   public getConnectionSnapshot(): ConnectionSnapshot {
     const proposals =
-      this.connected && this.binding ? this.store.listProposals(this.binding) : [];
+      this.connected && this.binding && this.store ? this.store.listProposals(this.binding) : [];
     const unresolvedCount = proposals.filter(
       (p) => p.state === "uncertain" || p.state === "sending",
     ).length;
@@ -405,32 +459,40 @@ export class FoundationLocalServer {
     await this.disconnect();
     const connectEpoch = this.connectionEpoch;
     const preview = params.preview === true;
-    if (params.settings && !preview) {
-      let nextSettings = { ...params.settings };
-      if (!isValidExecutablePath(nextSettings.executable)) {
-        const discovered = pickBestInstalledCLI();
-        if (discovered && !nextSettings.executable.trim()) {
-          nextSettings = {
-            executable: discovered.executable,
-            configuration: nextSettings.configuration || discovered.configuration,
-          };
+    if (preview) {
+      this.store = this.createPreviewStore();
+    } else {
+      this.store = new PrivateStore({ root: this.options.storeRoot, preview: false });
+      if (params.settings) {
+        let nextSettings = { ...params.settings };
+        if (!isValidExecutablePath(nextSettings.executable)) {
+          const discovered = pickBestInstalledCLI();
+          if (discovered && !nextSettings.executable.trim()) {
+            nextSettings = {
+              executable: discovered.executable,
+              configuration: nextSettings.configuration || discovered.configuration,
+            };
+          }
+        }
+        this.settings = nextSettings;
+        this.store.saveSettings(this.settings);
+        this.loadedPersistedSettings = true;
+      } else {
+        if (!this.loadedPersistedSettings) {
+          this.settings = this.store.getSettings();
+          this.loadedPersistedSettings = true;
+        }
+        if (!isValidExecutablePath(this.settings.executable)) {
+          const discovered = pickBestInstalledCLI();
+          if (discovered) {
+            this.settings = {
+              executable: discovered.executable,
+              configuration: discovered.configuration,
+            };
+          }
         }
       }
-      this.settings = nextSettings;
-      this.store.saveSettings(this.settings);
-    } else if (!preview && !isValidExecutablePath(this.settings.executable)) {
-      const discovered = pickBestInstalledCLI();
-      if (discovered) {
-        this.settings = {
-          executable: discovered.executable,
-          configuration: discovered.configuration,
-        };
-      }
     }
-
-    this.store = preview
-      ? new PrivateStore({ preview: true })
-      : new PrivateStore({ root: this.options.storeRoot, preview: false });
 
     const adapter: AgentCLIAdapter = preview
       ? new PreviewCLIAdapter()
@@ -575,7 +637,7 @@ export class FoundationLocalServer {
       }
     | { ok: false; status: number; error: CLIFailure }
   > {
-    if (!this.connected || !this.cli || !this.binding || !this.actor) {
+    if (!this.connected || !this.cli || !this.binding || !this.actor || !this.store) {
       return {
         ok: false,
         status: 400,
@@ -1208,7 +1270,7 @@ export class FoundationLocalServer {
       }
       const query = rawQuery as ReadQuery;
       // Offline guides work even before connect using Preview fallback
-      if (!this.connected || !this.cli || !this.binding) {
+      if (!this.connected || !this.cli || !this.binding || !this.store) {
         if (query.kind === "guides" || query.kind === "guide" || query.kind === "doctor") {
           const offline = new PreviewCLIAdapter();
           const result = await offline.query(query);
@@ -1361,7 +1423,7 @@ export class FoundationLocalServer {
     }
 
     if (p === "/api/proposals" && method === "GET") {
-      if (!this.connected || !this.binding) {
+      if (!this.connected || !this.binding || !this.store) {
         return sendJson(res, 200, { ok: true, items: [] });
       }
       const items = this.store.listProposals(this.binding);
@@ -1369,7 +1431,7 @@ export class FoundationLocalServer {
     }
 
     if (p === "/api/diagnostics-cache" && method === "GET") {
-      if (!this.connected || !this.binding) {
+      if (!this.connected || !this.binding || !this.store) {
         return sendJson(res, 200, { ok: true, items: [] });
       }
       const items = this.store.listDiagnosticsSnapshots(this.binding);
@@ -1378,13 +1440,13 @@ export class FoundationLocalServer {
 
     if (p === "/api/drafts" && method === "GET") {
       const key = url.searchParams.get("key") ?? "";
-      if (!this.binding || !key) return sendJson(res, 200, { ok: true, draft: null });
+      if (!this.binding || !key || !this.store) return sendJson(res, 200, { ok: true, draft: null });
       return sendJson(res, 200, { ok: true, draft: this.store.getDraft(this.binding, key) });
     }
 
     if (p === "/api/drafts" && method === "PUT") {
       const body = await readJsonBody<{ key: string; value: JSONValue }>(req);
-      if (!this.binding) {
+      if (!this.binding || !this.store) {
         return sendJson(res, 400, {
           ok: false,
           error: {
@@ -1410,7 +1472,7 @@ export class FoundationLocalServer {
 
     if (p === "/api/drafts" && method === "DELETE") {
       const key = url.searchParams.get("key") ?? "";
-      if (this.binding && key) {
+      if (this.binding && key && this.store) {
         this.store.deleteDraft(this.binding, key);
       }
       return sendJson(res, 200, { ok: true });
@@ -1418,13 +1480,21 @@ export class FoundationLocalServer {
 
     if (p === "/api/saved-filters" && method === "GET") {
       const actorId = this.actor?.id ?? "guest";
-      return sendJson(res, 200, { ok: true, items: this.store.listSavedFilters(actorId) });
+      return sendJson(res, 200, {
+        ok: true,
+        items: this.store ? this.store.listSavedFilters(actorId) : [],
+      });
     }
 
     if (p === "/api/saved-filters" && method === "PUT") {
       const body = await readJsonBody<{ items: SavedTaskFilter[] }>(req);
       const actorId = this.actor?.id ?? "guest";
-      this.store.saveFilters(actorId, body.items ?? []);
+      const store =
+        this.store ??
+        (this.store = this.options.initialPreview
+          ? this.createPreviewStore()
+          : new PrivateStore({ root: this.options.storeRoot, preview: false }));
+      store.saveFilters(actorId, body.items ?? []);
       return sendJson(res, 200, { ok: true, items: body.items ?? [] });
     }
 
@@ -1441,7 +1511,7 @@ export class FoundationLocalServer {
     }
 
     if (p === "/api/chat/conversations" && method === "GET") {
-      if (!this.connected || !this.binding || !this.actor?.founder) {
+      if (!this.connected || !this.binding || !this.actor?.founder || !this.store) {
         return sendJson(res, 200, { ok: true, items: [] });
       }
       const items = this.store.listChats(this.binding, this.settings);

@@ -122,11 +122,18 @@ export interface AppContextValue {
   refreshCore: () => Promise<void>;
   executeMutation: (
     mutation: Mutation,
-    opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
+    opts?: {
+      operationId?: string;
+      draftKey?: string;
+      refreshQueries?: ReadQuery[];
+      refreshOnError?: boolean;
+      suppressErrorNotice?: boolean;
+    },
   ) => Promise<{
     ok: boolean;
     error?: string;
     code?: string;
+    errorCode?: string;
     retryable?: boolean;
     operationId?: string;
     result?: JSONValue;
@@ -828,11 +835,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const executeMutation = useCallback(
     async (
       mutation: Mutation,
-      opts?: { operationId?: string; draftKey?: string; refreshQueries?: ReadQuery[] },
+      opts?: {
+        operationId?: string;
+        draftKey?: string;
+        refreshQueries?: ReadQuery[];
+        refreshOnError?: boolean;
+        suppressErrorNotice?: boolean;
+      },
     ): Promise<{
       ok: boolean;
       error?: string;
       code?: string;
+      errorCode?: string;
       retryable?: boolean;
       operationId?: string;
       result?: JSONValue;
@@ -841,6 +855,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (writingRef.current) {
         return { ok: false, ignoredBusy: true };
       }
+      const dedupeQueries = (queries: ReadQuery[]): ReadQuery[] => {
+        const seen = new Map<string, ReadQuery>();
+        for (const q of queries) {
+          seen.set(queryKey(q), q);
+        }
+        return Array.from(seen.values());
+      };
       const keyAtStart = bindingKeyRef.current;
       const seqAtStart = connectionSeqRef.current;
       const wsSeqAtStart = wsSnapshotSeqRef.current;
@@ -883,15 +904,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         applyMutationSnapshot(res.snapshot);
         if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
           await refreshProposals();
-          if (opts?.refreshQueries) {
-            await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
+          const extraQueries = opts?.refreshQueries ?? [];
+          const coreRefresh: ReadQuery[] = [
+            { kind: "agents" },
+            { kind: "rooms" },
+            { kind: "tasks", limit: 200 },
+            { kind: "taskSummary" },
+          ];
+          if (mutation.kind === "mentionAcknowledge") {
+            coreRefresh.push({ kind: "mentions" });
           }
-          await Promise.all([
-            loadResource({ kind: "agents" }),
-            loadResource({ kind: "rooms" }),
-            loadResource({ kind: "tasks", limit: 200 }),
-            loadResource({ kind: "taskSummary" }),
-          ]);
+          await Promise.all(
+            dedupeQueries([...extraQueries, ...coreRefresh]).map((q) => loadResource(q)),
+          );
         }
         return { ok: true, operationId: res.proposal.id, result: res.proposal.result };
       } catch (err) {
@@ -901,14 +926,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const msg = formatErrorMessage(err, "Mutation failed.");
         const code = err instanceof ApiError ? err.code : undefined;
         const retryable = err instanceof ApiError ? err.retryable : undefined;
-        setNotice(msg);
+        if (!opts?.suppressErrorNotice) {
+          setNotice(msg);
+        }
         if (bindingKeyRef.current === keyAtStart && connectionSeqRef.current === seqAtStart) {
           await refreshProposals();
-          if (code === "conflict" && opts?.refreshQueries?.length) {
-            await Promise.all(opts.refreshQueries.map((q) => loadResource(q)));
+          if ((opts?.refreshOnError || code === "conflict") && opts?.refreshQueries?.length) {
+            await Promise.all(dedupeQueries(opts.refreshQueries).map((q) => loadResource(q)));
           }
         }
-        return { ok: false, error: msg, code, retryable };
+        return { ok: false, error: msg, code, errorCode: code, retryable };
       } finally {
         writingRef.current = false;
         setWriting(false);

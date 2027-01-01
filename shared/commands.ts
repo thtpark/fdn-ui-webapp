@@ -9,6 +9,7 @@ import type {
 import { asBool, asNumber, asString } from "./types.js";
 import { INVALID_REPLY_PARENT_ERROR, isValidCommentReplyParentId } from "./discussion.js";
 import { isIdentityChangingFlag, resolveCliCommand } from "./commandPolicy.js";
+import { validateMentionAcknowledgeBody, validateMentionTarget } from "./mentions.js";
 import { historyArguments } from "./versionHistory.js";
 
 function invalidMutationError(message: string): Error & { code: "invalid"; retryable: false } {
@@ -619,6 +620,15 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     return { args, usesStdin: false };
   }
 
+  if (mutation.kind === "mentionAcknowledge") {
+    const entryId = validateMentionTarget(target);
+    validateMentionAcknowledgeBody(mutation.body);
+    return {
+      args: ["mention", "acknowledge", entryId, "--input", "-"],
+      usesStdin: true,
+    };
+  }
+
   if (mutation.kind === "commentAdd") {
     if (body.parent_id !== undefined && body.parent_id !== null) {
       const parentId = asString(body.parent_id)?.trim();
@@ -658,7 +668,6 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     agentPreferences: { prefix: ["agent", "preferences"], needsTarget: true },
     usageReset: { prefix: ["agent", "usage-reset"], needsTarget: true },
     usageReport: { prefix: ["agent", "usage-report"] },
-    mentionAcknowledge: { prefix: ["mention", "acknowledge"], needsTarget: true },
     requestReport: { prefix: ["message", "request-report"], needsTarget: true },
     signInRequest: { prefix: ["agent", "request-sign-in"], needsTarget: true },
     assistanceGrant: { prefix: ["assistance", "grant"] },

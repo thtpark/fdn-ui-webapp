@@ -33,6 +33,7 @@ import {
   validateOperationId,
 } from "../shared/commands.js";
 import { findBodyIdentityOverrideKey } from "../shared/commandPolicy.js";
+import { validateMentionAcknowledgeBody, validateMentionTarget } from "../shared/mentions.js";
 import { checkTerminalLaunchPolicy, checkWritePolicy } from "../shared/writePolicy.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
@@ -879,7 +880,33 @@ export class FoundationLocalServer {
         };
       }
 
-      const dispatchMutation = policy.resolvedMutation ?? params.mutation;
+      let dispatchMutation = policy.resolvedMutation ?? params.mutation;
+      if (dispatchMutation.kind === "mentionAcknowledge") {
+        try {
+          const entryId = validateMentionTarget(dispatchMutation.target);
+          const validated = validateMentionAcknowledgeBody(dispatchMutation.body);
+          dispatchMutation = {
+            ...dispatchMutation,
+            target: entryId,
+            body: {
+              generation: validated.generation,
+              state: validated.state,
+            },
+          };
+        } catch (err) {
+          const failure = normalizeCliFailure(err);
+          return {
+            outcome: "denied",
+            status: 400,
+            error: {
+              code: "invalid",
+              message: failure.message,
+              retryable: false,
+            },
+            snapshot: this.getConnectionSnapshot(),
+          };
+        }
+      }
       if (params.operationId !== undefined) {
         try {
           validateOperationId(params.operationId);

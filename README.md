@@ -13,6 +13,19 @@ for **Linux (Ubuntu)** in `.deb` and AppImage formats. It uses the installed
 Foundation `agent-cli`. The [source reference](foundation-source.json) records
 the original Foundation 0.3.84 baseline and does not select or install a runtime.
 
+## Task priorities
+
+P1 is highest and P4 is lowest. Focus groups, board lanes and the list put
+P1 first. New tasks default to P3. Use **Edit** to change an existing priority.
+Changing priority alone preserves the task specification and its approval.
+
+Older versions offered a fifth priority and labelled 1 highest even though
+the scheduler accepted ranks 1 through 4 and ran rank 4 first. Existing
+tasks keep their scheduling order. The app shows ranks 4, 3, 2 and 1 as
+P1, P2, P3 and P4 respectively. The CLI, stored proposals and technical
+JSON retain those numeric ranks. If you entered 1 using the old editor
+and wanted the highest urgency, choose P1 in the updated editor.
+
 ## Foundation version history
 
 Open **Account → Diagnostics & maintenance → Version history**. Releases shows

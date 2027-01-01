@@ -17,6 +17,7 @@ import {
 } from "./commands.js";
 import { parseNoteReference } from "./entityReference.js";
 import { isValidCommentReplyParentId } from "./discussion.js";
+import { DEFAULT_TASK_PRIORITY_RANK } from "./taskDetail.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -2263,13 +2264,14 @@ function encodeUtf8Base64(text: string): string {
     switch (mutation.kind) {
       case "taskCreate": {
         const id = makeHexId("task", 10000 + this.seq++);
+        const adhoc = body.project_id === PREVIEW_IDS.adhocProject;
         const task: JSONObject = {
           id,
           title: asString(body.title) || "Untitled task",
           project_id: asString(body.project_id) || PREVIEW_IDS.project,
-          assignee_id: asString(body.assignee_id) || PREVIEW_IDS.mira,
-          status: asString(body.status) || "todo",
-          priority: asNumber(body.priority) ?? 2,
+          assignee_id: asString(body.assignee_id) || (adhoc ? PREVIEW_IDS.mira : ""),
+          status: asString(body.status) || (adhoc ? "todo" : "draft"),
+          priority: asNumber(body.priority) ?? DEFAULT_TASK_PRIORITY_RANK,
           importance: asNumber(body.importance) ?? 2,
           provider: asString(body.provider) || "",
           model: asString(body.model) || "",
@@ -2413,9 +2415,21 @@ function encodeUtf8Base64(text: string): string {
           result = updated;
           break;
         }
+        const changes = { ...body };
+        if (body.kind === "edit" || body.kind === "status" || body.kind === "assign") {
+          if (mutation.revision !== undefined && mutation.revision !== currentRev) {
+            throw { code: "conflict", message: "revision changed; reload and retry", retryable: false };
+          }
+          delete changes.kind;
+          delete changes.reason;
+          if (body.kind === "assign") {
+            changes.assignee_id = body.agent_id;
+            delete changes.agent_id;
+          }
+        }
         const updated: JSONObject = {
           ...current,
-          ...body,
+          ...changes,
           revision: currentRev + 1,
           updated_at: now,
         };

@@ -13,6 +13,7 @@ import {
   validateNoteChangeReason,
 } from "@shared/commands";
 import { getManualWriteEligibility } from "@shared/writePolicy";
+import { DEFAULT_TASK_PRIORITY_RANK, priorityForRank, TASK_PRIORITIES } from "@shared/taskDetail";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
@@ -113,10 +114,15 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [assigneeId, setAssigneeId] = useState(
     asString(init.assignee_id) ?? snapshot.actor?.id ?? "",
   );
-  const [status, setStatus] = useState(asString(init.status) ?? "todo");
-  const [priority, setPriority] = useState(String(asNumber(init.priority) ?? 3));
+  const [status, setStatus] = useState(
+    init.status === "backlog" ? "backlogged" : asString(init.status) ?? "todo",
+  );
+  const initialRank = priorityForRank(init.priority)?.rank;
+  const [priorityRank, setPriorityRank] = useState(
+    initialRank ?? (request.kind === "taskCreate" ? DEFAULT_TASK_PRIORITY_RANK : undefined),
+  );
   const [provider, setProvider] = useState(
-    asString(init.provider) ?? asString(init.preferred_provider) ?? "copilot",
+    asString(init.provider) ?? asString(init.preferred_provider) ?? (request.kind === "taskCreate" ? "" : "copilot"),
   );
   const [model, setModel] = useState(
     asString(init.model) ?? asString(init.preferred_model) ?? "",
@@ -160,6 +166,10 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
       if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
       if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      if (request.kind === "taskCreate" || request.kind === "taskEdit") {
+        const saved = priorityForRank(d.priority);
+        if (saved) setPriorityRank(saved.rank);
+      }
       if (d.verifyDecision === "accept" || d.verifyDecision === "rework") {
         setVerifyDecision(d.verifyDecision);
       }
@@ -213,12 +223,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
   const persistDraft = async (): Promise<{ ok: true } | { ok: false; detail: string }> => {
     try {
-      const res = await api.saveDraft(
-        draftKey,
-        request.kind === "taskVerify"
-          ? { reason, verifyDecision }
-          : { title, body, criteria, reason },
-      );
+      const draft: JSONObject = request.kind === "taskVerify"
+        ? { reason, verifyDecision }
+        : { title, body, criteria, reason };
+      if ((request.kind === "taskCreate" || request.kind === "taskEdit") &&
+          priorityRank !== undefined && priorityRank !== initialRank) {
+        draft.priority = priorityRank;
+      }
+      const res = await api.saveDraft(draftKey, draft);
       if (!res?.ok) {
         return { ok: false, detail: "local draft storage did not confirm the save" };
       }
@@ -335,41 +347,47 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             body: {
               title: title.trim(),
               project_id: projectId,
-              assignee_id: assigneeId,
-              status,
-              priority: Number.parseInt(priority, 10) || 3,
-              provider,
-              model,
+              priority: priorityRank ?? DEFAULT_TASK_PRIORITY_RANK,
+              ...(provider ? { provider, model } : {}),
               description: body,
               acceptance_criteria: criteria,
             },
           },
           refresh: [{ kind: "tasks", limit: 200 }, { kind: "taskSummary" }],
         };
-      case "taskEdit":
+      case "taskEdit": {
+        // Sending any specification field resets readiness, even if its value is unchanged.
+        const changes: JSONObject = {};
+        if (title !== (asString(init.title) ?? "")) changes.title = title.trim();
+        if (body !== (asString(init.description) ?? "")) changes.description = body;
+        if (criteria !== (asString(init.acceptance_criteria) ?? "")) changes.acceptance_criteria = criteria;
+        if (priorityRank !== undefined && priorityRank !== initialRank) changes.priority = priorityRank;
+        if (Object.keys(changes).length === 0) throw new Error("Choose a change before publishing.");
         return {
           mutation: {
             kind: "taskChange",
             target: t,
             revision: request.revision,
-            body: {
-              title: title.trim(),
-              description: body,
-              acceptance_criteria: criteria,
-              priority: Number.parseInt(priority, 10) || 3,
-            },
+            body: { kind: "edit", reason: "Updated task details in the task editor.", ...changes },
           },
           refresh: [{ kind: "task", id: t }, { kind: "tasks", limit: 200 }],
         };
+      }
       case "taskAssign":
         return {
           mutation: {
             kind: "taskChange",
             target: t,
             revision: request.revision,
-            body: { assignee_id: assigneeId },
+            body: {
+              kind: "assign",
+              agent_id: assigneeId,
+              provider: asString(init.provider) ?? "",
+              model: asString(init.model) ?? "",
+              reason: "Updated task assignment in the task editor.",
+            },
           },
-          refresh: [{ kind: "task", id: t }],
+          refresh: [{ kind: "task", id: t }, { kind: "tasks", limit: 200 }],
         };
       case "taskProvider":
         return {
@@ -387,9 +405,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             kind: "taskChange",
             target: t,
             revision: request.revision,
-            body: { status },
+            body: { kind: "status", status, reason: "Updated task status in the task editor." },
           },
-          refresh: [{ kind: "task", id: t }, { kind: "taskSummary" }],
+          refresh: [{ kind: "task", id: t }, { kind: "tasks", limit: 200 }, { kind: "taskSummary" }],
         };
       case "taskApprove":
         return {
@@ -883,10 +901,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </div>
           )}
 
-          {["taskCreate", "taskAssign"].includes(request.kind) && (
+          {request.kind === "taskAssign" && (
             <div className="field-group">
-              <label className="field-label">Assignee</label>
+              <label htmlFor="task-assignee" className="field-label">Assignee</label>
               <select
+                id="task-assignee"
                 className="select"
                 value={assigneeId}
                 onChange={(e) => {
@@ -903,10 +922,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </div>
           )}
 
-          {["taskCreate", "taskStatus"].includes(request.kind) && (
+          {request.kind === "taskStatus" && (
             <div className="field-group">
-              <label className="field-label">Status</label>
+              <label htmlFor="task-status" className="field-label">Status</label>
               <select
+                id="task-status"
                 className="select"
                 value={status}
                 onChange={(e) => {
@@ -914,12 +934,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                   markDirty();
                 }}
               >
-                <option value="backlog">Backlog</option>
+                <option value="draft">Draft</option>
+                <option value="backlogged">Backlog</option>
                 <option value="todo">To Do</option>
-                <option value="in-progress">In Progress</option>
+                <option value="in-progress" disabled>In Progress</option>
                 <option value="paused">Paused</option>
-                <option value="completed">Awaiting Verification (Completed)</option>
-                <option value="done">Done</option>
+                <option value="completed" disabled>Awaiting Verification (Completed)</option>
+                <option value="done" disabled>Done</option>
                 <option value="cancelled">Cancelled</option>
                 <option value="wont-do">Won&apos;t Do</option>
               </select>
@@ -928,18 +949,22 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {["taskCreate", "taskEdit"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">Priority (1 highest - 5 lowest)</label>
-              <input
-                className="input"
-                type="number"
-                min={1}
-                max={5}
-                value={priority}
+              <label htmlFor="task-priority" className="field-label">Priority</label>
+              <select
+                id="task-priority"
+                className="select"
+                value={priorityForRank(priorityRank)?.label ?? ""}
                 onChange={(e) => {
-                  setPriority(e.target.value);
+                  setPriorityRank(TASK_PRIORITIES.find((p) => p.label === e.target.value)?.rank);
                   markDirty();
                 }}
-              />
+              >
+                {initialRank === undefined && request.kind === "taskEdit" && <option value="">Keep existing</option>}
+                {TASK_PRIORITIES.map((p) => <option key={p.label} value={p.label}>{p.title}</option>)}
+              </select>
+              {request.kind === "taskCreate" && (
+                <span className="small muted">Use task details to change assignment and status after creation.</span>
+              )}
             </div>
           )}
 
@@ -963,8 +988,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           {["taskCreate", "taskProvider", "agentPreferences", "localPreferences", "signInRequest"].includes(request.kind) && (
             <div className="row" style={{ gap: 12 }}>
               <div className="field-group" style={{ flex: 1 }}>
-                <label className="field-label">Provider</label>
+                <label className="field-label" htmlFor="editor-provider">Provider</label>
                 <select
+                  id="editor-provider"
                   className="select"
                   value={provider}
                   onChange={(e) => {
@@ -973,13 +999,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                     markDirty();
                   }}
                 >
+                  {request.kind === "taskCreate" && <option value="">Use assignee preferences</option>}
                   <option value="copilot">Copilot</option>
                   <option value="codex">Codex</option>
                   <option value="antigravity">Antigravity CLI</option>
                   {request.kind !== "signInRequest" && <option value="local">Local (Ollama)</option>}
                 </select>
               </div>
-              {request.kind !== "signInRequest" && (
+              {request.kind !== "signInRequest" && (request.kind !== "taskCreate" || provider) && (
                 <div className="field-group" style={{ flex: 1 }}>
                   <label className="field-label">Authenticated Model Choice</label>
                   <select

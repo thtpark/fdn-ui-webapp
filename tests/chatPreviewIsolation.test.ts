@@ -268,6 +268,22 @@ describe("Founder Chat preview isolation, connected readiness, fixture grounding
     return { url: started.url, server, get, post };
   }
 
+  it("records P1 as the highest existing rank on preview chat tasks", async () => {
+    const ctx = await startServer({ initialPreview: true });
+    const sent = await ctx.post("/api/chat/send", {
+      conversationId: "",
+      prompt: "Create task: P1 check the release",
+      provider: "copilot",
+      model: "claude-sonnet-4.5",
+    });
+    expect(sent.status).toBe(202);
+    const task = await waitForCondition(async () => {
+      const tasks = await ctx.post<{ response: { data: { items: JSONObject[] } } }>("/api/query", { kind: "tasks" });
+      return tasks.data.response.data.items.find((t) => t.title === "P1 check the release");
+    });
+    expect(task.priority).toBe(4);
+  });
+
   it("never leaks preview providers while disconnected or after disconnecting from preview mode", async () => {
     const adapter = new FixtureCLIAdapter({
       providers: {

@@ -81,12 +81,17 @@ export function useMentionAcknowledge(options?: UseMentionAcknowledgeOptions) {
           }
           return res;
         }
+        if (res.ignoredBusy) {
+          pendingOpIdsRef.current.delete(opKey);
+          return res;
+        }
 
+        const errorCode = res.errorCode ?? res.code;
         const unknownOutcome =
           res.retryable === true ||
-          !res.errorCode ||
+          !errorCode ||
           isOutcomeUnknown({
-            code: res.errorCode,
+            code: errorCode,
             message: res.error ?? "",
             retryable: false,
           });
@@ -97,7 +102,7 @@ export function useMentionAcknowledge(options?: UseMentionAcknowledgeOptions) {
         const formatted = formatMentionAcknowledgeError({
           entryId: info.entryId,
           generation: info.generation,
-          code: res.errorCode,
+          code: errorCode,
           error: res.error,
         });
         setMentionError(formatted);

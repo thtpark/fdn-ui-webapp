@@ -1,11 +1,124 @@
-import type { ConnectionSettings, Mutation, ReadQuery, ReadQueryKind } from "./types.js";
-import { asArray, asBool, asNumber, asString } from "./types.js";
+import type {
+  CLIFailure,
+  ConnectionSettings,
+  JSONObject,
+  Mutation,
+  ReadQuery,
+  ReadQueryKind,
+} from "./types.js";
+import { asBool, asNumber, asString } from "./types.js";
+import { INVALID_REPLY_PARENT_ERROR, isValidCommentReplyParentId } from "./discussion.js";
+import { isIdentityChangingFlag, resolveCliCommand } from "./commandPolicy.js";
 import { validateMentionAcknowledgeBody, validateMentionTarget } from "./mentions.js";
+import { historyArguments } from "./versionHistory.js";
+
+function invalidMutationError(message: string): Error & { code: "invalid"; retryable: false } {
+  return Object.assign(new Error(message), { code: "invalid" as const, retryable: false as const });
+}
+
+function permissionDeniedError(
+  message: string,
+): Error & { code: "permission-denied"; retryable: false } {
+  return Object.assign(new Error(message), {
+    code: "permission-denied" as const,
+    retryable: false as const,
+  });
+}
 
 const MAX_FILE_SIZE = 1024 * 1024 * 1024; // 1 GiB
+const MAX_CHANGE_REASON_BYTES = 8192;
+export const MAX_NOTE_CONTENT_BYTES = 64 * 1024;
+export const MAX_NOTE_REASON_BYTES = 8192;
 const OP_ID_PATTERN = /^[A-Za-z0-9._-]{3,128}$/;
 
+export function utf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).length;
+}
+
+export function validateNoteChangeReason(reason: string): string | null {
+  if (!reason.trim()) {
+    return "A clear non-secret reason is required.";
+  }
+  if (reason.includes("\0") || utf8ByteLength(reason) > MAX_NOTE_REASON_BYTES) {
+    return "Notes change reason must be 8192 bytes or fewer and cannot contain NUL bytes.";
+  }
+  return null;
+}
+
+export type TaskVerifyDecision = "accept" | "rework";
+
+export interface TaskVerifyPayload {
+  kind: "verify";
+  spec_generation: number;
+  result_generation: number;
+  decision: TaskVerifyDecision;
+  reason: string;
+}
+
+const TASK_VERIFY_ALLOWED_KEYS = new Set([
+  "kind",
+  "spec_generation",
+  "result_generation",
+  "decision",
+  "reason",
+]);
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+export function buildTaskVerifyPayload(input: {
+  decision: string;
+  specGeneration: number | undefined;
+  resultGeneration: number | undefined;
+  reason: string;
+}): TaskVerifyPayload {
+  if (input.decision !== "accept" && input.decision !== "rework") {
+    throw invalidMutationError("Verification decision must be accept or rework.");
+  }
+  if (!isPositiveInteger(input.specGeneration) || !isPositiveInteger(input.resultGeneration)) {
+    throw invalidMutationError(
+      "A current specification generation and completed result generation are required to verify this task.",
+    );
+  }
+  const reason = input.reason.trim();
+  if (!reason) {
+    throw invalidMutationError("A clear non-secret reason is required.");
+  }
+  if (reason.includes("\0") || utf8ByteLength(reason) > MAX_CHANGE_REASON_BYTES) {
+    throw invalidMutationError("Verification reason is too long or contains a NUL byte.");
+  }
+  return {
+    kind: "verify",
+    spec_generation: input.specGeneration,
+    result_generation: input.resultGeneration,
+    decision: input.decision,
+    reason,
+  };
+}
+
+export function validateTaskVerifyBody(body: JSONObject): TaskVerifyPayload {
+  if (asString(body.kind) !== "verify") {
+    throw invalidMutationError("Task verification requires kind 'verify'.");
+  }
+  for (const key of Object.keys(body)) {
+    if (!TASK_VERIFY_ALLOWED_KEYS.has(key)) {
+      throw invalidMutationError(`Field '${key}' is not supported for task verification.`);
+    }
+  }
+  const decision = asString(body.decision) ?? "";
+  const reason = typeof body.reason === "string" ? body.reason : "";
+  return buildTaskVerifyPayload({
+    decision,
+    specGeneration: typeof body.spec_generation === "number" ? body.spec_generation : undefined,
+    resultGeneration: typeof body.result_generation === "number" ? body.result_generation : undefined,
+    reason,
+  });
+}
+
 export const PAGED_QUERY_KINDS = new Set<ReadQueryKind>([
+  "foundationHistory",
+  "serverHistory",
   "tasks",
   "taskOccurrences",
   "inbox",
@@ -18,6 +131,9 @@ export const PAGED_QUERY_KINDS = new Set<ReadQueryKind>([
   "files",
   "publications",
   "publicationVersions",
+  "repositories",
+  "products",
+  "releases",
 ]);
 
 export const NON_SUBSCRIBABLE_QUERY_KINDS = new Set<ReadQueryKind>([
@@ -25,6 +141,8 @@ export const NON_SUBSCRIBABLE_QUERY_KINDS = new Set<ReadQueryKind>([
   "inventoryRefresh",
   "doctor",
   "version",
+  "foundationHistory",
+  "serverHistory",
   "help",
   "additionStatus",
   "assistanceStatus",
@@ -76,23 +194,39 @@ export function validateSettings(settings: ConnectionSettings): void {
   }
 }
 
+function invalidQueryError(message: string): Error & CLIFailure {
+  return Object.assign(new Error(message), {
+    code: "invalid",
+    retryable: false,
+  });
+}
+
 function assertEntityId(id: string | undefined, label = "item ID"): string {
-  if (!id || id.startsWith("-") || id.includes("\0")) {
-    throw new Error(`Choose a valid ${label}.`);
+  if (!id || id.length > 512 || id.startsWith("-") || /[\0\r\n]/.test(id)) {
+    throw invalidQueryError(`Choose a valid ${label}.`);
   }
   return id;
 }
 
 export function buildReadArguments(query: ReadQuery): string[] {
+  if (!query || typeof query !== "object") {
+    throw invalidQueryError("Read query must be a JSON object.");
+  }
   const limit = query.limit ?? 50;
-  if (limit < 1 || limit > 200) {
-    throw new Error("Page size must be 1-200.");
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+    throw invalidQueryError("Page size must be 1-200.");
+  }
+  if (query.cursor && (query.cursor.length > 512 || /[\0\r\n]/.test(query.cursor))) {
+    throw invalidQueryError("Invalid pagination cursor.");
   }
 
   let args: string[];
   switch (query.kind) {
     case "version":
       return ["--version"];
+    case "foundationHistory":
+    case "serverHistory":
+      return historyArguments(query);
     case "help":
       return ["help"];
     case "status":
@@ -212,13 +346,13 @@ export function buildReadArguments(query: ReadQuery): string[] {
     case "noteHistory": {
       const scope = query.scope ?? "";
       if (!["company", "project", "agent"].includes(scope)) {
-        throw new Error("Choose a note scope (company, project, or agent).");
+        throw invalidQueryError("Choose a note scope (company, project, or agent).");
       }
       args = ["note", query.kind === "note" ? "show" : "history", scope];
       if (scope !== "company") {
         args.push(assertEntityId(query.id, `${scope} ID`));
       } else if (query.id) {
-        throw new Error("Company notes have no target ID.");
+        throw invalidQueryError("Company notes have no target ID.");
       }
       return args;
     }
@@ -243,7 +377,7 @@ export function buildReadArguments(query: ReadQuery): string[] {
     case "provider":
       if (!query.id) return ["provider", "status"];
       if (!["codex", "copilot", "antigravity", "local"].includes(query.id)) {
-        throw new Error("Choose a supported provider.");
+        throw invalidQueryError("Choose a supported provider.");
       }
       return ["provider", "status", "--provider", query.id];
     case "sessions":
@@ -286,7 +420,7 @@ export function buildReadArguments(query: ReadQuery): string[] {
     case "fileChunk": {
       const offset = query.offset ?? 0;
       if (offset < 0 || offset > MAX_FILE_SIZE) {
-        throw new Error("Invalid file chunk offset.");
+        throw invalidQueryError("Invalid file chunk offset.");
       }
       return ["file", "chunk", assertEntityId(query.id, "file ID"), "--offset", String(offset)];
     }
@@ -304,6 +438,38 @@ export function buildReadArguments(query: ReadQuery): string[] {
     case "publicationVersions":
       args = ["publication", "versions", assertEntityId(query.id, "publication ID")];
       break;
+    case "repositories":
+      if (query.product) {
+        throw invalidQueryError("Repository list does not accept a product filter.");
+      }
+      args = ["repository", "list"];
+      if (query.project) args.push("--project", assertEntityId(query.project, "project ID"));
+      break;
+    case "repository":
+      return ["repository", "show", assertEntityId(query.id, "repository ID")];
+    case "products":
+      if (query.product) {
+        throw invalidQueryError("Software product list does not accept a product filter.");
+      }
+      args = ["software", "list"];
+      if (query.project) args.push("--project", assertEntityId(query.project, "project ID"));
+      break;
+    case "product":
+      return ["software", "show", assertEntityId(query.id, "product ID")];
+    case "build":
+      return ["build", "show", assertEntityId(query.id, "build ID")];
+    case "releases":
+      if (query.project) {
+        throw invalidQueryError("Release list requires a product ID and does not accept a project filter.");
+      }
+      args = ["release", "list", "--product", assertEntityId(query.product, "product ID")];
+      break;
+    case "release":
+      return ["release", "show", assertEntityId(query.id, "release ID")];
+    default: {
+      const unknownKind = String((query as { kind?: unknown }).kind ?? "");
+      throw invalidQueryError(`Unsupported read query kind: ${unknownKind || "(empty)"}`);
+    }
   }
 
   args.push("--limit", String(limit));
@@ -314,14 +480,28 @@ export function buildReadArguments(query: ReadQuery): string[] {
 }
 
 export function requiresProtectedTerminal(mutation: Mutation): boolean {
-  return (
+  if (
     mutation.kind === "agentAdd" ||
     mutation.kind === "assistanceOpen" ||
     mutation.kind === "sharingOpen"
-  );
+  ) {
+    return true;
+  }
+  if (mutation.kind === "cliCommand") {
+    return resolveCliCommand(mutation).status === "protected_terminal";
+  }
+  return false;
 }
 
 export function supportsExactReplay(mutation: Mutation): boolean {
+  let kind: Mutation["kind"] = mutation.kind;
+  if (kind === "cliCommand") {
+    const resolved = resolveCliCommand(mutation);
+    if (resolved.status !== "mutation") {
+      return false;
+    }
+    kind = resolved.mutation.kind;
+  }
   return ![
     "knowledgePut",
     "preferences",
@@ -331,7 +511,7 @@ export function supportsExactReplay(mutation: Mutation): boolean {
     "agentAdd",
     "assistanceOpen",
     "sharingOpen",
-  ].includes(mutation.kind);
+  ].includes(kind);
 }
 
 export function buildMutationArguments(mutation: Mutation): { args: string[]; usesStdin: boolean } {
@@ -339,13 +519,16 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
   const target = mutation.target;
 
   if (mutation.kind === "cliCommand") {
-    const rawArgs = asArray(body.arguments)?.map((a) => asString(a) ?? "").filter(Boolean) ?? [];
-    if (rawArgs.length === 0) throw new Error("CLI command requires arguments.");
-    const hasInput = body.input !== undefined;
-    return {
-      args: hasInput ? [...rawArgs, "--input", "-"] : rawArgs,
-      usesStdin: hasInput,
-    };
+    const resolved = resolveCliCommand(mutation);
+    if (resolved.status === "protected_terminal") {
+      throw invalidMutationError(resolved.reason);
+    }
+    if (resolved.status === "denied") {
+      throw resolved.code === "permission-denied"
+        ? permissionDeniedError(resolved.reason)
+        : invalidMutationError(resolved.reason);
+    }
+    return buildMutationArguments(resolved.mutation);
   }
 
   if (mutation.kind === "diagnosticRefresh") {
@@ -446,6 +629,23 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     };
   }
 
+  if (mutation.kind === "commentAdd") {
+    if (body.parent_id !== undefined && body.parent_id !== null) {
+      const parentId = asString(body.parent_id)?.trim();
+      if (!parentId || !isValidCommentReplyParentId(parentId)) {
+        throw invalidMutationError(INVALID_REPLY_PARENT_ERROR);
+      }
+    }
+  }
+  if (mutation.kind === "worklog") {
+    if (
+      (body.parent_id !== undefined && body.parent_id !== null) ||
+      (body.reply_to_id !== undefined && body.reply_to_id !== null)
+    ) {
+      throw invalidMutationError("Worklogs cannot submit a reply parent ID.");
+    }
+  }
+
   const table: Partial<Record<Mutation["kind"], { prefix: string[]; needsTarget?: boolean }>> = {
     taskCreate: { prefix: ["task", "create"] },
     taskChange: { prefix: ["task", "change"], needsTarget: true },
@@ -494,9 +694,16 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     sharingReleaseInput: { prefix: ["share", "release-input"], needsTarget: true },
   };
 
+  if (
+    mutation.kind === "taskChange" &&
+    (asString(body.kind) === "verify" || "verified" in body || "verification_note" in body)
+  ) {
+    validateTaskVerifyBody(body);
+  }
+
   const spec = table[mutation.kind];
   if (!spec) {
-    throw new Error(`Unsupported mutation kind: ${mutation.kind}`);
+    throw invalidMutationError(`Unsupported mutation kind: ${String(mutation.kind)}`);
   }
   const args = [...spec.prefix];
   if (spec.needsTarget) {
@@ -514,6 +721,27 @@ export function buildGlobalArgs(
   commandArgs: string[],
   options?: { operationId?: string; revision?: number; timeoutSeconds?: number },
 ): string[] {
+  validateSettings(settings);
+  if (!Array.isArray(commandArgs) || commandArgs.length === 0) {
+    throw invalidMutationError("CLI command arguments must be a non-empty array.");
+  }
+  for (const arg of commandArgs) {
+    if (typeof arg !== "string" || arg.includes("\0")) {
+      throw invalidMutationError("CLI command arguments must be strings without NUL bytes.");
+    }
+    if (isIdentityChangingFlag(arg)) {
+      throw permissionDeniedError(
+        "Overriding CLI configuration (--config) outside the connected account is not permitted.",
+      );
+    }
+  }
+  if (
+    commandArgs[0].startsWith("-") &&
+    !(commandArgs.length === 1 && commandArgs[0] === "--version")
+  ) {
+    throw invalidMutationError("CLI invocation must begin with a supported subcommand.");
+  }
+
   const args = [
     "--json",
     "--non-interactive",

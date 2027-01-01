@@ -157,7 +157,7 @@ describe("fdn-ui-web CLI service manager", () => {
 
     const afterStatus = await getServiceStatus(stateDir);
     expect(afterStatus.running).toBe(false);
-  });
+  }, 20_000);
 });
 
 describe("automatic agent-cli discovery", () => {

@@ -1084,3 +1084,142 @@ textarea {
   border: 1px solid var(--orange);
   color: var(--orange);
 }
+
+/* Grouped Agent Alerts */
+.alert-groups-panel {
+  margin-bottom: 10px;
+}
+
+.alert-groups-header {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  background: var(--orange-soft);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+}
+
+.alert-groups-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.alert-group-card {
+  padding: 0;
+  border-color: var(--border-strong);
+  overflow: hidden;
+}
+
+.alert-group-card.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.alert-group-card.protected,
+.alert-group-card.critical {
+  border-left: 3px solid var(--red);
+}
+
+.alert-group-card.resolved {
+  border-left: 3px solid var(--accent);
+}
+
+.alert-group-toggle {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  padding: 9px 10px;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.alert-group-toggle:hover {
+  background: var(--bg-hover);
+}
+
+.alert-group-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.alert-occurrence-badge {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.alert-timestamps {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 5px;
+  line-height: 1.3;
+}
+
+.alert-protected-actions {
+  padding: 0 10px 8px;
+  gap: 6px;
+}
+
+.alert-group-details {
+  border-top: 1px solid var(--border);
+  background: var(--bg-elevated);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.alert-detail-body {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.alert-meta-list {
+  margin: 0;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 4px;
+}
+
+.alert-meta-list > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.alert-meta-list dt {
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.alert-meta-list dd {
+  margin: 0;
+  text-align: right;
+}
+
+.alert-protected-details {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.alert-protected-notice {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+
+.alert-occurrences-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}

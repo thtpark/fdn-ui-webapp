@@ -712,6 +712,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
     void loadResource({ kind: "agents" });
     void loadResource({ kind: "rooms" });
+    void loadResource({ kind: "inbox", limit: 50 });
     const roomId = currentRouteRef.current.roomId;
     if (roomId) {
       void loadResource({ kind: "room", id: roomId });

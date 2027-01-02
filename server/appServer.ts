@@ -36,6 +36,7 @@ import { findBodyIdentityOverrideKey } from "../shared/commandPolicy.js";
 import { checkTerminalLaunchPolicy, checkWritePolicy } from "../shared/writePolicy.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
+import { publicDiagnostics } from "../shared/diagnostics.js";
 import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "./cliClient.js";
 import { defaultConnectionSettings, PrivateStore } from "./privateStore.js";
 import {
@@ -554,6 +555,10 @@ export class FoundationLocalServer {
           } catch {
             // Keep previous actor snapshot
           }
+        }
+        if (event.type === "snapshot" && event.query.kind === "diagnostics") {
+          const data = publicDiagnostics(event.response.data, event.query.id ?? "");
+          event = { ...event, response: { ...event.response, data } };
         }
         this.broadcastWs({ type: "observation", event });
       });
@@ -1311,8 +1316,10 @@ export class FoundationLocalServer {
       if (query.kind === "serverHistory" && !result.historyCachedAt) {
         store.saveHistory(binding, query, result.data, startedAt);
       }
-      if (query.kind === "diagnostics" && query.id && binding) {
-        store.saveDiagnosticsSnapshot(binding, query.id, result.data);
+      if (query.kind === "diagnostics") {
+        const data = publicDiagnostics(result.data, query.id ?? "");
+        result = { ...result, data };
+        if (data && query.id && binding) store.saveDiagnosticsSnapshot(binding, query.id, data);
       }
       if (query.kind === "status") {
         try {

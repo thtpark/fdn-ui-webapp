@@ -32,6 +32,31 @@ are never saved. A missing first page can fall back to the CLI's recent
 bundled history. The viewer labels that source and its available range.
 Reload retries the server from the first page.
 
+## Controller health and interrupted tasks
+
+Open **Account → Diagnostics & maintenance**, select the agent and choose **Reload**.
+Compare **Last useful completion** with the heartbeat, phase and pending reports.
+Foundation identifies repeated stalls and supplies any repeat count. A single
+controller error, an offline worker and a manual pause each have separate guidance.
+A pending report needs delivery. If the outcome is uncertain, confirm the original
+process stopped and inspect its effects before authorizing any further work.
+
+In **Tasks**, **Reconciliation required** marks one paused task whose effects
+may already exist. Check its run history and the actual changes. Other eligible
+work can continue. **Awaiting retry** identifies a separate policy wait.
+These notices do not approve a retry or dispatch recovery.
+
+### Release checks
+
+The browser and Linux desktop share the same read-only diagnostics and task
+views. No new command or schema is required. Older servers can omit the stall
+reason or completion time. The client leaves unavailable evidence unknown.
+Before packaging, run `npm run typecheck`, `npm test` and `npm run build`.
+The tests inject repeated stalls, lost responses, stale observations and
+interrupted runs. Verify on both clients that a newer healthy observation
+clears the stall notice and that changing agents clears a pending confirmation.
+Check that diagnostic details and cached responses exclude journal identifiers.
+
 ## Architecture
 
 - **Frontend (`src/`)**: React 19, TypeScript, Vite, Lucide icons, xterm.js, and bundled `@novnc/novnc`.

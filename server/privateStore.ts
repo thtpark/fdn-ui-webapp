@@ -13,6 +13,7 @@ import type {
   ProposalRecord,
 } from "../shared/types.js";
 import { identityBindingsEqual, isValidIdentityBinding } from "../shared/types.js";
+import { publicDiagnostics } from "../shared/diagnostics.js";
 import { historyArguments, historyPage } from "../shared/versionHistory.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { isValidExecutablePath, pickBestInstalledCLI } from "./cliDiscovery.js";
@@ -287,6 +288,8 @@ export class PrivateStore {
     if (!isValidIdentityBinding(binding) || !normalizedAgentId) {
       return;
     }
+    const safeSnapshot = publicDiagnostics(snapshot, normalizedAgentId, "cache");
+    if (!safeSnapshot) return;
     const normalizedBinding: IdentityBinding = {
       instance_id: binding.instance_id,
       agent_id: binding.agent_id,
@@ -301,7 +304,7 @@ export class PrivateStore {
       agent_id: normalizedAgentId,
       saved_at: Math.floor(Date.now() / 1000),
       binding: normalizedBinding,
-      snapshot,
+      snapshot: safeSnapshot,
     } satisfies DiagnosticsSnapshotRecord);
   }
 
@@ -333,6 +336,9 @@ export class PrivateStore {
       if (!identityBindingsEqual(rec.binding, binding)) {
         continue;
       }
+      // Older cache records can predate the public diagnostics projection.
+      const snapshot = publicDiagnostics(rec.snapshot, rec.agent_id, "cache");
+      if (!snapshot) continue;
       items.push({
         agent_id: rec.agent_id,
         saved_at: rec.saved_at,
@@ -342,7 +348,7 @@ export class PrivateStore {
           device_id: rec.binding.device_id,
           generation: rec.binding.generation,
         },
-        snapshot: rec.snapshot,
+        snapshot,
       });
     }
     return items.sort((a, b) => b.saved_at - a.saved_at || a.agent_id.localeCompare(b.agent_id));

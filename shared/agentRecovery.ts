@@ -5,7 +5,7 @@ import { asNumber, asObject, asString } from "./types.js";
 const actions = {
   diagnostics: "Inspection",
   "session-recovery": "Closed session recovery",
-  "runtime-reset": "Runtime reset",
+  "idle-reset": "Idle runtime reset",
   "native-restart": "Service restart",
   "work-recovery": "Work recovery",
 };
@@ -13,7 +13,7 @@ const actions = {
 const outcomes = new Map([
   ["diagnostics/refreshed/observations-collected", "Inspection finished. Review the updated diagnostics."],
   ["session-recovery/recovered/session-recovered", "Closed session recovered."],
-  ["runtime-reset/reset/runtime-reset", "Runtime reset confirmed."],
+  ["idle-reset/reset/runtime-reset", "Idle runtime reset confirmed."],
   ["native-restart/restarted/native-services-restarted", "Service restart confirmed."],
   ["work-recovery/recovered/work-rechecked", "Work eligibility rechecked."],
   ["work-recovery/recovered/review-authorized", "Fresh AI review authorized. Check progress in diagnostics."],
@@ -39,8 +39,7 @@ function hasRecoveryEvidence(op: JSONObject, result: JSONObject): boolean {
       return !!(asObject(inspection?.health) || asObject(inspection?.provider));
     case "native-restart":
       return asObject(result.native_runtime)?.services_running === true;
-    case "runtime-reset":
-      return inspection?.work_slot === "free" && inspection.session_fence == null;
+    case "idle-reset":
     case "work-recovery":
       return result.mode_at_check === "ai" && positive(result.captured_at) &&
         inspection?.work_slot === "free" && inspection.session_fence == null;
@@ -72,8 +71,7 @@ export function readRecoveryReceipt(
     !positive(op.revision) || !positive(op.created_at) || !positive(op.server_observed_at) ||
     !positive(op.expires_at) || op.expires_at - op.created_at !== 900 || op.local_model != null
   ) return;
-  const hasFence = kind === "work-recovery" || kind === "session-recovery" ||
-    (kind === "runtime-reset" && op.expected_fence !== undefined);
+  const hasFence = kind === "work-recovery" || kind === "session-recovery" || kind === "idle-reset";
   if (hasFence ? !/^[a-f0-9]{64}$/.test(asString(op.expected_fence) ?? "") : !!op.expected_fence) return;
   if (kind === "session-recovery" ? !asString(op.session_id) : !!op.session_id) return;
   if (original && (

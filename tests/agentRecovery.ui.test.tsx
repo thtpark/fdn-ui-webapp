@@ -67,12 +67,23 @@ describe("Agent recovery contract", () => {
     for (const change of mismatches) expect(parse({ ...completed, ...change })).toBeUndefined();
     const read = (kind: string, fields: JSONObject) =>
       readRecoveryReceipt({ ...queued, kind, ...fields }, founder.id, target, reason);
-    expect(read("runtime-reset", {})?.pending).toBe(true);
-    expect(read("runtime-reset", { expected_fence: "" })).toBeUndefined();
+    expect(read("runtime-reset", {})).toBeUndefined();
+    const idleReset = read("idle-reset", {});
+    expect(idleReset?.pending).toBe(true);
+    expect(read("idle-reset", { expected_fence: "" })).toBeUndefined();
+    expect(read("idle-reset", { session_id: "session_x" })).toBeUndefined();
+    const reset = { ...completed, kind: "idle-reset", state: "reset", result: { ...result, code: "runtime-reset" } };
+    const verifyReset = (op: JSONObject) => readRecoveryReceipt(op, founder.id, target, reason, idleReset);
+    expect(verifyReset(reset)).toMatchObject({ state: "reset", pending: false });
+    expect(verifyReset({ ...reset, kind: "runtime-reset" })).toBeUndefined();
+    expect(verifyReset({ ...reset, expected_fence: "b".repeat(64) })).toBeUndefined();
+    expect(verifyReset({ ...reset, result: { ...reset.result, mode_at_check: "manual" } })).toBeUndefined();
+    expect(verifyReset({ ...reset, result: { ...reset.result, code: "work-rechecked" } })).toBeUndefined();
     expect(read("session-recovery", {})).toBeUndefined();
     expect(read("session-recovery", { session_id: "session_x" })?.pending).toBe(true);
     delete queued.expected_fence;
-    expect(read("runtime-reset", {})?.pending).toBe(true);
+    expect(read("runtime-reset", {})).toBeUndefined();
+    expect(read("idle-reset", {})).toBeUndefined();
     expect(read("native-restart", {})?.pending).toBe(true);
     expect(read("diagnostics", {})?.pending).toBe(true);
   });

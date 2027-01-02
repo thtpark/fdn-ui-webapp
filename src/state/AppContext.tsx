@@ -686,6 +686,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
     }
+    if (section === "devices" && snapshot.actor?.founder === true) {
+      list.push({ kind: "devices" });
+    }
     const dedup = new Map<string, ReadQuery>();
     for (const q of list) {
       dedup.set(queryKey(q), q);
@@ -726,6 +729,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
     }
+    if (currentRouteRef.current.section === "devices") {
+      void loadResource({ kind: "devices" });
+    }
   }, [loadResource]);
 
   const refreshCore = useCallback(async () => {
@@ -741,6 +747,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       { kind: "work" },
       { kind: "inbox", limit: 50 },
     ];
+    if (currentRouteRef.current.section === "devices") {
+      coreQueries.push({ kind: "devices" });
+    }
     await Promise.all(coreQueries.map((q) => loadResource(q)));
     void api.setSubscriptions(activeSubscriptionsRef.current).catch(() => {});
     await refreshProposals();

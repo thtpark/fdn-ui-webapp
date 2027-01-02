@@ -1334,16 +1334,16 @@ describe("Unified actor authorization for web commands and protected terminal la
         expectedArgs: ["assistance", "open", GRANT_ID, "--ttl", "300"],
       },
       {
-        args: ["provider", "login", "--provider", "antigravity", "--flow", "oauth"],
-        expectedArgs: ["provider", "login", "--provider", "antigravity", "--flow", "oauth"],
+        args: ["provider", "login", "--provider", "copilot"],
+        expectedArgs: ["provider", "login", "--provider", "copilot"],
       },
       {
         args: ["provider", "login", "--provider", "antigravity", "--oauth"],
         expectedArgs: ["provider", "login", "--provider", "antigravity", "--oauth"],
       },
       {
-        args: ["provider", "install", "--provider", "copilot"],
-        expectedArgs: ["provider", "install", "--provider", "copilot"],
+        args: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
+        expectedArgs: ["provider", "install", "--provider", "copilot", "--version", "1.2.3"],
       },
       {
         args: ["provider", "update", "--provider", "codex"],
@@ -1589,6 +1589,11 @@ describe("Unified actor authorization for web commands and protected terminal la
         code: "invalid",
       },
       {
+        args: ["provider", "install", "--provider", "copilot"],
+        status: 400,
+        code: "invalid",
+      },
+      {
         args: ["provider", "install", "--provider", "copilot", "--version"],
         status: 400,
         code: "invalid",
@@ -1599,12 +1604,32 @@ describe("Unified actor authorization for web commands and protected terminal la
         code: "invalid",
       },
       {
+        args: ["provider", "install", "--provider", "copilot", "--version", "latest"],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: ["provider", "install", "--provider", "copilot", "--version", "v1.2.3"],
+        status: 400,
+        code: "invalid",
+      },
+      {
         args: ["provider", "install", "--provider", "copilot", "--version", "-1.2.3"],
         status: 400,
         code: "invalid",
       },
       {
         args: ["provider", "install", "--provider", "copilot", "--version", "1.2.3 --extra"],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: ["provider", "login", "--provider", "antigravity", "--flow", "oauth"],
+        status: 400,
+        code: "invalid",
+      },
+      {
+        args: ["provider", "login", "--provider", "copilot", "--oauth"],
         status: 400,
         code: "invalid",
       },

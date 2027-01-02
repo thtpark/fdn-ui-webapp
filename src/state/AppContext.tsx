@@ -663,6 +663,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     if (selectedTaskId) {
       list.push({ kind: "task", id: selectedTaskId });
+      list.push({ kind: "taskRecurrence", id: selectedTaskId });
       list.push({ kind: "discussion", id: selectedTaskId });
       list.push({ kind: "runs", id: selectedTaskId });
     }

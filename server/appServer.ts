@@ -33,6 +33,7 @@ import {
   validateOperationId,
 } from "../shared/commands.js";
 import { findBodyIdentityOverrideKey } from "../shared/commandPolicy.js";
+import { isRecurrenceTaskChangePayload, validateRecurrenceChangeBody } from "../shared/recurrence.js";
 import { checkTerminalLaunchPolicy, checkWritePolicy } from "../shared/writePolicy.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { applyLoopbackHeaders, verifyLoopbackRequest } from "./loopback.js";
@@ -949,12 +950,55 @@ export class FoundationLocalServer {
           };
         }
       }
+      let finalMutation = dispatchMutation;
+      if (
+        finalMutation.kind === "taskChange" &&
+        isRecurrenceTaskChangePayload(finalMutation.body)
+      ) {
+        if (
+          typeof finalMutation.revision !== "number" ||
+          !Number.isInteger(finalMutation.revision) ||
+          finalMutation.revision < 1
+        ) {
+          return {
+            outcome: "denied",
+            status: 400,
+            error: {
+              code: "invalid",
+              message: "Expected task revision is required before updating a recurring schedule.",
+              retryable: false,
+            },
+            snapshot: this.getConnectionSnapshot(),
+          };
+        }
+        try {
+          const validated = validateRecurrenceChangeBody(finalMutation.body ?? {}, {
+            skipIntlCheck: true,
+          });
+          finalMutation = {
+            ...finalMutation,
+            body: validated as unknown as Record<string, JSONValue>,
+          };
+        } catch (err) {
+          const failure = err as Partial<CLIFailure>;
+          return {
+            outcome: "denied",
+            status: 400,
+            error: {
+              code: failure.code ?? "invalid",
+              message: failure.message ?? (err instanceof Error ? err.message : String(err)),
+              retryable: false,
+            },
+            snapshot: this.getConnectionSnapshot(),
+          };
+        }
+      }
       const now = Math.floor(Date.now() / 1000);
       const proposal: ProposalRecord = {
         id: opId,
         binding,
         settings,
-        mutation: dispatchMutation,
+        mutation: finalMutation,
         draftKey: params.draftKey,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
@@ -968,7 +1012,7 @@ export class FoundationLocalServer {
       }
 
       try {
-        const result = await cli.mutate(dispatchMutation, opId);
+        const result = await cli.mutate(finalMutation, opId);
         proposal.state = "accepted";
         proposal.result = result.data;
         proposal.warnings = result.warnings;

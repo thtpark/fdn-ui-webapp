@@ -1,5 +1,5 @@
-import type { JSONValue, JSONObject } from "./types.js";
-import { asNumber, asObject, asString } from "./types.js";
+import type { IdentityBinding, JSONValue, JSONObject, ProposalRecord, ProposalState } from "./types.js";
+import { asNumber, asObject, asString, identityBindingsEqual } from "./types.js";
 
 // The server chooses the action. Never infer success from the proposal's "accepted" state.
 const actions = {
@@ -26,6 +26,51 @@ export interface RecoveryReceipt {
   pending: boolean;
   detail: string;
   raw: JSONObject;
+}
+
+export function isUnresolvedRecoveryState(state: ProposalState | undefined): boolean {
+  return state === "uncertain" || state === "sending";
+}
+
+export function selectRetainedRecoveryProposal(
+  proposals: readonly ProposalRecord[],
+  binding: IdentityBinding | undefined,
+  target: string,
+  preferredId?: string,
+): ProposalRecord | undefined {
+  if (!binding || !target) return undefined;
+  let best: ProposalRecord | undefined;
+  for (const proposal of proposals) {
+    if (
+      proposal.mutation.kind !== "agentRecovery" ||
+      proposal.mutation.target !== target ||
+      !identityBindingsEqual(binding, proposal.binding)
+    ) {
+      continue;
+    }
+    if (!best) {
+      best = proposal;
+      continue;
+    }
+    if (proposal.updatedAt !== best.updatedAt) {
+      if (proposal.updatedAt > best.updatedAt) best = proposal;
+      continue;
+    }
+    const proposalUnresolved = isUnresolvedRecoveryState(proposal.state);
+    const bestUnresolved = isUnresolvedRecoveryState(best.state);
+    if (proposalUnresolved !== bestUnresolved) {
+      if (proposalUnresolved) best = proposal;
+      continue;
+    }
+    if (proposal.createdAt !== best.createdAt) {
+      if (proposal.createdAt > best.createdAt) best = proposal;
+      continue;
+    }
+    if (preferredId && proposal.id === preferredId && best.id !== preferredId) {
+      best = proposal;
+    }
+  }
+  return best;
 }
 
 const positive = (value: JSONValue | undefined): value is number =>
@@ -78,7 +123,8 @@ export function readRecoveryReceipt(
     ["id", "kind", "session_id", "expected_fence", "requester_generation", "target_generation",
       "created_at", "expires_at"].some((key) => original.raw[key] !== op[key]) ||
     Number(op.revision) < Number(original.raw.revision) ||
-    (original.state === "checking" && state === "queued")
+    (original.state === "checking" && state === "queued") ||
+    (!original.pending && (state === "queued" || state === "checking"))
   )) return;
 
   const action = actions[kind as keyof typeof actions];

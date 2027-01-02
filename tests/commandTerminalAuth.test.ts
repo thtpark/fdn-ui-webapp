@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { FoundationLocalServer } from "../server/appServer";
 import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "../server/cliClient";
+import { PrivateStore } from "../server/privateStore";
 import type {
   TerminalSessionInfo,
   TerminalSessionManager,
@@ -333,6 +334,33 @@ describe("Unified actor authorization for web commands and protected terminal la
     expect(proposals[0].mutation).toEqual(mutation);
     const receipt = await h.post("/api/query", { kind: "operation", id: first.data.proposal.result.id });
     expect(receipt.data.response).toMatchObject({ data: { state: "recovered", target_id: PREVIEW_IDS.atlas } });
+  });
+
+  it("orders unresolved proposals ahead of accepted proposals on tied updatedAt timestamps", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-store-proposals-"));
+    try {
+      const store = new PrivateStore({ root: dir });
+      const binding: IdentityBinding = {
+        instance_id: "inst_tie",
+        agent_id: FOUNDER_ID,
+        device_id: FOUNDER_ID,
+        generation: 1,
+      };
+      const base = {
+        binding,
+        settings: { executable: "/usr/local/bin/agent-cli", configuration: "" },
+        mutation: { kind: "agentRecovery" as const, target: WORKER_ID, body: { reason: "Recover stalled worker" } },
+        createdAt: 100,
+        updatedAt: 100,
+        warnings: [],
+      };
+      store.saveProposal({ ...base, id: "ui_a_accepted", state: "accepted" });
+      store.saveProposal({ ...base, id: "ui_z_uncertain", state: "uncertain" });
+      const listed = store.listProposals(binding);
+      expect(listed.map((p) => p.id)).toEqual(["ui_z_uncertain", "ui_a_accepted"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("denies disconnected mutations and terminal launches while preserving offline reads", async () => {

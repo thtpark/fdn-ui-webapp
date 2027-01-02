@@ -1,12 +1,18 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { LifeBuoy } from "lucide-react";
 import type { JSONObject, Mutation, ProposalRecord } from "@shared/types";
 import { asString, identityBindingsEqual, isOutcomeUnknown } from "@shared/types";
-import { readRecoveryReceipt } from "@shared/agentRecovery";
+import {
+  isUnresolvedRecoveryState,
+  readRecoveryReceipt,
+  selectRetainedRecoveryProposal,
+  type RecoveryReceipt,
+} from "@shared/agentRecovery";
 import { useApp } from "../state/AppContext";
 import { StateBadge } from "./Common";
 
-type Attempt = Pick<ProposalRecord, "id" | "mutation" | "state" | "result">;
+type Attempt = Pick<ProposalRecord, "id" | "binding" | "mutation" | "state" | "result">;
+type VerificationTrack = { key: string; highest: RecoveryReceipt; failed: boolean };
 
 // Mounted with a binding + target key. A selection change closes confirmation and stops polling.
 export function AgentRecovery({ agent }: { agent: JSONObject }) {
@@ -15,57 +21,117 @@ export function AgentRecovery({ agent }: { agent: JSONObject }) {
   const requester = snapshot.actor?.id ?? "";
   const name = asString(agent.name) || target;
   const supported = snapshot.availableCommands.includes("agent recover-work");
-  const eligible = supported && agent.active === true && agent.banned !== true &&
-    agent.mode === "ai" && agent.founder === false && target !== requester;
+  const authorized = Boolean(
+    target && snapshot.connected && snapshot.actor?.active && snapshot.actor.founder &&
+    snapshot.binding && !agent.founder && target !== requester,
+  );
+  const targetEligible = authorized && supported && agent.active === true && agent.banned !== true &&
+    agent.founder === false;
+  const eligible = targetEligible && agent.mode === "ai";
   const [confirmation, setConfirmation] = useState<string>();
   const [submitted, setSubmitted] = useState<Attempt>();
   const [refresh, setRefresh] = useState(0);
-  const retained = proposals.find((p) =>
-    p.mutation.kind === "agentRecovery" && p.mutation.target === target &&
-    snapshot.binding && identityBindingsEqual(snapshot.binding, p.binding));
-  const attempt = submitted && !proposals.some((p) => p.id === submitted.id) ? submitted : retained ?? submitted;
+  const [failedKey, setFailedKey] = useState<string>();
+  const trackRef = useRef<VerificationTrack | undefined>(undefined);
+
+  const localAttempt = submitted && snapshot.binding &&
+    submitted.mutation.kind === "agentRecovery" && submitted.mutation.target === target &&
+    identityBindingsEqual(snapshot.binding, submitted.binding)
+    ? submitted
+    : undefined;
+  const matching = snapshot.binding
+    ? proposals.filter((p) =>
+      p.mutation.kind === "agentRecovery" && p.mutation.target === target &&
+      identityBindingsEqual(snapshot.binding!, p.binding))
+    : [];
+  const retained = selectRetainedRecoveryProposal(matching, snapshot.binding, target, localAttempt?.id);
+  const submittedInStore = localAttempt ? matching.some((p) => p.id === localAttempt.id) : false;
+  const attempt: Attempt | undefined = localAttempt && !submittedInStore
+    ? localAttempt
+    : retained && localAttempt && retained.id === localAttempt.id &&
+        isUnresolvedRecoveryState(retained.state) && !isUnresolvedRecoveryState(localAttempt.state)
+      ? localAttempt
+      : retained ?? localAttempt;
   const actionKey = [target, attempt?.id, attempt?.state].join(":");
   const confirming = confirmation === actionKey;
   const reason = asString(attempt?.mutation.body?.reason) ?? "";
   const accepted = attempt?.state === "accepted";
+  const inDoubt = isUnresolvedRecoveryState(attempt?.state);
+  const canReconcile = inDoubt && targetEligible && Boolean(attempt && reason.trim());
+  const canAct = inDoubt ? canReconcile : eligible;
   const original = accepted ? readRecoveryReceipt(attempt.result, requester, target, reason) : undefined;
+  const originalKey = original ? [attempt?.id ?? "", original.id, requester, target, reason].join("\0") : undefined;
   const status = original && getResource({ kind: "operation", id: original.id });
-  const receipt = status?.value === undefined ? original :
-    readRecoveryReceipt(status.value, requester, target, reason, original);
-  const inDoubt = attempt?.state === "uncertain" || attempt?.state === "sending";
+
+  let receipt = original;
+  if (original && originalKey) {
+    let track = trackRef.current;
+    if (!track || track.key !== originalKey) {
+      track = { key: originalKey, highest: original, failed: false };
+      trackRef.current = track;
+    }
+    if (track.failed || failedKey === originalKey) {
+      track.failed = true;
+      receipt = undefined;
+    } else if (status?.value !== undefined) {
+      const next = readRecoveryReceipt(status.value, requester, target, reason, track.highest);
+      if (next) {
+        track.highest = next;
+        receipt = next;
+      } else {
+        track.failed = true;
+        receipt = undefined;
+      }
+    }
+  } else {
+    trackRef.current = undefined;
+  }
+
   const invalid = accepted && !receipt;
-  const pendingId = original?.pending && receipt?.pending ? original.id : undefined;
-  const finalId = receipt && !receipt.pending ? receipt.id : undefined;
+  const pendingId = authorized && original?.pending && receipt?.pending ? original.id : undefined;
+  const finalId = authorized && receipt && !receipt.pending ? receipt.id : undefined;
 
   useEffect(() => {
-    if (!eligible) setConfirmation(undefined);
-  }, [eligible]);
+    if (!canAct || invalid || receipt?.pending) setConfirmation(undefined);
+  }, [canAct, invalid, receipt?.pending]);
 
   useEffect(() => {
-    if (!pendingId) return;
+    if (!pendingId || !originalKey) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       const response = await loadResource({ kind: "operation", id: pendingId });
-      if (!stopped && !response.failure) timer = setTimeout(poll, 5000);
+      if (stopped || response.failure) return;
+      const track = trackRef.current;
+      if (track && track.key === originalKey && response.value !== undefined) {
+        const next = readRecoveryReceipt(response.value, requester, target, reason, track.highest);
+        if (!next) {
+          track.failed = true;
+          setFailedKey(originalKey);
+          return;
+        }
+        track.highest = next;
+        if (!next.pending) return;
+      }
+      timer = setTimeout(poll, 5000);
     };
     void poll();
     return () => { stopped = true; clearTimeout(timer); };
-  }, [pendingId, loadResource, refresh]);
+  }, [pendingId, originalKey, requester, target, reason, loadResource, refresh]);
 
   useEffect(() => {
     if (finalId) void loadResource({ kind: "diagnostics", id: target });
   }, [finalId, target, loadResource]);
 
-  if (!target || !snapshot.connected || !snapshot.actor?.active || !snapshot.actor.founder ||
-      !snapshot.binding || agent.founder || target === requester) return null;
+  if (!authorized) return null;
 
   const submit = async () => {
-    if (writing || !eligible || receipt?.pending || invalid) return;
-    const mutation: Mutation = inDoubt ? attempt.mutation : {
+    if (writing || !canAct || receipt?.pending || invalid || !snapshot.binding) return;
+    const binding = snapshot.binding;
+    const mutation: Mutation = inDoubt && attempt ? attempt.mutation : {
       kind: "agentRecovery", target, body: { reason: "Recover the selected agent using current diagnostic evidence." },
     };
-    const id = inDoubt ? attempt.id : `ui_${crypto.randomUUID()}`;
+    const id = inDoubt && attempt ? attempt.id : `ui_${crypto.randomUUID()}`;
     setConfirmation(undefined);
     const response = await executeMutation(mutation, { operationId: id });
     if (!response.ignoredBusy) {
@@ -73,8 +139,13 @@ export function AgentRecovery({ agent }: { agent: JSONObject }) {
       const rejected = !isOutcomeUnknown({
         code: response.code ?? "", message: response.error ?? "", retryable: !!response.retryable,
       });
-      setSubmitted({ id, mutation, state: response.ok ? "accepted" : rejected ? "rejected" : "uncertain",
-        result: response.result });
+      setSubmitted({
+        id,
+        binding,
+        mutation,
+        state: response.ok ? "accepted" : rejected ? "rejected" : "uncertain",
+        result: response.result,
+      });
     }
   };
 
@@ -84,7 +155,7 @@ export function AgentRecovery({ agent }: { agent: JSONObject }) {
         <div className="row"><LifeBuoy size={16} /><strong>Recovery for {name}</strong></div>
         {!supported ? (
           <span className="small muted">Update the connected CLI to use Recover Agent.</span>
-        ) : !eligible ? (
+        ) : !canAct ? (
           <span className="small muted">Recovery requires an active agent in AI mode.</span>
         ) : !confirming && (
           <button type="button" className="btn btn-primary btn-sm"
@@ -93,7 +164,7 @@ export function AgentRecovery({ agent }: { agent: JSONObject }) {
           </button>
         )}
       </div>
-      {confirming && eligible && (
+      {confirming && canAct && (
         <div role="group" aria-label="Confirm agent recovery">
           <p className="small">
             {inDoubt ? "Resubmit only the original request for " : "Request recovery for "}

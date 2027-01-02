@@ -1,5 +1,5 @@
 import type { JSONObject, JSONValue } from "./types.js";
-import { asNumber, asObject, asString } from "./types.js";
+import { asArray, asNumber, asObject, asString } from "./types.js";
 
 /**
  * Matches fdn's domain.ValidOperation opaque identifier pattern:
@@ -40,6 +40,25 @@ export interface TaskDetailMetadata {
   priority: FormattedLevel;
   importance: FormattedLevel;
   workspaceRef?: string;
+}
+
+export interface TaskPublicationPin {
+  publicationId?: string;
+  versionId: string;
+  title?: string;
+  kind?: string;
+  scope?: string;
+  targetId?: string;
+  revision?: number;
+  sha256?: string;
+}
+
+export interface TaskInputFile {
+  id: string;
+  name?: string;
+  mediaType?: string;
+  size?: number;
+  sha256?: string;
 }
 
 export function isOpaqueWorkspaceRef(value: string): boolean {
@@ -147,6 +166,65 @@ export function extractTaskDetailMetadata(task: JSONObject | undefined): TaskDet
     importance: formatTaskImportance(task?.importance),
     workspaceRef: extractOpaqueWorkspaceRef(task),
   };
+}
+
+export function extractTaskPublicationPins(task: JSONObject | undefined): TaskPublicationPin[] {
+  const raw = asArray(task?.publication_pins);
+  if (!raw) return [];
+  const pins: TaskPublicationPin[] = [];
+  const seenVersionIds = new Set<string>();
+  for (const entry of raw) {
+    const obj = asObject(entry);
+    if (!obj) continue;
+    const versionId = asString(obj.version_id)?.trim() ?? "";
+    if (!versionId || seenVersionIds.has(versionId)) continue;
+    seenVersionIds.add(versionId);
+    const rawRev = asNumber(obj.revision);
+    const revision =
+      rawRev !== undefined && Number.isInteger(rawRev) && rawRev >= 1 ? rawRev : undefined;
+    pins.push({
+      publicationId: asString(obj.publication_id)?.trim() || undefined,
+      versionId,
+      title: asString(obj.title)?.trim() || undefined,
+      kind: asString(obj.kind)?.trim() || undefined,
+      scope: asString(obj.scope)?.trim() || undefined,
+      targetId: asString(obj.target_id)?.trim() || undefined,
+      revision,
+      sha256: asString(obj.sha256)?.trim() || undefined,
+    });
+  }
+  return pins;
+}
+
+export function extractTaskInputFiles(task: JSONObject | undefined): TaskInputFile[] {
+  const raw = asArray(task?.input_files);
+  if (!raw) return [];
+  const files: TaskInputFile[] = [];
+  const seenFileIds = new Set<string>();
+  for (const entry of raw) {
+    const obj = asObject(entry);
+    if (!obj) continue;
+    const id = asString(obj.id)?.trim() ?? "";
+    if (!id || seenFileIds.has(id)) continue;
+    seenFileIds.add(id);
+    const rawSize = asNumber(obj.size);
+    const size =
+      rawSize !== undefined && Number.isFinite(rawSize) && rawSize >= 0 ? rawSize : undefined;
+    files.push({
+      id,
+      name: asString(obj.name)?.trim() || undefined,
+      mediaType: asString(obj.media_type)?.trim() || undefined,
+      size,
+      sha256: asString(obj.sha256)?.trim() || undefined,
+    });
+  }
+  return files;
+}
+
+export function formatShortSha256(sha256: string | undefined, length = 14): string | undefined {
+  const trimmed = sha256?.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > length ? `${trimmed.slice(0, length)}…` : trimmed;
 }
 
 export function resolveSelectedTask(

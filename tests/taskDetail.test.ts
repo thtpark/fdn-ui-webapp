@@ -3,6 +3,9 @@ import {
   extractOpaqueWorkspaceRef,
   extractSubmittedResult,
   extractTaskDetailMetadata,
+  extractTaskInputFiles,
+  extractTaskPublicationPins,
+  formatShortSha256,
   formatTaskImportance,
   formatTaskPriority,
   isOpaqueWorkspaceRef,
@@ -259,6 +262,181 @@ describe("shared/taskDetail", () => {
         archivedRaw,
       );
       expect(resolveSelectedTask(undefined, oldDetail, [freshList])).toBeUndefined();
+    });
+  });
+
+  describe("extractTaskPublicationPins", () => {
+    const PIN_V1 = {
+      publication_id: "publication_11111111111111111111111111111111",
+      version_id: "publication_version_11111111111111111111111111111111",
+      kind: "skill",
+      scope: "project",
+      target_id: "project_11111111111111111111111111111111",
+      title: "Release Checklist",
+      revision: 1,
+      sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+    const PIN_V2 = {
+      publication_id: "publication_22222222222222222222222222222222",
+      version_id: "publication_version_22222222222222222222222222222222",
+      kind: "diary",
+      scope: "company",
+      title: "Ops Diary",
+      revision: 3,
+      sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    };
+
+    it("extracts server-shaped publication_pins in order and deduplicates by version_id", () => {
+      const task: JSONObject = {
+        id: "task_1",
+        publication_pins: [
+          PIN_V1,
+          { ...PIN_V1, title: "Duplicate That Must Be Ignored", revision: 9 },
+          PIN_V2,
+        ],
+      };
+
+      expect(extractTaskPublicationPins(task)).toEqual([
+        {
+          publicationId: "publication_11111111111111111111111111111111",
+          versionId: "publication_version_11111111111111111111111111111111",
+          kind: "skill",
+          scope: "project",
+          targetId: "project_11111111111111111111111111111111",
+          title: "Release Checklist",
+          revision: 1,
+          sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        },
+        {
+          publicationId: "publication_22222222222222222222222222222222",
+          versionId: "publication_version_22222222222222222222222222222222",
+          kind: "diary",
+          scope: "company",
+          targetId: undefined,
+          title: "Ops Diary",
+          revision: 3,
+          sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        },
+      ]);
+    });
+
+    it("ignores non-server pinned_publications and malformed entries", () => {
+      expect(
+        extractTaskPublicationPins({
+          pinned_publications: [PIN_V1],
+        }),
+      ).toEqual([]);
+
+      expect(
+        extractTaskPublicationPins({
+          publication_pins: [
+            null,
+            "bad",
+            { publication_id: "publication_11111111111111111111111111111111", version_id: "   " },
+            {
+              publication_id: "publication_33333333333333333333333333333333",
+              version_id: " publication_version_33333333333333333333333333333333 ",
+              revision: 0,
+              title: "  ",
+            },
+          ],
+        }),
+      ).toEqual([
+        {
+          publicationId: "publication_33333333333333333333333333333333",
+          versionId: "publication_version_33333333333333333333333333333333",
+          title: undefined,
+          kind: undefined,
+          scope: undefined,
+          targetId: undefined,
+          revision: undefined,
+          sha256: undefined,
+        },
+      ]);
+
+      expect(extractTaskPublicationPins(undefined)).toEqual([]);
+      expect(extractTaskPublicationPins({})).toEqual([]);
+    });
+  });
+
+  describe("extractTaskInputFiles", () => {
+    it("extracts server-shaped input_files in order, preserves zero-byte files, and deduplicates by id", () => {
+      const task: JSONObject = {
+        id: "task_1",
+        input_files: [
+          {
+            id: "file_11111111111111111111111111111111",
+            name: "spec.md",
+            media_type: "text/markdown",
+            size: 2048,
+            sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+          },
+          {
+            id: "file_11111111111111111111111111111111",
+            name: "duplicate-spec.md",
+            media_type: "text/plain",
+            size: 9999,
+          },
+          {
+            id: "file_22222222222222222222222222222222",
+            name: "empty.txt",
+            media_type: "text/plain",
+            size: 0,
+            sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          },
+        ],
+      };
+
+      expect(extractTaskInputFiles(task)).toEqual([
+        {
+          id: "file_11111111111111111111111111111111",
+          name: "spec.md",
+          mediaType: "text/markdown",
+          size: 2048,
+          sha256: "1111111111111111111111111111111111111111111111111111111111111111",
+        },
+        {
+          id: "file_22222222222222222222222222222222",
+          name: "empty.txt",
+          mediaType: "text/plain",
+          size: 0,
+          sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        },
+      ]);
+    });
+
+    it("skips malformed entries and negative sizes", () => {
+      expect(
+        extractTaskInputFiles({
+          input_files: [
+            null,
+            42,
+            { id: "   ", name: "missing-id.txt" },
+            { id: " file_33333333333333333333333333333333 ", name: "  ", size: -5 },
+          ],
+        }),
+      ).toEqual([
+        {
+          id: "file_33333333333333333333333333333333",
+          name: undefined,
+          mediaType: undefined,
+          size: undefined,
+          sha256: undefined,
+        },
+      ]);
+      expect(extractTaskInputFiles(undefined)).toEqual([]);
+      expect(extractTaskInputFiles({})).toEqual([]);
+    });
+  });
+
+  describe("formatShortSha256", () => {
+    it("truncates long hashes and omits blank values", () => {
+      expect(
+        formatShortSha256("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"),
+      ).toBe("9f86d081884c7d…");
+      expect(formatShortSha256("short-hash")).toBe("short-hash");
+      expect(formatShortSha256("   ")).toBeUndefined();
+      expect(formatShortSha256(undefined)).toBeUndefined();
     });
   });
 });

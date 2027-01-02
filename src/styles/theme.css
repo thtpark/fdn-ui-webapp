@@ -663,10 +663,30 @@ textarea {
 .chat-timeline {
   flex: 1;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 18px 22px;
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.room-history-controls {
+  display: flex;
+  justify-content: center;
+  padding: 2px 0 6px;
+}
+
+.room-history-status {
+  text-align: center;
+  padding: 4px 0 6px;
+}
+
+.room-history-banner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0 6px;
 }
 
 .msg-bubble {

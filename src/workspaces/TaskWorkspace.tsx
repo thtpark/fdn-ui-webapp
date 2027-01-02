@@ -38,6 +38,7 @@ import {
   JSONInspector,
   StateBadge,
 } from "../components/Common";
+import { TaskRetryNotice } from "../components/ControllerReliability";
 import { EntityLinkButton } from "../components/EntityLink";
 import { MarkdownContent } from "../components/MarkdownContent";
 
@@ -299,6 +300,7 @@ export const TaskWorkspace: React.FC = () => {
         </div>
         <div className="row wrap small muted">
           <StateBadge text={status === "completed" ? "Awaiting verification" : status} />
+          <TaskRetryNotice task={task} compact />
           <span>{resolveEntityLabel(asString(task.project_id) ?? "")}</span>
           <span>· {resolveEntityLabel(asString(task.assignee_id) ?? "")}</span>
           <span style={{ marginLeft: "auto" }}>{formatRelative(asNumber(task.updated_at))}</span>
@@ -494,6 +496,7 @@ export const TaskWorkspace: React.FC = () => {
                 <h2 style={{ margin: 0, fontSize: 22 }}>{asString(selectedTask.title)}</h2>
                 <div className="small muted mono" style={{ marginTop: 4 }}>{tid}</div>
               </div>
+              <TaskRetryNotice task={selectedTask} />
 
               <div className="card">
                 <div className="card-title">Description</div>
@@ -1140,6 +1143,7 @@ export const TaskWorkspace: React.FC = () => {
                             onClick={() => setSelectedTaskId(tid)}
                           >
                             <strong style={{ fontSize: 13 }}>{asString(t.title)}</strong>
+                            <TaskRetryNotice task={t} compact />
                             <div className="row-between small muted">
                               <span>{resolveEntityLabel(asString(t.project_id) ?? "")}</span>
                               <span>{cardPriority.isEmpty ? "P—" : cardPriority.label}</span>

@@ -2,8 +2,13 @@ import React, { useEffect, useState } from "react";
 import { AlertTriangle, RefreshCw, RotateCcw, ShieldAlert, Wrench } from "lucide-react";
 import type { JSONObject, MutationKind } from "@shared/types";
 import { asArray, asNumber, asObject, asString } from "@shared/types";
+import { publicDiagnostics } from "@shared/diagnostics";
+import { count, freshness, observationTime } from "@shared/controllerReliability";
+import { ControllerHealth } from "../components/ControllerReliability";
 import { snapshotBindingKey, useApp } from "../state/AppContext";
 import { EntityTimestamp, ErrorNotice, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
+
+type Control = { kind: MutationKind; title: string; description: string };
 
 export const AgentDiagnosticsView: React.FC = () => {
   const {
@@ -18,11 +23,7 @@ export const AgentDiagnosticsView: React.FC = () => {
     snapshot,
   } = useApp();
 
-  const [pendingControl, setPendingControl] = useState<{
-    kind: MutationKind;
-    title: string;
-    description: string;
-  } | null>(null);
+  const [intent, setIntent] = useState<(Control & { agentId: string; binding: string }) | null>(null);
   const [controlReason, setControlReason] = useState("");
   const [controlConfirmed, setControlConfirmed] = useState(false);
 
@@ -42,19 +43,34 @@ export const AgentDiagnosticsView: React.FC = () => {
     }
   }, [diagnosticsAgentId, snapshot.connected, bindingKey, loadResource]);
 
+  const canControl = isFounder && snapshot.connected && !!bindingKey &&
+    agents.some((agent) => agent.id === diagnosticsAgentId);
+  const pendingControl = intent && canControl && intent.agentId === diagnosticsAgentId &&
+    intent.binding === bindingKey ? intent : null;
+
+  useEffect(() => {
+    setIntent(null);
+    setControlReason("");
+    setControlConfirmed(false);
+  }, [bindingKey, diagnosticsAgentId, canControl]);
+
+  const setPendingControl = (control: Control | null) => {
+    setControlReason("");
+    setControlConfirmed(false);
+    setIntent(control && diagnosticsAgentId && bindingKey ? { ...control, agentId: diagnosticsAgentId, binding: bindingKey } : null);
+  };
+
   const submitControl = async () => {
-    if (!pendingControl || !diagnosticsAgentId || !controlReason.trim() || !controlConfirmed) return;
+    if (!pendingControl || writing || !controlReason.trim() || !controlConfirmed) return;
     await executeMutation(
       {
         kind: pendingControl.kind,
-        target: diagnosticsAgentId,
+        target: pendingControl.agentId,
         body: { reason: controlReason.trim() },
       },
       { refreshQueries: [query] },
     );
     setPendingControl(null);
-    setControlReason("");
-    setControlConfirmed(false);
   };
 
   return (
@@ -85,7 +101,7 @@ export const AgentDiagnosticsView: React.FC = () => {
             >
               <RefreshCw size={13} /> Reload
             </button>
-            {isFounder && snapshot.connected && (
+            {canControl && (
               <>
                 <button
                   type="button"
@@ -154,7 +170,7 @@ export const AgentDiagnosticsView: React.FC = () => {
             <AlertTriangle size={16} /> Confirm Founder Control · {pendingControl.title}
           </div>
           <p className="small muted" style={{ margin: "0 0 10px" }}>
-            {pendingControl.description}
+            {pendingControl.description} Target <strong>{pendingControl.agentId}</strong>
           </p>
           <div className="field-group" style={{ marginBottom: 10 }}>
             <label className="field-label">Reviewed non-secret reason (required)</label>
@@ -194,42 +210,43 @@ export const AgentDiagnosticsView: React.FC = () => {
         <div className="card">
           <ResourceContent state={state}>
             {(value) => {
-              const obj = asObject(value);
-              const health = asObject(obj?.health);
+              const obj = publicDiagnostics(value, diagnosticsAgentId);
+              if (!obj) return <ErrorNotice message="Cannot verify this agent’s diagnostics. Reload to check the selected agent." />;
+              const saved = !snapshot.connected || !!state.failure || state.loading;
+              const health = asObject(obj.health);
               const activeProblems =
-                (asArray(obj?.active_problems) as JSONObject[]) ??
+                (asArray(obj.active_problems) as JSONObject[]) ??
                 ((asArray(health?.problems) as JSONObject[]) ?? []).filter((p) => !asNumber(p.resolved_at));
-              const ops = (asArray(obj?.operations) as JSONObject[]) ?? [];
-              const displayName = asString(obj?.agent_name) ?? asString(obj?.name) ?? diagnosticsAgentId;
-              const freshness =
-                asString(obj?.freshness) ??
-                (obj?.stale === true ? "stale" : obj?.stale === false ? "fresh" : "unknown");
-              const authMode = asString(obj?.authoritative_mode) ?? asString(obj?.mode) ?? "manual";
-              const reasonText =
-                asString(obj?.reason) ??
-                (health
-                  ? `Provider: ${asString(health.provider) ?? "—"} (${asString(health.authentication) ?? "unknown"}) · Phase: ${asString(health.phase) ?? "—"} · Activity: ${asString(health.activity) ?? "—"}`
-                  : "");
+              const ops = (asArray(obj.operations) as JSONObject[]) ?? [];
+              const displayName = asString(obj.agent_name) ?? asString(obj.name) ?? diagnosticsAgentId;
+              const reportFreshness = saved ? "saved" : freshness(obj);
+              const authMode = asString(obj.authoritative_mode) ?? asString(obj.mode) ?? "Mode unknown";
+              const reasonText = asString(obj.reason);
+              // A saved or conflicting next action must not reappear in the inspector.
+              const details = { ...obj };
+              delete details.next_action;
               return (
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                   <div className="row wrap">
                     <strong>{displayName}</strong>
-                    <StateBadge text={asString(obj?.state) ?? "unknown"} />
-                    <StateBadge text={freshness} />
+                    <StateBadge text={asString(obj.state) ?? "unknown"} />
+                    <StateBadge text={reportFreshness} />
                     <StateBadge text={authMode} />
                   </div>
+                  <ControllerHealth diagnostics={obj} saved={saved} />
                   {reasonText && <p className="small" style={{ margin: 0 }}>{reasonText}</p>}
                   <div className="row wrap small muted">
-                    <EntityTimestamp seconds={asNumber(obj?.server_time) ?? asNumber(obj?.observed_at)} label="Server clock" />
+                    <EntityTimestamp seconds={observationTime(obj.server_time ?? obj.observed_at)} label="Server clock" />
                     <span>·</span>
-                    <EntityTimestamp seconds={asNumber(obj?.target_clock_time) ?? asNumber(health?.observed_at)} label="Target clock" />
+                    <EntityTimestamp seconds={observationTime(obj.target_clock_time ?? health?.observed_at)} label="Target clock" />
                     <span>·</span>
-                    <EntityTimestamp seconds={asNumber(obj?.last_heartbeat_at) ?? asNumber(obj?.last_seen)} label="Last heartbeat" />
-                    <span>· Pending replies: <strong>{asNumber(obj?.pending_replies) ?? 0}</strong></span>
+                    <EntityTimestamp seconds={observationTime(obj.last_heartbeat_at ?? obj.last_seen)} label="Last heartbeat" />
+                    <span>· Pending replies: <strong>{count(obj.pending_replies) ?? "Unknown"}</strong></span>
                   </div>
                   {activeProblems.length > 0 && (
                     <ErrorNotice
-                      message={`Active component problems: ${activeProblems.map((p) => asString(p.message) ?? "").join("; ")}`}
+                      message={`Active component problems: ${activeProblems.map((p) => asString(p.message) ||
+                        [asString(p.component), asString(p.code)].filter(Boolean).join(" · ") || "Unknown").join(", ")}`}
                     />
                   )}
                   {ops.length > 0 && (
@@ -245,7 +262,7 @@ export const AgentDiagnosticsView: React.FC = () => {
                       ))}
                     </div>
                   )}
-                  <JSONInspector value={value} title="Full diagnostics payload" />
+                  <JSONInspector value={details} title="Diagnostic details" />
                 </div>
               );
             }}

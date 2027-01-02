@@ -232,6 +232,27 @@ describe("PrivateStore & /api/diagnostics-cache binding isolation", () => {
     });
   });
 
+  it("redacts new snapshots on disk and projects legacy snapshots without trusting a mismatched target", () => {
+    const root = makeTempStoreRoot();
+    const store = new PrivateStore({ root, preview: false });
+    const binding = { instance_id: "inst", agent_id: FOUNDER_ID, device_id: "dev", generation: 1 };
+    const snapshot = {
+      agent_id: WORKER_A_ID, health: { blocker: "controller-error", journal_id: "SECRET" },
+      incident: { since: 100, journal: "SECRET" }, raw_reply: "SECRET",
+    };
+    store.saveDiagnosticsSnapshot(binding, WORKER_A_ID, snapshot);
+    const dir = path.join(root, "diagnostics");
+    const filename = path.join(dir, fs.readdirSync(dir)[0]);
+    expect(fs.readFileSync(filename, "utf8")).not.toContain("SECRET");
+    const legacy = { binding, agent_id: WORKER_A_ID, saved_at: 123, snapshot };
+    fs.writeFileSync(filename, JSON.stringify(legacy));
+    const visible = store.listDiagnosticsSnapshots(binding);
+    expect(visible[0].snapshot).toMatchObject({ health: { blocker: "controller-error" }, incident: { since: 100 } });
+    expect(JSON.stringify(visible)).not.toContain("SECRET");
+    fs.writeFileSync(filename, JSON.stringify({ ...legacy, agent_id: WORKER_B_ID }));
+    expect(store.listDiagnosticsSnapshots(binding)).toEqual([]);
+  });
+
   it("hides cached diagnostics when disconnected or switched across instance, agent, device, generation, or preview, while preserving authorized reconnect history", async () => {
     const storeRoot = makeTempStoreRoot();
 
@@ -258,6 +279,8 @@ describe("PrivateStore & /api/diagnostics-cache binding isolation", () => {
             agent_name: "SimWorkerAlpha",
             state: "degraded",
             reason: "SYNTHETIC_FOUNDER_ALPHA_PRIVATE_DIAG",
+            health: { phase: "applying", journal_id: "SECRET_JOURNAL", reply: "SECRET_REPLY" },
+            extra: { future: "SECRET_NEW_FIELD" },
           },
         },
       },
@@ -415,11 +438,14 @@ describe("PrivateStore & /api/diagnostics-cache binding isolation", () => {
     });
     expect(diagRead.status).toBe(200);
     expect(diagRead.json.ok).toBe(true);
+    expect(JSON.stringify(diagRead.json)).not.toContain("SECRET_");
 
     const founderCache = await getCache();
     expect(founderCache.status).toBe(200);
     expect(founderCache.json.items).toHaveLength(1);
     expect(founderCache.json.items[0].agent_id).toBe(WORKER_A_ID);
+    expect(founderCache.json.items[0].snapshot).toMatchObject({ health: { phase: "applying" } });
+    expect(JSON.stringify(founderCache.json)).not.toContain("SECRET_");
     expect(founderCache.json.items[0].binding).toEqual({
       instance_id: "inst_alpha",
       agent_id: FOUNDER_ID,

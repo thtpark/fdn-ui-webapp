@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, Clock, PauseCircle, PlayCircle } from "lucide-react";
 import type { JSONValue, ResourceState } from "@shared/types";
+import type { StateBadgeTone } from "@shared/founderDevice";
 
 const REDACTED_KEYS = new Set(["private_key", "password", "token", "cookie", "authorization"]);
 
@@ -41,12 +42,35 @@ export function formatRelative(seconds: number | undefined | null): string {
   return `${Math.floor(diff / 86400)}d ago`;
 }
 
-export const StateBadge: React.FC<{ text: string }> = ({ text }) => {
+export const StateBadge: React.FC<{ text: string; tone?: StateBadgeTone }> = ({ text, tone }) => {
   const lower = text.toLowerCase();
   let cls = "badge badge-neutral";
   let icon: React.ReactNode = null;
 
-  if (["manual", "active", "done", "accepted", "handled", "healthy", "fresh"].includes(lower)) {
+  if (tone) {
+    cls = `badge badge-${tone}`;
+    if (tone === "accent") {
+      icon = lower === "manual" ? <PauseCircle size={12} /> : <CheckCircle2 size={12} />;
+    } else if (tone === "blue") {
+      icon =
+        lower === "completed" || lower === "awaiting verification" || lower === "provisioned" ? (
+          <Clock size={12} />
+        ) : (
+          <PlayCircle size={12} />
+        );
+    } else if (tone === "orange") {
+      icon =
+        lower === "paused" ? (
+          <PauseCircle size={12} />
+        ) : lower === "pending" || lower === "restore-pending" ? (
+          <Clock size={12} />
+        ) : (
+          <AlertTriangle size={12} />
+        );
+    } else if (tone === "red") {
+      icon = <AlertTriangle size={12} />;
+    }
+  } else if (["manual", "active", "done", "accepted", "handled", "healthy", "fresh", "ready"].includes(lower)) {
     cls = "badge badge-accent";
     icon =
       lower === "manual" ? (
@@ -54,13 +78,41 @@ export const StateBadge: React.FC<{ text: string }> = ({ text }) => {
       ) : (
         <CheckCircle2 size={12} />
       );
-  } else if (["completed", "ai", "in-progress", "awaiting verification"].includes(lower)) {
+  } else if (["completed", "ai", "in-progress", "awaiting verification", "submitted", "provisioned"].includes(lower)) {
     cls = "badge badge-blue";
-    icon = lower === "completed" || lower === "awaiting verification" ? <Clock size={12} /> : <PlayCircle size={12} />;
-  } else if (["paused", "blocked", "deferred", "uncertain", "sending", "stale", "queued"].includes(lower)) {
+    icon =
+      lower === "completed" || lower === "awaiting verification" || lower === "provisioned" ? (
+        <Clock size={12} />
+      ) : (
+        <PlayCircle size={12} />
+      );
+  } else if (
+    [
+      "pending",
+      "restore-pending",
+      "paused",
+      "blocked",
+      "deferred",
+      "uncertain",
+      "sending",
+      "stale",
+      "queued",
+      "unavailable",
+      "unsupported",
+      "chat unsupported",
+      "rework",
+    ].includes(lower) || lower.startsWith("rework")
+  ) {
     cls = "badge badge-orange";
-    icon = lower === "paused" ? <PauseCircle size={12} /> : <AlertTriangle size={12} />;
-  } else if (["failed", "rejected", "banned", "cancelled", "denied", "offline"].includes(lower)) {
+    icon =
+      lower === "paused" ? (
+        <PauseCircle size={12} />
+      ) : lower === "pending" || lower === "restore-pending" ? (
+        <Clock size={12} />
+      ) : (
+        <AlertTriangle size={12} />
+      );
+  } else if (["failed", "rejected", "banned", "cancelled", "denied", "offline", "revoked"].includes(lower)) {
     cls = "badge badge-red";
     icon = <AlertTriangle size={12} />;
   }

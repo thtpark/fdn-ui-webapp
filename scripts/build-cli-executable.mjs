@@ -114,7 +114,7 @@ async function main() {
   const bundleOnly = process.argv.includes("--bundle-only");
   const target = parseTargetArg();
   const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, "package.json"), "utf8"));
-  const version = pkg.version || "0.4.32";
+  const version = pkg.version || "0.4.35";
 
   fs.mkdirSync(outDir, { recursive: true });
   fs.mkdirSync(releaseDir, { recursive: true });

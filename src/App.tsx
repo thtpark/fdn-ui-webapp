@@ -103,7 +103,9 @@ const WorkspaceShell: React.FC = () => {
     else if (dest === "messages") navigate("messages");
     else if (dest === "agents") navigate("agents");
     else if (dest === "library") {
-      if (!["files", "notes", "publications", "activity", "knowledge"].includes(section)) {
+      if (
+        !["files", "notes", "publications", "delivery", "activity", "knowledge"].includes(section)
+      ) {
         navigate("files");
       }
     }
@@ -152,6 +154,7 @@ const WorkspaceShell: React.FC = () => {
       case "files":
       case "notes":
       case "publications":
+      case "delivery":
       case "activity":
       case "knowledge":
         return <LibraryWorkspace />;
@@ -376,7 +379,7 @@ const WorkspaceShell: React.FC = () => {
 
       {/* Global Native-style Sheets / Modals */}
       {editorRequest && <EditorModal key={editorRequest.id} request={editorRequest} />}
-      {announcementRequest && <AnnouncementModal request={announcementRequest} />}
+      {announcementRequest && <AnnouncementModal key={announcementRequest.id} request={announcementRequest} />}
       {showAgentAddition && <AgentAdditionModal />}
       {humanHelpRequest && <HumanHelpModal request={humanHelpRequest} />}
       {terminalRequest && <ProtectedTerminalModal request={terminalRequest} />}

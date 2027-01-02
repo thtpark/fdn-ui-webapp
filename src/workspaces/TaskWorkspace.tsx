@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bookmark,
   CheckCircle2,
@@ -15,10 +15,30 @@ import {
 } from "lucide-react";
 import type { JSONObject, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import {
+  getReplyableCommentId,
+  indexDiscussionEntriesById,
+  resolveDiscussionParent,
+  type DiscussionParentContext,
+} from "@shared/discussion";
 import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
 import { extractTaskRecurrenceSnapshot } from "@shared/recurrence";
+import {
+  extractSubmittedResult,
+  extractTaskDetailMetadata,
+  formatTaskPriority,
+  resolveSelectedTask,
+  sanitizeTaskForTechnicalDetails,
+  sanitizeTaskHistoryForDetails,
+} from "@shared/taskDetail";
 import { useApp } from "../state/AppContext";
-import { EntityTimestamp, formatRelative, JSONInspector, StateBadge } from "../components/Common";
+import {
+  EntityTimestamp,
+  ErrorNotice,
+  formatRelative,
+  JSONInspector,
+  StateBadge,
+} from "../components/Common";
 import { EntityLinkButton } from "../components/EntityLink";
 import { MarkdownContent } from "../components/MarkdownContent";
 
@@ -48,15 +68,19 @@ export const TaskWorkspace: React.FC = () => {
     getResource,
     loadResource,
     openEditor,
+    openEntityReference,
     navigate,
     executeMutation,
-    manualAvailable,
+    canWrite,
     resolveEntityLabel,
   } = useApp();
 
   const [activityFilter, setActivityFilter] = useState<"all" | "comment" | "worklog" | "run">("all");
   const [newFilterName, setNewFilterName] = useState("");
   const [showSaveFilter, setShowSaveFilter] = useState(false);
+  const [highlightedEntryId, setHighlightedEntryId] = useState<string | null>(null);
+  const entryRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const highlightTimerRef = useRef<number | null>(null);
 
   const tasksQuery: ReadQuery = {
     kind: "tasks",
@@ -137,13 +161,21 @@ export const TaskWorkspace: React.FC = () => {
     }
   }, [taskTab, selectedTaskId, awaitingVerification, assignedToMe, visibleTasks, setSelectedTaskId]);
 
-  const selectedTask = useMemo(() => {
-    if (!selectedTaskId) return undefined;
-    const fromDetail = asObject(getResource({ kind: "task", id: selectedTaskId }).value);
-    return fromDetail ?? allTasks.find((t) => asString(t.id) === selectedTaskId);
-  }, [selectedTaskId, getResource, allTasks]);
+  const selectedTaskResource = selectedTaskId
+    ? getResource({ kind: "task", id: selectedTaskId })
+    : undefined;
+
+  const selectedTask = useMemo(
+    () => resolveSelectedTask(selectedTaskId, selectedTaskResource?.value, allTasks, rawTasks),
+    [selectedTaskId, selectedTaskResource?.value, allTasks, rawTasks],
+  );
 
   useEffect(() => {
+    setHighlightedEntryId(null);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
     if (!selectedTaskId) return;
     void loadResource({ kind: "task", id: selectedTaskId });
     void loadResource({ kind: "discussion", id: selectedTaskId, limit: 50 });
@@ -152,6 +184,15 @@ export const TaskWorkspace: React.FC = () => {
     void loadResource({ kind: "taskRecurrence", id: selectedTaskId });
     void loadResource({ kind: "taskOccurrences", id: selectedTaskId });
   }, [selectedTaskId]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const discussionItems = useMemo(
     () =>
@@ -181,7 +222,12 @@ export const TaskWorkspace: React.FC = () => {
   const combinedActivity = useMemo(() => {
     const items: Array<{ kind: "comment" | "worklog" | "run"; ts: number; data: JSONObject }> = [];
     for (const d of discussionItems) {
-      const k = asString(d.kind) === "worklog" ? "worklog" : "comment";
+      const rawKind = asString(d.kind)?.trim();
+      const rawId = asString(d.id)?.trim();
+      const k =
+        rawKind === "worklog" || (rawId !== undefined && rawId.startsWith("worklog_"))
+          ? "worklog"
+          : "comment";
       if (activityFilter === "all" || activityFilter === k) {
         items.push({ kind: k, ts: asNumber(d.created_at) ?? 0, data: d });
       }
@@ -198,9 +244,47 @@ export const TaskWorkspace: React.FC = () => {
     return items.sort((a, b) => b.ts - a.ts);
   }, [discussionItems, runItems, activityFilter]);
 
+  const loadedDiscussionById = useMemo(
+    () => indexDiscussionEntriesById(discussionItems, selectedTaskId),
+    [discussionItems, selectedTaskId],
+  );
+  const visibleActivity = useMemo(() => combinedActivity.slice(0, 30), [combinedActivity]);
+  const visibleEntryIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of visibleActivity) {
+      if (item.kind !== "run") {
+        const entryId = asString(item.data.id)?.trim();
+        if (entryId) ids.add(entryId);
+      }
+    }
+    return ids;
+  }, [visibleActivity]);
+
+  const handleOpenParent = (parent: DiscussionParentContext) => {
+    if (parent.inTimeline) {
+      const targetEl = entryRefs.current.get(parent.parentId);
+      if (targetEl) {
+        targetEl.scrollIntoView?.({ behavior: "smooth", block: "center" });
+        setHighlightedEntryId(parent.parentId);
+        if (highlightTimerRef.current !== null) {
+          window.clearTimeout(highlightTimerRef.current);
+        }
+        highlightTimerRef.current = window.setTimeout(() => {
+          setHighlightedEntryId((cur) => (cur === parent.parentId ? null : cur));
+          highlightTimerRef.current = null;
+        }, 2400);
+        return;
+      }
+    }
+    if (parent.reference) {
+      openEntityReference(parent.reference);
+    }
+  };
+
   const renderTaskRow = (task: JSONObject) => {
     const id = asString(task.id) ?? "";
     const status = asString(task.status) ?? "todo";
+    const priorityInfo = formatTaskPriority(task.priority);
     return (
       <button
         key={id}
@@ -212,7 +296,7 @@ export const TaskWorkspace: React.FC = () => {
           <strong style={{ fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             {asString(task.title)}
           </strong>
-          <span className="small muted">P{asNumber(task.priority) ?? 3}</span>
+          <span className="small muted">{priorityInfo.isEmpty ? "P—" : priorityInfo.label}</span>
         </div>
         <div className="row wrap small muted">
           <StateBadge text={status === "completed" ? "Awaiting verification" : status} />
@@ -226,6 +310,20 @@ export const TaskWorkspace: React.FC = () => {
 
   const renderTaskDetail = () => {
     if (!selectedTask) {
+      if (selectedTaskId && selectedTaskResource?.failure) {
+        return (
+          <div className="scroll-page" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
+            <ErrorNotice message={selectedTaskResource.failure} />
+          </div>
+        );
+      }
+      if (selectedTaskId && selectedTaskResource?.loading) {
+        return (
+          <div className="scroll-page" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
+            <div className="muted">Loading task details...</div>
+          </div>
+        );
+      }
       return (
         <div className="scroll-page" style={{ display: "flex", alignItems: "center", justifyContent: "center" }}>
           <div className="muted">Select a task to inspect specification, metadata, and activity timeline.</div>
@@ -237,10 +335,17 @@ export const TaskWorkspace: React.FC = () => {
     const status = asString(selectedTask.status) ?? "todo";
     const rev = asNumber(selectedTask.revision) ?? 1;
     const resultObj = asObject(selectedTask.result);
+    const verificationObj = asObject(selectedTask.verification);
+    const projectId = asString(selectedTask.project_id)?.trim() ?? "";
+    const assigneeId = asString(selectedTask.assignee_id)?.trim() ?? "";
+    const submittedResult = extractSubmittedResult(selectedTask);
+    const metadata = extractTaskDetailMetadata(selectedTask);
+    const technicalDetails = sanitizeTaskForTechnicalDetails(selectedTask);
+    const safeHistoryItems = sanitizeTaskHistoryForDetails(historyItems);
     const pinnedPubs = (asArray(selectedTask.pinned_publications) as JSONObject[]) ?? [];
 
     return (
-      <div className="split-detail">
+      <div key={tid} className="split-detail">
         {/* Pinned Task Status Banner */}
         <div
           className="row-between wrap"
@@ -264,12 +369,13 @@ export const TaskWorkspace: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                disabled={!manualAvailable}
+                disabled={!canWrite}
                 onClick={() =>
                   openEditor({
                     kind: "taskVerify",
                     target: tid,
                     revision: rev,
+                    initial: selectedTask,
                     contextTitle: asString(selectedTask.title),
                   })
                 }
@@ -280,7 +386,7 @@ export const TaskWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm"
-              disabled={!manualAvailable}
+              disabled={!canWrite}
               onClick={() =>
                 openEditor({
                   kind: "taskEdit",
@@ -296,7 +402,7 @@ export const TaskWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm"
-              disabled={!manualAvailable}
+              disabled={!canWrite}
               onClick={() =>
                 openEditor({
                   kind: "taskStatus",
@@ -312,7 +418,7 @@ export const TaskWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm"
-              disabled={!manualAvailable}
+              disabled={!canWrite}
               onClick={() =>
                 openEditor({
                   kind: "taskAssign",
@@ -327,7 +433,7 @@ export const TaskWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm"
-              disabled={!manualAvailable}
+              disabled={!canWrite}
               onClick={() =>
                 openEditor({
                   kind: "taskProvider",
@@ -343,7 +449,7 @@ export const TaskWorkspace: React.FC = () => {
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={!manualAvailable}
+                disabled={!canWrite}
                 onClick={() =>
                   openEditor({ kind: "taskStop", target: tid, revision: rev, initial: selectedTask })
                 }
@@ -354,7 +460,7 @@ export const TaskWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm btn-danger"
-              disabled={!manualAvailable}
+              disabled={!canWrite}
               onClick={() =>
                 openEditor({
                   kind: "taskArchive",
@@ -415,13 +521,69 @@ export const TaskWorkspace: React.FC = () => {
                 </div>
               )}
 
-              {resultObj && (
-                <div className="card" style={{ borderColor: "var(--accent)" }}>
-                  <div className="card-title">Submitted result</div>
-                  <p style={{ margin: "0 0 8px" }}>{asString(resultObj.summary)}</p>
-                  {asString(resultObj.evidence) && (
-                    <div className="code-block">{asString(resultObj.evidence)}</div>
+              {submittedResult.present && (
+                <div
+                  className="card"
+                  data-testid="task-submitted-result"
+                  style={{ borderColor: "var(--accent)" }}
+                >
+                  <div className="card-title">
+                    <span>Submitted result</span>
+                    <span className="small muted">
+                      Spec v{asNumber(resultObj?.spec_generation) ?? asNumber(selectedTask.spec_generation) ?? 1} · Result v{asNumber(selectedTask.result_generation) ?? 0}
+                    </span>
+                  </div>
+                  {submittedResult.summary ? (
+                    <p
+                      data-testid="task-result-summary"
+                      style={{ margin: "0 0 10px", whiteSpace: "pre-wrap" }}
+                    >
+                      {submittedResult.summary}
+                    </p>
+                  ) : (
+                    <p
+                      className="small muted"
+                      data-testid="task-result-summary"
+                      style={{ margin: "0 0 10px" }}
+                    >
+                      No result summary provided.
+                    </p>
                   )}
+                  <div className="field-group">
+                    <span className="field-label">
+                      Evidence
+                      {submittedResult.evidence.length > 0
+                        ? ` (${submittedResult.evidence.length})`
+                        : ""}
+                    </span>
+                    {submittedResult.evidence.length > 0 ? (
+                      <ol
+                        data-testid="task-result-evidence"
+                        style={{
+                          margin: 0,
+                          paddingLeft: 20,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                        }}
+                      >
+                        {submittedResult.evidence.map((entry, idx) => (
+                          <li key={idx}>
+                            <div
+                              className="code-block"
+                              style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
+                            >
+                              {entry}
+                            </div>
+                          </li>
+                        ))}
+                      </ol>
+                    ) : (
+                      <span className="small muted" data-testid="task-result-evidence-empty">
+                        No evidence submitted.
+                      </span>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -432,7 +594,7 @@ export const TaskWorkspace: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={!manualAvailable}
+                      disabled={!canWrite}
                       onClick={() => {
                         const detailRes = getResource({ kind: "task", id: tid });
                         const detailSnapshot =
@@ -512,7 +674,7 @@ export const TaskWorkspace: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={!manualAvailable}
+                      disabled={!canWrite}
                       onClick={() => openEditor({ kind: "commentAdd", target: tid })}
                     >
                       <MessageSquare size={12} /> Add comment
@@ -520,7 +682,7 @@ export const TaskWorkspace: React.FC = () => {
                     <button
                       type="button"
                       className="btn btn-sm"
-                      disabled={!manualAvailable}
+                      disabled={!canWrite}
                       onClick={() => openEditor({ kind: "worklogAdd", target: tid })}
                     >
                       <Clock size={12} /> Add worklog
@@ -529,11 +691,15 @@ export const TaskWorkspace: React.FC = () => {
                 </div>
 
                 <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  {combinedActivity.slice(0, 30).map((item) => {
+                  {visibleActivity.map((item) => {
                     const id = asString(item.data.id) ?? String(item.ts);
                     if (item.kind === "run") {
                       return (
-                        <div key={id} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-elevated)" }}>
+                        <div
+                          key={id}
+                          data-run-id={id}
+                          style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)", background: "var(--bg-elevated)" }}
+                        >
                           <div className="row-between">
                             <div className="row">
                               <StateBadge text={`Run · ${asString(item.data.state) ?? "completed"}`} />
@@ -547,53 +713,144 @@ export const TaskWorkspace: React.FC = () => {
                     }
                     const authorId = asString(item.data.author_id) ?? "";
                     const isMine = authorId === snapshot.actor?.id;
+                    const reviewObj = asObject(item.data.review);
+                    const reviewDecision = asString(reviewObj?.decision);
+                    const reviewResultGen = asNumber(reviewObj?.result_generation);
+                    const replyTargetId =
+                      item.kind === "comment" ? getReplyableCommentId(item.data) : undefined;
+                    const canEditComment = isMine && item.kind === "comment";
+                    const parentContext = resolveDiscussionParent(
+                      item.data,
+                      loadedDiscussionById,
+                      visibleEntryIds,
+                    );
+                    const isHighlighted = highlightedEntryId === id;
                     return (
-                      <div key={id} style={{ padding: 10, borderRadius: 8, border: "1px solid var(--border)" }}>
+                      <div
+                        key={id}
+                        data-entry-id={id}
+                        data-entry-kind={item.kind}
+                        data-highlighted={isHighlighted ? "true" : undefined}
+                        ref={(el) => {
+                          if (el) entryRefs.current.set(id, el);
+                          else entryRefs.current.delete(id);
+                        }}
+                        style={{
+                          padding: 10,
+                          borderRadius: 8,
+                          border: isHighlighted
+                            ? "1px solid var(--accent)"
+                            : "1px solid var(--border)",
+                          boxShadow: isHighlighted ? "0 0 0 2px var(--accent-soft)" : undefined,
+                        }}
+                      >
                         <div className="row-between">
-                          <div className="row">
+                          <div className="row wrap">
                             <strong>{resolveEntityLabel(authorId)}</strong>
                             <StateBadge text={item.kind} />
+                            {reviewDecision && (
+                              <StateBadge
+                                text={
+                                  reviewResultGen
+                                    ? `${reviewDecision} · result v${reviewResultGen}`
+                                    : reviewDecision
+                                }
+                              />
+                            )}
                             <EntityTimestamp seconds={item.ts} />
                             {asNumber(item.data.edited_at) && <span className="small muted">(edited)</span>}
                           </div>
-                          <div className="row">
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-ghost"
-                              disabled={!manualAvailable}
-                              onClick={() =>
-                                openEditor({
-                                  kind: "commentAdd",
-                                  target: tid,
-                                  initial: { reply_to_id: id },
-                                  contextTitle: "Reply",
-                                })
-                              }
-                            >
-                              Reply
-                            </button>
-                            {isMine && item.kind === "comment" && (
+                          {(replyTargetId || canEditComment) && (
+                            <div className="row">
+                              {replyTargetId && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  disabled={!canWrite}
+                                  onClick={() =>
+                                    openEditor({
+                                      kind: "commentAdd",
+                                      target: tid,
+                                      draftKey: `commentReply:${tid}:${replyTargetId}`,
+                                      initial: { parent_id: replyTargetId, parent_kind: "comment" },
+                                      contextTitle: "Reply",
+                                    })
+                                  }
+                                >
+                                  Reply
+                                </button>
+                              )}
+                              {canEditComment && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  disabled={!canWrite}
+                                  onClick={() =>
+                                    openEditor({
+                                      kind: "commentEdit",
+                                      target: id,
+                                      revision: asNumber(item.data.revision) ?? 1,
+                                      initial: { body: asString(item.data.body) ?? "", task_id: tid },
+                                    })
+                                  }
+                                >
+                                  Edit
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        {parentContext && (
+                          <div
+                            className="small muted row wrap"
+                            data-parent-id={parentContext.parentId}
+                            style={{ marginTop: 4, gap: 6 }}
+                          >
+                            <span>In reply to</span>
+                            {parentContext.inTimeline || parentContext.reference ? (
                               <button
                                 type="button"
-                                className="btn btn-sm btn-ghost"
-                                disabled={!manualAvailable}
-                                onClick={() =>
-                                  openEditor({
-                                    kind: "commentEdit",
-                                    target: id,
-                                    revision: asNumber(item.data.revision) ?? 1,
-                                    initial: { body: asString(item.data.body) ?? "", task_id: tid },
-                                  })
+                                className="entity-link mono"
+                                title={
+                                  parentContext.inTimeline
+                                    ? `Jump to parent comment ${parentContext.parentId}`
+                                    : `Open parent comment ${parentContext.parentId}`
                                 }
+                                aria-label={
+                                  parentContext.inTimeline
+                                    ? `Jump to parent comment ${parentContext.parentId}`
+                                    : `Open parent comment ${parentContext.parentId}`
+                                }
+                                onClick={() => handleOpenParent(parentContext)}
                               >
-                                Edit
+                                {parentContext.shortId}
                               </button>
+                            ) : (
+                              <code className="inline-code" title={parentContext.parentId}>
+                                {parentContext.shortId}
+                              </code>
                             )}
-                          </div>
-                        </div>
-                        {asString(item.data.reply_to_id) && (
-                          <div className="small muted" style={{ marginTop: 4 }}>
-                            In reply to <code className="inline-code">{asString(item.data.reply_to_id)?.slice(0, 14)}</code>
+                            {parentContext.inLoadedPage ? (
+                              <>
+                                {parentContext.authorId && (
+                                  <span>· {resolveEntityLabel(parentContext.authorId)}</span>
+                                )}
+                                {parentContext.excerpt && (
+                                  <span
+                                    style={{
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                      maxWidth: "100%",
+                                    }}
+                                  >
+                                    &ldquo;{parentContext.excerpt}&rdquo;
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <span>(outside loaded page)</span>
+                            )}
                           </div>
                         )}
                         <div style={{ marginTop: 6 }}>
@@ -608,24 +865,46 @@ export const TaskWorkspace: React.FC = () => {
                 </div>
               </div>
 
-              <JSONInspector value={{ items: historyItems }} title={`Revision history (${historyItems.length})`} />
-              <JSONInspector value={selectedTask} title="Technical details" />
+              <JSONInspector value={{ items: safeHistoryItems }} title={`Revision history (${safeHistoryItems.length})`} />
+              <JSONInspector value={technicalDetails} title="Technical details" />
             </div>
 
             {/* Metadata Inspector */}
-            <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="card" data-testid="task-detail-metadata" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div className="card-title">Details</div>
               <div className="field-group">
                 <span className="field-label">Project</span>
-                <EntityLinkButton reference={{ kind: "project", id: asString(selectedTask.project_id) ?? "" }} />
+                {projectId ? (
+                  <EntityLinkButton reference={{ kind: "project", id: projectId }} />
+                ) : (
+                  <span className="small muted">Not set</span>
+                )}
               </div>
               <div className="field-group">
                 <span className="field-label">Assignee</span>
-                <EntityLinkButton reference={{ kind: "agent", id: asString(selectedTask.assignee_id) ?? "" }} />
+                {assigneeId ? (
+                  <EntityLinkButton reference={{ kind: "agent", id: assigneeId }} />
+                ) : (
+                  <span className="small muted">Unassigned</span>
+                )}
               </div>
               <div className="field-group">
-                <span className="field-label">Priority / Importance</span>
-                <span>P{asNumber(selectedTask.priority) ?? 3} · {asString(selectedTask.importance) ?? "normal"}</span>
+                <span className="field-label">Priority</span>
+                <span
+                  data-testid="task-detail-priority"
+                  className={metadata.priority.isEmpty ? "small muted" : undefined}
+                >
+                  {metadata.priority.label}
+                </span>
+              </div>
+              <div className="field-group">
+                <span className="field-label">Importance</span>
+                <span
+                  data-testid="task-detail-importance"
+                  className={metadata.importance.isEmpty ? "small muted" : undefined}
+                >
+                  {metadata.importance.label}
+                </span>
               </div>
               <div className="field-group">
                 <span className="field-label">Provider &amp; Model</span>
@@ -633,18 +912,39 @@ export const TaskWorkspace: React.FC = () => {
                   {asString(selectedTask.provider) || "Worker default"} / {asString(selectedTask.model) || "session default"}
                 </span>
               </div>
-              {asString(selectedTask.workspace) && (
-                <div className="field-group">
-                  <span className="field-label">Workspace</span>
-                  <span className="mono small">{asString(selectedTask.workspace)}</span>
-                </div>
-              )}
+              <div className="field-group">
+                <span className="field-label">Workspace</span>
+                {metadata.workspaceRef ? (
+                  <span
+                    className="mono small"
+                    data-testid="task-detail-workspace"
+                    style={{ overflowWrap: "anywhere" }}
+                  >
+                    {metadata.workspaceRef}
+                  </span>
+                ) : (
+                  <span className="small muted" data-testid="task-detail-workspace">
+                    Not bound
+                  </span>
+                )}
+              </div>
               <div className="field-group">
                 <span className="field-label">Generations</span>
                 <span className="small muted">
                   Spec v{asNumber(selectedTask.spec_generation) ?? 1} · Result v{asNumber(selectedTask.result_generation) ?? 0} · Rev {rev}
                 </span>
               </div>
+              {verificationObj && (
+                <div className="field-group">
+                  <span className="field-label">Verification</span>
+                  <span className="small">
+                    Accepted by {resolveEntityLabel(asString(verificationObj.actor_id) ?? "")}
+                  </span>
+                  <span className="small muted">
+                    Spec v{asNumber(verificationObj.spec_generation) ?? asNumber(selectedTask.spec_generation) ?? 1} · Result v{asNumber(verificationObj.result_generation) ?? asNumber(selectedTask.result_generation) ?? 0}
+                  </span>
+                </div>
+              )}
               <div className="field-group">
                 <span className="field-label">Created</span>
                 <EntityTimestamp seconds={asNumber(selectedTask.created_at)} />
@@ -683,7 +983,7 @@ export const TaskWorkspace: React.FC = () => {
           <button
             type="button"
             className="btn btn-sm"
-            disabled={!manualAvailable}
+            disabled={!canWrite}
             onClick={() => openEditor({ kind: "projectCreate" })}
           >
             New project...
@@ -720,7 +1020,7 @@ export const TaskWorkspace: React.FC = () => {
         <button
           type="button"
           className="btn btn-primary btn-sm"
-          disabled={!manualAvailable}
+          disabled={!canWrite}
           onClick={() => openEditor({ kind: "taskCreate" })}
         >
           <Plus size={14} /> New task
@@ -804,7 +1104,7 @@ export const TaskWorkspace: React.FC = () => {
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={!manualAvailable}
+                          disabled={!canWrite}
                           onClick={() =>
                             void executeMutation(
                               { kind: "mentionAcknowledge", target: mid },
@@ -855,6 +1155,7 @@ export const TaskWorkspace: React.FC = () => {
                     ) : (
                       items.map((t) => {
                         const tid = asString(t.id) ?? "";
+                        const cardPriority = formatTaskPriority(t.priority);
                         return (
                           <button
                             key={tid}
@@ -865,7 +1166,7 @@ export const TaskWorkspace: React.FC = () => {
                             <strong style={{ fontSize: 13 }}>{asString(t.title)}</strong>
                             <div className="row-between small muted">
                               <span>{resolveEntityLabel(asString(t.project_id) ?? "")}</span>
-                              <span>P{asNumber(t.priority) ?? 3}</span>
+                              <span>{cardPriority.isEmpty ? "P—" : cardPriority.label}</span>
                             </div>
                             <div className="row-between small muted">
                               <span>{resolveEntityLabel(asString(t.assignee_id) ?? "")}</span>

@@ -56,6 +56,39 @@ export interface CLIFailure {
   retryable: boolean;
 }
 
+export function formatErrorMessage(err: unknown, fallback = "Action failed."): string {
+  if (typeof err === "string") {
+    const trimmed = err.trim();
+    return trimmed && trimmed !== "[object Object]" ? trimmed : fallback;
+  }
+  if (err && typeof err === "object") {
+    const obj = err as Record<string, unknown>;
+    const directCandidates = [obj.message, obj.detail, obj.reason];
+    for (const candidate of directCandidates) {
+      if (typeof candidate === "string") {
+        const trimmed = candidate.trim();
+        if (trimmed && trimmed !== "[object Object]") {
+          return trimmed;
+        }
+      }
+    }
+    if (obj.error !== undefined && obj.error !== err) {
+      const nested = formatErrorMessage(obj.error, "");
+      if (nested) return nested;
+    }
+    if (err instanceof Error) {
+      const trimmed = err.message.trim();
+      if (trimmed && trimmed !== "[object Object]") {
+        return trimmed;
+      }
+    }
+    if (typeof obj.code === "string" && obj.code.trim()) {
+      return `Request failed (${obj.code.trim()}).`;
+    }
+  }
+  return fallback;
+}
+
 export function isOutcomeUnknown(failure: CLIFailure): boolean {
   return !["invalid", "not-found", "permission-denied", "conflict", "prerequisite"].includes(
     failure.code,
@@ -63,6 +96,7 @@ export function isOutcomeUnknown(failure: CLIFailure): boolean {
 }
 
 export interface CLIResponse {
+  historyCachedAt?: number;
   data: JSONValue;
   operation_id?: string | null;
   warnings: string[];
@@ -80,6 +114,38 @@ export interface IdentityBinding {
   generation: number;
 }
 
+export interface DiagnosticsSnapshotRecord {
+  agent_id: string;
+  saved_at: number;
+  binding: IdentityBinding;
+  snapshot: JSONValue;
+}
+
+export function isValidIdentityBinding(value: unknown): value is IdentityBinding {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const candidate = value as Partial<IdentityBinding>;
+  return (
+    typeof candidate.instance_id === "string" &&
+    candidate.instance_id.trim().length > 0 &&
+    typeof candidate.agent_id === "string" &&
+    candidate.agent_id.trim().length > 0 &&
+    typeof candidate.device_id === "string" &&
+    candidate.device_id.trim().length > 0 &&
+    typeof candidate.generation === "number" &&
+    Number.isInteger(candidate.generation) &&
+    candidate.generation > 0
+  );
+}
+
+export function identityBindingsEqual(a: IdentityBinding, b: IdentityBinding): boolean {
+  return (
+    a.instance_id === b.instance_id &&
+    a.agent_id === b.agent_id &&
+    a.device_id === b.device_id &&
+    a.generation === b.generation
+  );
+}
+
 export interface AgentSnapshot {
   raw: JSONObject;
   id: string;
@@ -92,6 +158,8 @@ export interface AgentSnapshot {
 
 export type ReadQueryKind =
   | "version"
+  | "foundationHistory"
+  | "serverHistory"
   | "help"
   | "status"
   | "identity"
@@ -163,13 +231,21 @@ export type ReadQueryKind =
   | "publicationVersion"
   | "sharing"
   | "sharingSessions"
-  | "sharingStatus";
+  | "sharingStatus"
+  | "repositories"
+  | "repository"
+  | "products"
+  | "product"
+  | "build"
+  | "releases"
+  | "release";
 
 export interface ReadQuery {
   kind: ReadQueryKind;
   id?: string;
   scope?: string;
   project?: string;
+  product?: string;
   assignee?: string;
   status?: string;
   cursor?: string;
@@ -183,6 +259,8 @@ export interface ReadQuery {
   publication_kind?: string;
   start?: string;
   end?: string;
+  view?: "releases" | "overview" | "impact";
+  search?: string;
 }
 
 export type MutationKind =
@@ -269,10 +347,13 @@ export interface ProposalRecord {
 }
 
 export interface ResourceState {
+  historyCachedAt?: number;
   loading: boolean;
   loadedAt?: number;
+  receivedSeq?: number;
   value?: JSONValue;
   failure?: string;
+  failureCode?: string;
   warnings: string[];
 }
 
@@ -290,6 +371,7 @@ export interface ChatProviderOption {
   path?: string;
   authenticated: boolean;
   ready: boolean;
+  chatSupported?: boolean;
   statusText: string;
   models: string[];
   error?: string;
@@ -325,7 +407,7 @@ export interface ChatActionRecord {
   step: number;
   category: string;
   summary: string;
-  state: "running" | "completed" | "failed" | "denied" | "awaiting_confirmation";
+  state: "running" | "completed" | "failed" | "denied" | "uncertain" | "awaiting_confirmation";
   operationId?: string;
   detail?: string;
   result?: string;
@@ -350,7 +432,7 @@ export interface ChatTurn {
   model: string;
   createdAt: number;
   completedAt?: number;
-  state: "running" | "completed" | "failed" | "cancelled";
+  state: "running" | "completed" | "uncertain" | "failed" | "cancelled";
   actions: ChatActionRecord[];
   reply: string;
   error?: string;

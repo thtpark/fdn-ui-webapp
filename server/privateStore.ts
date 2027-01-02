@@ -4,11 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import type {
   ChatConversation,
+  CLIResponse,
+  ReadQuery,
   ConnectionSettings,
+  DiagnosticsSnapshotRecord,
   IdentityBinding,
   JSONValue,
   ProposalRecord,
 } from "../shared/types.js";
+import { identityBindingsEqual, isValidIdentityBinding } from "../shared/types.js";
+import { historyArguments, historyPage } from "../shared/versionHistory.js";
 import type { SavedTaskFilter } from "../shared/navigation.js";
 import { isValidExecutablePath, pickBestInstalledCLI } from "./cliDiscovery.js";
 
@@ -24,6 +29,20 @@ function defaultDataRoot(preview: boolean): string {
     return path.join(os.homedir(), "Library", "Application Support", "FoundationUI");
   }
   return path.join(os.homedir(), ".foundation-ui");
+}
+
+export function defaultConnectionSettings(): ConnectionSettings {
+  const discovered = pickBestInstalledCLI();
+  if (discovered) {
+    return {
+      executable: discovered.executable,
+      configuration: discovered.configuration,
+    };
+  }
+  return {
+    executable: path.join(os.homedir(), ".foundation", "bin", "agent-cli"),
+    configuration: "",
+  };
 }
 
 function stableHash(value: unknown): string {
@@ -216,26 +235,80 @@ export class PrivateStore {
     }
   }
 
+  // Electron binds an ephemeral origin on each launch. Keep server pages in
+  // the private bridge store so offline browsing does not depend on the port.
+  private historyKey(binding: IdentityBinding, q: ReadQuery): string | undefined {
+    if (this.preview || !isValidIdentityBinding(binding) || q.kind !== "serverHistory" || q.search) return;
+    return stableHash({ scope: this.bindingScope(binding), args: historyArguments(q) });
+  }
+
+  public cachedHistory(binding: IdentityBinding, q: ReadQuery): CLIResponse | undefined {
+    try {
+      const key = this.historyKey(binding, q);
+      if (!key) return;
+      const record = this.readJson<{ key: string; at: number; page: JSONValue }>(
+        path.join(this.root, "history", key + ".json"),
+      );
+      if (record?.key !== key || !Number.isSafeInteger(record.at) || record.at < 1) return;
+      const page = historyPage(record.page, q);
+      return { data: page, historyCachedAt: record.at, warnings: ["Showing saved Foundation history."] };
+    } catch {
+      return;
+    }
+  }
+
+  public saveHistory(binding: IdentityBinding, q: ReadQuery, data: JSONValue, at: number): void {
+    try {
+      const key = this.historyKey(binding, q);
+      if (!key) return;
+      const dir = path.join(this.root, "history");
+      const file = path.join(dir, key + ".json");
+      const record = { key, at, page: historyPage(data, q) };
+      if (Buffer.byteLength(JSON.stringify(record, null, 2)) > 512 * 1024) return;
+      if ((this.readJson<{ at: number }>(file)?.at ?? 0) > at) return;
+      this.writeAtomicJson(file, record);
+      const pages = fs.readdirSync(dir)
+        .filter((name) => /^[a-f0-9]{32}\.json$/.test(name))
+        .map((name) => path.join(dir, name))
+        .map((file) => ({ file, time: fs.lstatSync(file).mtimeMs }))
+        .sort((a, b) => b.time - a.time);
+      for (const { file } of pages.slice(32)) fs.unlinkSync(file);
+    } catch {
+      // An inaccessible cache must not interfere with a live read.
+    }
+  }
+
   public saveDiagnosticsSnapshot(
     binding: IdentityBinding,
     agentId: string,
     snapshot: JSONValue,
   ): void {
-    const key = stableHash({ scope: this.bindingScope(binding), agentId });
-    this.writeAtomicJson(path.join(this.root, "diagnostics", `diag_${key}.json`), {
-      agent_id: agentId,
-      saved_at: Math.floor(Date.now() / 1000),
-      binding,
-      snapshot,
+    const normalizedAgentId = typeof agentId === "string" ? agentId.trim() : "";
+    if (!isValidIdentityBinding(binding) || !normalizedAgentId) {
+      return;
+    }
+    const normalizedBinding: IdentityBinding = {
+      instance_id: binding.instance_id,
+      agent_id: binding.agent_id,
+      device_id: binding.device_id,
+      generation: binding.generation,
+    };
+    const key = stableHash({
+      scope: this.bindingScope(normalizedBinding),
+      agentId: normalizedAgentId,
     });
+    this.writeAtomicJson(path.join(this.root, "diagnostics", `diag_${key}.json`), {
+      agent_id: normalizedAgentId,
+      saved_at: Math.floor(Date.now() / 1000),
+      binding: normalizedBinding,
+      snapshot,
+    } satisfies DiagnosticsSnapshotRecord);
   }
 
-  public listDiagnosticsSnapshots(): Array<{
-    agent_id: string;
-    saved_at: number;
-    binding: IdentityBinding;
-    snapshot: JSONValue;
-  }> {
+  public listDiagnosticsSnapshots(binding?: IdentityBinding): DiagnosticsSnapshotRecord[] {
+    if (!isValidIdentityBinding(binding)) {
+      return [];
+    }
     const dir = path.join(this.root, "diagnostics");
     let files: string[] = [];
     try {
@@ -243,22 +316,36 @@ export class PrivateStore {
     } catch {
       return [];
     }
-    const items: Array<{
-      agent_id: string;
-      saved_at: number;
-      binding: IdentityBinding;
-      snapshot: JSONValue;
-    }> = [];
+    const items: DiagnosticsSnapshotRecord[] = [];
     for (const f of files) {
-      const rec = this.readJson<{
-        agent_id: string;
-        saved_at: number;
-        binding: IdentityBinding;
-        snapshot: JSONValue;
-      }>(path.join(dir, f));
-      if (rec) items.push(rec);
+      const rec = this.readJson<Partial<DiagnosticsSnapshotRecord>>(path.join(dir, f));
+      if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+      if (
+        typeof rec.agent_id !== "string" ||
+        !rec.agent_id.trim() ||
+        typeof rec.saved_at !== "number" ||
+        !Number.isFinite(rec.saved_at) ||
+        !isValidIdentityBinding(rec.binding) ||
+        rec.snapshot === undefined
+      ) {
+        continue;
+      }
+      if (!identityBindingsEqual(rec.binding, binding)) {
+        continue;
+      }
+      items.push({
+        agent_id: rec.agent_id,
+        saved_at: rec.saved_at,
+        binding: {
+          instance_id: rec.binding.instance_id,
+          agent_id: rec.binding.agent_id,
+          device_id: rec.binding.device_id,
+          generation: rec.binding.generation,
+        },
+        snapshot: rec.snapshot,
+      });
     }
-    return items.sort((a, b) => b.saved_at - a.saved_at);
+    return items.sort((a, b) => b.saved_at - a.saved_at || a.agent_id.localeCompare(b.agent_id));
   }
 
   public listSavedFilters(actorId: string): SavedTaskFilter[] {

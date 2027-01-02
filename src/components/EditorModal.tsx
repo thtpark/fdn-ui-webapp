@@ -1,7 +1,17 @@
 import React, { useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
+import {
+  formatDiscussionParentId,
+  inspectCommentReplyTarget,
+  INVALID_REPLY_PARENT_ERROR,
+} from "@shared/discussion";
 import type { EditorRequest, JSONObject, Mutation, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "@shared/types";
+import {
+  buildTaskVerifyPayload,
+  type TaskVerifyDecision,
+  validateNoteChangeReason,
+} from "@shared/commands";
 import {
   buildRecurrenceChangeFromForm,
   COMMON_IANA_TIMEZONES,
@@ -18,6 +28,7 @@ import {
   type RecurrenceFormState,
   type RecurrenceMissedPolicy,
 } from "@shared/recurrence";
+import { getManualWriteEligibility } from "@shared/writePolicy";
 import { api } from "../api/client";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice } from "./Common";
@@ -39,6 +50,12 @@ function createOperationId(): string {
   return `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
 }
 
+function formatDraftSaveError(err: unknown): string {
+  if (err instanceof Error && err.message.trim()) {
+    return err.message.trim();
+  }
+  return "local draft storage is unavailable";
+}
 function editorTitle(req: EditorRequest): string {
   const titles: Record<EditorRequest["kind"], string> = {
     taskCreate: "New task",
@@ -48,7 +65,7 @@ function editorTitle(req: EditorRequest): string {
     taskWorkspace: "Override local workspace",
     taskStatus: "Change task status",
     taskApprove: "Approve task specification",
-    taskVerify: "Verify completed result",
+    taskVerify: "Review & Verify",
     taskStop: "Request task stop",
     taskWithdraw: "Withdraw task decisions",
     taskArchive: "Archive task",
@@ -89,9 +106,26 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     getResource,
     loadResource,
   } = useApp();
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const init = request.initial ?? {};
-  const draftKey = request.draftKey ?? `${request.kind}:${request.target ?? "new"}`;
+  const replyTarget =
+    request.kind === "commentAdd"
+      ? inspectCommentReplyTarget(init)
+      : { hasParent: false, valid: true as const };
+  const draftKey =
+    request.draftKey ??
+    (request.kind === "commentAdd" && replyTarget.hasParent && replyTarget.valid && replyTarget.parentId
+      ? `commentReply:${request.target ?? "new"}:${replyTarget.parentId}`
+      : `${request.kind}:${request.target ?? "new"}`);
 
   const [title, setTitle] = useState(asString(init.title) ?? asString(init.name) ?? "");
   const [body, setBody] = useState(
@@ -115,7 +149,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [mode, setMode] = useState(asString(init.mode) ?? "manual");
   const [pubKind, setPubKind] = useState(asString(init.kind) ?? "diary");
   const [scope, setScope] = useState(asString(init.scope) ?? "company");
+  const [verifyDecision, setVerifyDecision] = useState<TaskVerifyDecision>(
+    asString(init.decision) === "rework" ? "rework" : "accept",
+  );
   const [reason, setReason] = useState("");
+  const reviewedSpecGeneration = asNumber(init.spec_generation);
+  const reviewedResultGeneration = asNumber(init.result_generation);
+  const reviewedResultObj = asObject(init.result);
+  const reviewedProjectId = asString(init.project_id);
   const [acknowledged, setAcknowledged] = useState(false);
   const [archived, setArchived] = useState(asBool(init.archived) ?? false);
   const isRecurrenceEditor = request.kind === "taskRecurrence";
@@ -137,18 +178,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [confirmClearNote, setConfirmClearNote] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [restoredDraft, setRestoredDraft] = useState(false);
-  const submittingRef = useRef(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [draftSaveFailed, setDraftSaveFailed] = useState(false);
+  const [conflictBaseError, setConflictBaseError] = useState<string | null>(null);
+  const [draftSavedNotice, setDraftSavedNotice] = useState<string | null>(null);
+  const savingDraftRef = useRef(false);
   const userEditedRef = useRef(false);
-  const mountedRef = useRef(true);
   const snapshotRequestSeqRef = useRef(0);
   const pendingOpRef = useRef<{ operationId: string; fingerprint: string } | null>(null);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
 
   const loadOpenRecurrenceSnapshot = async () => {
     const seq = ++snapshotRequestSeqRef.current;
@@ -239,6 +276,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
       if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
       if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      if (d.verifyDecision === "accept" || d.verifyDecision === "rework") {
+        setVerifyDecision(d.verifyDecision);
+      }
       setRestoredDraft(true);
       setDirty(true);
     }).catch(() => {});
@@ -255,12 +295,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const modelOptionsState = getResource({ kind: "modelOptions", id: modelTargetId });
   useEffect(() => {
     if (
+      snapshot.connected &&
       ["taskCreate", "taskProvider", "agentPreferences", "localPreferences"].includes(request.kind) &&
       modelTargetId
     ) {
       void loadResource({ kind: "modelOptions", id: modelTargetId });
     }
-  }, [request.kind, modelTargetId]);
+  }, [request.kind, modelTargetId, snapshot.connected]);
 
   const authenticatedModels = (() => {
     const computers = asArray(asObject(modelOptionsState.value)?.computers) ?? [];
@@ -283,6 +324,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const markDirty = () => {
     userEditedRef.current = true;
     setDirty(true);
+    setDraftSavedNotice(null);
   };
 
   const updateRecurrenceField = <K extends keyof RecurrenceFormState>(
@@ -293,40 +335,77 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     markDirty();
   };
 
-  const saveDraftNow = async () => {
-    if (request.kind === "taskRecurrence") {
-      if (!recurrenceSnapshot) return;
-      const savedForm: JSONObject = {
-        cadence: recurrenceForm.cadence,
-        interval: recurrenceForm.interval,
-        timezone: recurrenceForm.timezone,
-        localTime: recurrenceForm.localTime,
-        hourlyMinute: recurrenceForm.hourlyMinute,
-        weekdaysText: recurrenceForm.weekdaysText,
-        monthDay: recurrenceForm.monthDay,
-        firstEligibleAt: recurrenceForm.firstEligibleAt,
-        untilAt: recurrenceForm.untilAt,
-        missedPolicy: recurrenceForm.missedPolicy,
-        maxCatchUp: recurrenceForm.maxCatchUp,
-        inheritReadiness: recurrenceForm.inheritReadiness,
-        requirePriorTerminal: recurrenceForm.requirePriorTerminal,
-        paused: recurrenceForm.paused,
-      };
-      if (recurrenceForm.effectiveFromAt !== undefined) {
-        savedForm.effectiveFromAt = recurrenceForm.effectiveFromAt;
+  const recurrenceControlsDisabled =
+    isRecurrenceEditor && (recurrenceSnapshotLoading || recurrenceSnapshot === null);
+  const recurrencePublishBlocked =
+    isRecurrenceEditor &&
+    (recurrenceControlsDisabled ||
+      expectedRevision === undefined ||
+      recurrenceConflict !== null);
+
+  const persistDraft = async (): Promise<{ ok: true } | { ok: false; detail: string }> => {
+    try {
+      if (request.kind === "taskRecurrence") {
+        if (!recurrenceSnapshot) {
+          return { ok: false, detail: "current task schedule snapshot is unavailable" };
+        }
+        const savedForm: JSONObject = {
+          cadence: recurrenceForm.cadence,
+          interval: recurrenceForm.interval,
+          timezone: recurrenceForm.timezone,
+          localTime: recurrenceForm.localTime,
+          hourlyMinute: recurrenceForm.hourlyMinute,
+          weekdaysText: recurrenceForm.weekdaysText,
+          monthDay: recurrenceForm.monthDay,
+          firstEligibleAt: recurrenceForm.firstEligibleAt,
+          untilAt: recurrenceForm.untilAt,
+          missedPolicy: recurrenceForm.missedPolicy,
+          maxCatchUp: recurrenceForm.maxCatchUp,
+          inheritReadiness: recurrenceForm.inheritReadiness,
+          requirePriorTerminal: recurrenceForm.requirePriorTerminal,
+          paused: recurrenceForm.paused,
+        };
+        if (recurrenceForm.effectiveFromAt !== undefined) {
+          savedForm.effectiveFromAt = recurrenceForm.effectiveFromAt;
+        }
+        const res = await api.saveDraft(draftKey, {
+          originalRevision: recurrenceSnapshot.revision,
+          originalTaskId: recurrenceSnapshot.taskId,
+          recurrenceForm: savedForm,
+          reason,
+        });
+        if (!res?.ok) {
+          return { ok: false, detail: "local draft storage did not confirm the save" };
+        }
+        return { ok: true };
       }
-      await api.saveDraft(draftKey, {
-        originalRevision: recurrenceSnapshot.revision,
-        originalTaskId: recurrenceSnapshot.taskId,
-        recurrenceForm: savedForm,
-        reason,
-      });
-      return;
+      const res = await api.saveDraft(
+        draftKey,
+        request.kind === "taskVerify"
+          ? { reason, verifyDecision }
+          : { title, body, criteria, reason },
+      );
+      if (!res?.ok) {
+        return { ok: false, detail: "local draft storage did not confirm the save" };
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, detail: formatDraftSaveError(err) };
     }
-    await api.saveDraft(draftKey, { title, body, criteria, reason });
   };
 
+  const buildDraftSaveFailureMessage = (detail: string, conflictBase: string | null): string => {
+    if (conflictBase) {
+      return `${conflictBase} Newer server content was preserved, but saving your local draft failed (${detail}). The editor stayed open so your edits are not lost — retry saving your draft before closing.`;
+    }
+    return `Could not save your local draft (${detail}). The editor stayed open so your edits are not lost — retry saving your draft before closing.`;
+  };
+
+  const buildConflictDraftSavedMessage = (conflictBase: string): string =>
+    `${conflictBase} Newer server content was preserved and your draft is saved. Close to review the latest note, then reopen to continue.`;
+
   const handleCancel = () => {
+    if (savingDraftRef.current || submittingRef.current || writing) return;
     if (dirty) {
       setConfirmDiscard(true);
     } else {
@@ -335,13 +414,62 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   };
 
   const handleDiscardAndClose = async () => {
+    if (savingDraftRef.current || submittingRef.current || writing) return;
     await api.deleteDraft(draftKey).catch(() => {});
     closeEditor();
   };
 
+  const handleRetrySaveDraft = async () => {
+    if (savingDraftRef.current || submittingRef.current || writing || recurrenceControlsDisabled) return;
+    savingDraftRef.current = true;
+    setSavingDraft(true);
+    setDraftSavedNotice(null);
+    try {
+      const draftRes = await persistDraft();
+      if (!mountedRef.current) return;
+      if (draftRes.ok) {
+        setDraftSaveFailed(false);
+        if (conflictBaseError) {
+          setError(buildConflictDraftSavedMessage(conflictBaseError));
+        } else {
+          setError(null);
+        }
+        setDraftSavedNotice("Private draft saved locally.");
+      } else {
+        setDraftSaveFailed(true);
+        setError(buildDraftSaveFailureMessage(draftRes.detail, conflictBaseError));
+      }
+    } finally {
+      savingDraftRef.current = false;
+      if (mountedRef.current) {
+        setSavingDraft(false);
+      }
+    }
+  };
+
   const handleKeepDraftAndClose = async () => {
-    await saveDraftNow().catch(() => {});
-    closeEditor();
+    if (savingDraftRef.current || submittingRef.current || writing || recurrenceControlsDisabled) return;
+    savingDraftRef.current = true;
+    setSavingDraft(true);
+    setDraftSavedNotice(null);
+    try {
+      const draftRes = await persistDraft();
+      if (!mountedRef.current) return;
+      if (draftRes.ok) {
+        setDraftSaveFailed(false);
+        setConfirmDiscard(false);
+        closeEditor();
+      } else {
+        setDraftSaveFailed(true);
+        setConfirmDiscard(false);
+        setError(buildDraftSaveFailureMessage(draftRes.detail, conflictBaseError));
+      }
+    } finally {
+      savingDraftRef.current = false;
+      if (mountedRef.current) {
+        setSavingDraft(false);
+      }
+    }
   };
 
   const needsAcknowledgement = [
@@ -353,14 +481,21 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     "usageReset",
   ].includes(request.kind);
 
-  const needsReason = ["taskRecurrence", "usageReset", "signInRequest", "taskStop", "taskArchive"].includes(
-    request.kind,
-  );
+  const needsReason = [
+    "taskRecurrence",
+    "noteEdit",
+    "usageReset",
+    "signInRequest",
+    "taskStop",
+    "taskArchive",
+    "taskVerify",
+  ].includes(request.kind);
 
-  const modeAllowed =
-    request.kind === "agentMode" || request.kind === "knowledgeEdit"
-      ? true
-      : snapshot.connected && snapshot.actor?.active === true && snapshot.actor?.mode === "manual";
+  const writeEligibility = getManualWriteEligibility(snapshot, {
+    actionLabel: "Publishing",
+    allowInAiMode: request.kind === "agentMode" || request.kind === "knowledgeEdit",
+    requireFounder: ["agentMode", "usageReset", "signInRequest"].includes(request.kind),
+  });
 
   const buildMutation = (): { mutation: Mutation; refresh: ReadQuery[] } => {
     const t = request.target ?? "";
@@ -438,16 +573,34 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           },
           refresh: [{ kind: "task", id: t }],
         };
-      case "taskVerify":
+      case "taskVerify": {
+        const payload = buildTaskVerifyPayload({
+          decision: verifyDecision,
+          specGeneration: reviewedSpecGeneration,
+          resultGeneration: reviewedResultGeneration,
+          reason,
+        });
+        const refresh: ReadQuery[] = [
+          { kind: "task", id: t },
+          { kind: "discussion", id: t, limit: 50 },
+          { kind: "taskHistory", id: t },
+          { kind: "tasks", limit: 200 },
+          { kind: "taskSummary" },
+        ];
+        if (reviewedProjectId) {
+          refresh.push({ kind: "tasks", project: reviewedProjectId, limit: 200 });
+          refresh.push({ kind: "taskSummary", project: reviewedProjectId });
+        }
         return {
           mutation: {
             kind: "taskChange",
             target: t,
             revision: request.revision,
-            body: { status: "done", verified: true, verification_note: reason || body },
+            body: { ...payload },
           },
-          refresh: [{ kind: "task", id: t }, { kind: "taskSummary" }],
+          refresh,
         };
+      }
       case "taskStop":
         return {
           mutation: {
@@ -514,8 +667,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         };
       case "commentAdd": {
         const fields: Record<string, string | string[]> = { body, attachment_ids: [] };
-        const parentId = asString(init.parent_id) ?? asString(init.reply_to_id);
-        if (parentId) fields.parent_id = parentId;
+        if (replyTarget.hasParent && replyTarget.valid && replyTarget.parentId) {
+          fields.parent_id = replyTarget.parentId;
+        }
         return {
           mutation: {
             kind: "commentAdd",
@@ -558,21 +712,30 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           },
           refresh: [{ kind: "projects" }, { kind: "project", id: t }],
         };
-      case "noteEdit":
+      case "noteEdit": {
+        const noteScope = asString(init.scope) ?? scope;
+        const noteTargetId = noteScope === "company" ? "" : (asString(init.target_id) ?? t);
+        const noteBody: JSONObject = {
+          scope: noteScope,
+          content: body,
+          reason: reason.trim(),
+        };
+        if (noteScope !== "company") {
+          noteBody.target_id = noteTargetId;
+        }
+        const refreshTarget = noteScope === "company" ? undefined : noteTargetId;
         return {
           mutation: {
             kind: "noteSet",
             revision: request.revision,
-            body: {
-              scope: asString(init.scope) ?? scope,
-              target_id: asString(init.target_id) ?? t,
-              content: body,
-            },
+            body: noteBody,
           },
           refresh: [
-            { kind: "note", scope: asString(init.scope) ?? scope, id: asString(init.target_id) ?? t },
+            { kind: "note", scope: noteScope, id: refreshTarget },
+            { kind: "noteHistory", scope: noteScope, id: refreshTarget },
           ],
         };
+      }
       case "knowledgeEdit":
         return {
           mutation: {
@@ -758,10 +921,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   };
 
   const handleSubmit = async (bypassEmptyNote = false) => {
-    if (submittingRef.current || writing) return;
+    if (!writeEligibility.eligible || writing || submittingRef.current || savingDraftRef.current) {
+      return;
+    }
     setError(null);
-    if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
-      setConfirmClearNote(true);
+    setDraftSavedNotice(null);
+    if (request.kind === "commentAdd" && !replyTarget.valid) {
+      setError(replyTarget.error ?? INVALID_REPLY_PARENT_ERROR);
       return;
     }
     if (request.kind === "taskRecurrence") {
@@ -819,6 +985,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           closeEditor();
           return;
         }
+        if (res.ignoredBusy) {
+          return;
+        }
         const errMsg = res.error ?? "Failed to publish recurring schedule.";
         const isConflict =
           res.code === "conflict" || (!res.code && /revision changed|conflict/i.test(errMsg));
@@ -866,13 +1035,14 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           });
           return;
         }
-        if (
+        const definiteFailure =
+          res.code !== undefined &&
           !isOutcomeUnknown({
-            code: res.code ?? "internal",
+            code: res.code,
             message: errMsg,
             retryable: res.retryable ?? false,
-          })
-        ) {
+          });
+        if (definiteFailure) {
           pendingOpRef.current = null;
         }
         setError(errMsg);
@@ -881,36 +1051,94 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       }
       return;
     }
-    if (needsReason && !reason.trim()) {
-      setError("A clear non-secret reason is required.");
+    if (needsReason) {
+      const reasonErr =
+        request.kind === "noteEdit"
+          ? validateNoteChangeReason(reason.trim())
+          : !reason.trim()
+            ? "A clear non-secret reason is required."
+            : null;
+      if (reasonErr) {
+        setConfirmClearNote(false);
+        setError(reasonErr);
+        return;
+      }
+    }
+    if (request.kind === "noteEdit" && !body.trim() && !bypassEmptyNote) {
+      setConfirmClearNote(true);
       return;
     }
     if (needsAcknowledgement && !acknowledged) {
       setError("Please confirm the acknowledgement checkbox before publishing.");
       return;
     }
+    let built: { mutation: Mutation; refresh: ReadQuery[] };
+    try {
+      built = buildMutation();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    const { mutation, refresh } = built;
+    const fingerprint = JSON.stringify(mutation);
+    const operationId =
+      pendingOpRef.current && pendingOpRef.current.fingerprint === fingerprint
+        ? pendingOpRef.current.operationId
+        : createOperationId();
+    pendingOpRef.current = { operationId, fingerprint };
+    setConflictBaseError(null);
+    setDraftSaveFailed(false);
     submittingRef.current = true;
     try {
-      const { mutation, refresh } = buildMutation();
-      const res = await executeMutation(mutation, { draftKey, refreshQueries: refresh });
+      const res = await executeMutation(mutation, { operationId, draftKey, refreshQueries: refresh });
       if (!mountedRef.current) return;
       if (res.ok) {
+        pendingOpRef.current = null;
         closeEditor();
-      } else {
-        setError(res.error ?? "Failed to publish change.");
+      } else if (!res.ignoredBusy) {
+        const definiteFailure =
+          res.code !== undefined &&
+          !isOutcomeUnknown({
+            code: res.code,
+            message: res.error ?? "",
+            retryable: res.retryable ?? false,
+          });
+        if (definiteFailure) {
+          pendingOpRef.current = null;
+        }
+        if (request.kind === "noteEdit" && res.code === "conflict") {
+          const conflictBase = res.error ?? "Notes revision changed.";
+          setConflictBaseError(conflictBase);
+          setDirty(true);
+          savingDraftRef.current = true;
+          setSavingDraft(true);
+          let draftRes: { ok: true } | { ok: false; detail: string };
+          try {
+            draftRes = await persistDraft();
+          } finally {
+            savingDraftRef.current = false;
+            if (mountedRef.current) {
+              setSavingDraft(false);
+            }
+          }
+          if (!mountedRef.current) return;
+          if (draftRes.ok) {
+            setDraftSaveFailed(false);
+            setError(buildConflictDraftSavedMessage(conflictBase));
+          } else {
+            setDraftSaveFailed(true);
+            setError(buildDraftSaveFailureMessage(draftRes.detail, conflictBase));
+          }
+        } else {
+          setError(res.error ?? "Failed to publish change.");
+        }
       }
     } finally {
       submittingRef.current = false;
     }
   };
 
-  const recurrenceControlsDisabled =
-    isRecurrenceEditor && (recurrenceSnapshotLoading || recurrenceSnapshot === null);
-  const recurrencePublishBlocked =
-    isRecurrenceEditor &&
-    (recurrenceControlsDisabled ||
-      expectedRevision === undefined ||
-      recurrenceConflict !== null);
+  const displayRevision = isRecurrenceEditor ? expectedRevision : request.revision;
 
   return (
     <div className="modal-backdrop" onClick={handleCancel}>
@@ -918,11 +1146,21 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         <div className="modal-header">
           <div>
             <strong>{editorTitle(request)}</strong>
-            {expectedRevision !== undefined && (
-              <div className="small muted">Expected revision: {expectedRevision}</div>
+            {request.kind === "commentAdd" && replyTarget.hasParent && replyTarget.valid && replyTarget.parentId && (
+              <div className="small muted" data-reply-parent-id={replyTarget.parentId}>
+                Replying to comment <code className="inline-code">{formatDiscussionParentId(replyTarget.parentId)}</code>
+              </div>
+            )}
+            {displayRevision !== undefined && (
+              <div className="small muted">Expected revision: {displayRevision}</div>
             )}
           </div>
-          <button type="button" className="btn btn-sm btn-ghost" onClick={handleCancel}>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            disabled={writing || savingDraft}
+            onClick={handleCancel}
+          >
             <X size={16} />
           </button>
         </div>
@@ -933,10 +1171,49 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
               Restored unpublished private draft for this identity.
             </div>
           )}
-          {!modeAllowed && (
-            <ErrorNotice message="Publishing requires connected Manual mode. Switch to Manual mode in Agent details first." />
+          {draftSavedNotice && (
+            <div className="small" style={{ color: "var(--accent)" }}>
+              {draftSavedNotice}
+            </div>
           )}
-          {error && <ErrorNotice message={error} />}
+          {request.kind === "noteEdit" &&
+            restoredDraft &&
+            asString(init.content) !== undefined &&
+            asString(init.content) !== body && (
+              <details className="card" style={{ padding: "8px 12px" }}>
+                <summary className="small" style={{ cursor: "pointer", fontWeight: 600 }}>
+                  Current server note (Rev {request.revision ?? 0})
+                </summary>
+                <pre className="small mono" style={{ whiteSpace: "pre-wrap", marginTop: 8 }}>
+                  {asString(init.content) || "(empty)"}
+                </pre>
+              </details>
+            )}
+          {!writeEligibility.eligible && writeEligibility.reason && (
+            <ErrorNotice message={writeEligibility.reason} />
+          )}
+          {request.kind === "commentAdd" && !replyTarget.valid && (
+            <ErrorNotice message={replyTarget.error ?? INVALID_REPLY_PARENT_ERROR} />
+          )}
+          {error &&
+            error !== writeEligibility.reason &&
+            !(
+              request.kind === "commentAdd" &&
+              !replyTarget.valid &&
+              error === (replyTarget.error ?? INVALID_REPLY_PARENT_ERROR)
+            ) && <ErrorNotice message={error} />}
+          {draftSaveFailed && (
+            <div className="row" style={{ gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={writing || savingDraft || recurrenceControlsDisabled}
+                onClick={() => void handleRetrySaveDraft()}
+              >
+                {savingDraft ? "Saving draft..." : "Retry saving draft"}
+              </button>
+            </div>
+          )}
 
           {["taskCreate", "taskEdit", "projectCreate", "projectEdit", "knowledgeEdit", "publicationCreate", "publicationEdit", "workspaceBind"].includes(request.kind) && (
             <div className="field-group">
@@ -1473,12 +1750,94 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </div>
           )}
 
-          {!["taskAssign", "taskProvider", "taskStatus", "agentMode", "agentPreferences", "localPreferences", "usageReset", "signInRequest", "workspaceBind", "taskRecurrence"].includes(request.kind) && (
+          {request.kind === "taskVerify" && (
+            <>
+              <div className="card" style={{ padding: 12, background: "var(--bg-elevated)" }}>
+                <div className="small muted">
+                  Reviewing <strong>Spec v{reviewedSpecGeneration ?? "—"}</strong> ·{" "}
+                  <strong>Result v{reviewedResultGeneration ?? "—"}</strong>
+                  {request.revision !== undefined ? ` · Rev ${request.revision}` : ""}
+                </div>
+                {asString(reviewedResultObj?.summary) && (
+                  <p className="small" style={{ margin: "6px 0 0" }}>
+                    {asString(reviewedResultObj?.summary)}
+                  </p>
+                )}
+              </div>
+
+              <fieldset className="field-group" style={{ border: "none", padding: 0, margin: 0 }}>
+                <legend className="field-label" style={{ marginBottom: 6 }}>
+                  Verification decision
+                </legend>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <label
+                    className="row small"
+                    style={{
+                      padding: 10,
+                      borderRadius: 8,
+                      border: `1px solid ${verifyDecision === "accept" ? "var(--accent)" : "var(--border)"}`,
+                      background: "var(--bg-elevated)",
+                      alignItems: "flex-start",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="radio"
+                      name="verifyDecision"
+                      value="accept"
+                      checked={verifyDecision === "accept"}
+                      onChange={() => {
+                        setVerifyDecision("accept");
+                        markDirty();
+                      }}
+                    />
+                    <span>
+                      <strong>Accept result</strong>
+                      <div className="small muted">
+                        Marks this task done for Spec v{reviewedSpecGeneration ?? "—"} and Result v{reviewedResultGeneration ?? "—"}.
+                      </div>
+                    </span>
+                  </label>
+                  <label
+                    className="row small"
+                    style={{
+                      padding: 10,
+                      borderRadius: 8,
+                      border: `1px solid ${verifyDecision === "rework" ? "var(--orange)" : "var(--border)"}`,
+                      background: "var(--bg-elevated)",
+                      alignItems: "flex-start",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="radio"
+                      name="verifyDecision"
+                      value="rework"
+                      checked={verifyDecision === "rework"}
+                      onChange={() => {
+                        setVerifyDecision("rework");
+                        markDirty();
+                      }}
+                    />
+                    <span>
+                      <strong>Request rework</strong>
+                      <div className="small muted">
+                        Posts your rework feedback in discussion and reopens the task to todo.
+                      </div>
+                    </span>
+                  </label>
+                </div>
+              </fieldset>
+            </>
+          )}
+
+          {!["taskAssign", "taskProvider", "taskStatus", "taskVerify", "agentMode", "agentPreferences", "localPreferences", "usageReset", "signInRequest", "workspaceBind", "taskRecurrence"].includes(request.kind) && (
             <div className="field-group">
-              <label className="field-label">
+              <label className="field-label" htmlFor="editor-content">
                 {request.kind === "agentStatus" ? "Status text" : "Markdown content"}
               </label>
               <textarea
+                id="editor-content"
                 className="textarea"
                 rows={6}
                 value={body}
@@ -1521,22 +1880,49 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </label>
           )}
 
-          {(needsReason || ["agentMode", "taskVerify", "publicationEdit"].includes(request.kind)) && (
+          {(needsReason || ["agentMode", "publicationEdit"].includes(request.kind)) && (
             <div className="field-group">
-              <label className="field-label" htmlFor="editor-reason">
-                Non-secret reason {needsReason ? "(required)" : "(optional)"}
+              <label
+                className="field-label"
+                htmlFor={request.kind === "taskVerify" ? "editor-reason-input" : "editor-reason"}
+              >
+                {request.kind === "taskVerify"
+                  ? verifyDecision === "rework"
+                    ? "Rework feedback (required)"
+                    : "Verification reason (required)"
+                  : `Non-secret reason ${needsReason ? "(required)" : "(optional)"}`}
               </label>
-              <input
-                id="editor-reason"
-                className="input"
-                disabled={recurrenceControlsDisabled}
-                value={reason}
-                onChange={(e) => {
-                  setReason(e.target.value);
-                  markDirty();
-                }}
-                placeholder="Explain why this change is being published..."
-              />
+              {request.kind === "taskVerify" ? (
+                <textarea
+                  id="editor-reason-input"
+                  className="textarea"
+                  rows={4}
+                  value={reason}
+                  required={needsReason}
+                  onChange={(e) => {
+                    setReason(e.target.value);
+                    markDirty();
+                  }}
+                  placeholder={
+                    verifyDecision === "rework"
+                      ? "Explain what needs rework before acceptance..."
+                      : "Explain why this completed result satisfies the acceptance criteria..."
+                  }
+                />
+              ) : (
+                <input
+                  id="editor-reason"
+                  className="input"
+                  disabled={recurrenceControlsDisabled}
+                  value={reason}
+                  required={needsReason}
+                  onChange={(e) => {
+                    setReason(e.target.value);
+                    markDirty();
+                  }}
+                  placeholder="Explain why this change is being published..."
+                />
+              )}
             </div>
           )}
 
@@ -1558,13 +1944,28 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
                 Discarding removes only unpublished draft text. Dispatched operation proposals are never deleted.
               </p>
               <div className="row">
-                <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleDiscardAndClose()}>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={writing || savingDraft}
+                  onClick={() => void handleDiscardAndClose()}
+                >
                   Discard
                 </button>
-                <button type="button" className="btn btn-sm" onClick={() => void handleKeepDraftAndClose()}>
-                  Keep draft &amp; close
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={writing || savingDraft || recurrenceControlsDisabled}
+                  onClick={() => void handleKeepDraftAndClose()}
+                >
+                  {savingDraft ? "Saving draft..." : "Keep draft & close"}
                 </button>
-                <button type="button" className="btn btn-sm btn-ghost" onClick={() => setConfirmDiscard(false)}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  disabled={writing || savingDraft}
+                  onClick={() => setConfirmDiscard(false)}
+                >
                   Keep editing
                 </button>
               </div>
@@ -1576,10 +1977,21 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
               <strong>Clear shared note content?</strong>
               <p className="small muted">Publishing empty content will clear the shared note.</p>
               <div className="row">
-                <button type="button" className="btn btn-danger btn-sm" onClick={() => void handleSubmit(true)}>
-                  Confirm clear
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={!writeEligibility.eligible || writing || savingDraft}
+                  aria-busy={writing || undefined}
+                  onClick={() => void handleSubmit(true)}
+                >
+                  {writing ? "Publishing..." : "Confirm clear"}
                 </button>
-                <button type="button" className="btn btn-sm" onClick={() => setConfirmClearNote(false)}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={writing || savingDraft}
+                  onClick={() => setConfirmClearNote(false)}
+                >
                   Cancel
                 </button>
               </div>
@@ -1588,21 +2000,28 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         </div>
 
         <div className="modal-footer">
-          <button type="button" className="btn" onClick={handleCancel}>
+          <button type="button" className="btn" disabled={writing || savingDraft} onClick={handleCancel}>
             Cancel
           </button>
           <button
             type="button"
             className="btn"
-            disabled={recurrenceControlsDisabled}
+            disabled={writing || savingDraft || recurrenceControlsDisabled}
             onClick={() => void handleKeepDraftAndClose()}
           >
-            Keep draft &amp; close
+            {savingDraft ? "Saving draft..." : "Keep draft & close"}
           </button>
           <button
             type="button"
             className="btn btn-primary"
-            disabled={!modeAllowed || writing || recurrencePublishBlocked}
+            disabled={
+              !writeEligibility.eligible ||
+              writing ||
+              savingDraft ||
+              !replyTarget.valid ||
+              recurrencePublishBlocked
+            }
+            aria-busy={writing || undefined}
             title={
               request.kind === "taskRecurrence" && recurrenceConflict !== null
                 ? "Reload latest schedule before publishing"
@@ -1612,7 +2031,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             }
             onClick={() => void handleSubmit(false)}
           >
-            {writing ? "Publishing..." : "Publish"}
+            {writing
+              ? "Publishing..."
+              : request.kind === "taskVerify"
+                ? verifyDecision === "rework"
+                  ? "Request rework"
+                  : "Accept result"
+                : "Publish"}
           </button>
         </div>
       </div>

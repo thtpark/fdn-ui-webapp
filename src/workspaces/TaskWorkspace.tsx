@@ -16,6 +16,7 @@ import {
 import type { JSONObject, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import {
+  getEditedCommentRevision,
   getReplyableCommentId,
   indexDiscussionEntriesById,
   resolveDiscussionParent,
@@ -219,14 +220,16 @@ export const TaskWorkspace: React.FC = () => {
     : [];
 
   const combinedActivity = useMemo(() => {
-    const items: Array<{ kind: "comment" | "worklog" | "run"; ts: number; data: JSONObject }> = [];
+    const items: Array<{ kind: "comment" | "worklog" | "run" | "other"; ts: number; data: JSONObject }> = [];
     for (const d of discussionItems) {
       const rawKind = asString(d.kind)?.trim();
       const rawId = asString(d.id)?.trim();
       const k =
         rawKind === "worklog" || (rawId !== undefined && rawId.startsWith("worklog_"))
           ? "worklog"
-          : "comment";
+          : rawKind === "comment"
+            ? "comment"
+            : "other";
       if (activityFilter === "all" || activityFilter === k) {
         items.push({ kind: k, ts: asNumber(d.created_at) ?? 0, data: d });
       }
@@ -689,12 +692,20 @@ export const TaskWorkspace: React.FC = () => {
                     }
                     const authorId = asString(item.data.author_id) ?? "";
                     const isMine = authorId === snapshot.actor?.id;
+                    const isCommentEntry =
+                      item.kind === "comment" && asString(item.data.kind)?.trim() === "comment";
+                    const editedRevision = isCommentEntry
+                      ? getEditedCommentRevision(item.data)
+                      : undefined;
+                    const entryBadgeLabel =
+                      item.kind === "other" ? (asString(item.data.kind) || "activity") : item.kind;
                     const reviewObj = asObject(item.data.review);
                     const reviewDecision = asString(reviewObj?.decision);
                     const reviewResultGen = asNumber(reviewObj?.result_generation);
-                    const replyTargetId =
-                      item.kind === "comment" ? getReplyableCommentId(item.data) : undefined;
-                    const canEditComment = isMine && item.kind === "comment";
+                    const replyTargetId = isCommentEntry
+                      ? getReplyableCommentId(item.data)
+                      : undefined;
+                    const canEditComment = isMine && isCommentEntry;
                     const parentContext = resolveDiscussionParent(
                       item.data,
                       loadedDiscussionById,
@@ -723,7 +734,7 @@ export const TaskWorkspace: React.FC = () => {
                         <div className="row-between">
                           <div className="row wrap">
                             <strong>{resolveEntityLabel(authorId)}</strong>
-                            <StateBadge text={item.kind} />
+                            <StateBadge text={entryBadgeLabel} />
                             {reviewDecision && (
                               <StateBadge
                                 text={
@@ -734,7 +745,16 @@ export const TaskWorkspace: React.FC = () => {
                               />
                             )}
                             <EntityTimestamp seconds={item.ts} />
-                            {asNumber(item.data.edited_at) && <span className="small muted">(edited)</span>}
+                            {editedRevision !== undefined && (
+                              <span
+                                className="small muted"
+                                data-edited-comment="true"
+                                data-comment-revision={editedRevision}
+                                title={`Edited · Rev ${editedRevision}`}
+                              >
+                                (edited) · Rev {editedRevision}
+                              </span>
+                            )}
                           </div>
                           {(replyTargetId || canEditComment) && (
                             <div className="row">

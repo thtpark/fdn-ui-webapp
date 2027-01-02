@@ -837,6 +837,8 @@ process.stdout.write(JSON.stringify({
     expect(created.status).toBe(200);
     expect(created.data.response.data.parent_id).toBe(parentId);
     expect(created.data.response.data.reply_to_id).toBeUndefined();
+    expect(created.data.response.data.revision).toBe(1);
+    expect(created.data.response.data.edited_at).toBeUndefined();
 
     // Ordinary comment remains parentless
     const topLevel = await post<{
@@ -852,6 +854,8 @@ process.stdout.write(JSON.stringify({
     });
     expect(topLevel.status).toBe(200);
     expect(topLevel.data.response.data.parent_id).toBeNull();
+    expect(topLevel.data.response.data.revision).toBe(1);
+    expect(topLevel.data.response.data.edited_at).toBeUndefined();
 
     // Worklogs and runs cannot be reply parents, and worklogs cannot submit a parent ID
     const worklogEntry = items.find((e) => e.kind === "worklog");
@@ -900,6 +904,93 @@ process.stdout.write(JSON.stringify({
     expect(worklogWithParent.status).toBe(400);
     expect(worklogWithParent.data.ok).toBe(false);
     expect(worklogWithParent.data.error.code).toBe("invalid");
+  });
+
+  it("tracks preview comment edits by server revision, rejects stale edits, and keeps worklogs unedited", async () => {
+    const disc = await post<{
+      ok: boolean;
+      response: { data: { items: Array<Record<string, unknown>> } };
+    }>("/api/query", { kind: "discussion", id: PREVIEW_IDS.taskOnboarding, limit: 100 });
+    expect(disc.status).toBe(200);
+    const items = disc.data.response.data.items;
+    expect(items.some((e) => Object.prototype.hasOwnProperty.call(e, "edited_at"))).toBe(false);
+    expect(items.filter((e) => e.kind === "worklog").every((e) => e.revision === 1)).toBe(true);
+    expect(items.some((e) => e.kind === "comment" && e.revision === 2)).toBe(true);
+    expect(items.some((e) => e.kind === "comment" && e.revision === 3)).toBe(true);
+
+    const created = await post<{
+      ok: boolean;
+      response: { data: Record<string, unknown> };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "commentAdd",
+        target: PREVIEW_IDS.taskOnboarding,
+        body: { body: "Preview rev 1 comment", attachment_ids: [] },
+      },
+      operationId: "ui_test_preview_edit_create_01",
+    });
+    expect(created.status).toBe(200);
+    const commentId = String(created.data.response.data.id);
+    expect(created.data.response.data.revision).toBe(1);
+    expect(created.data.response.data.edited_at).toBeUndefined();
+
+    const rev2 = await post<{
+      ok: boolean;
+      response: { data: Record<string, unknown> };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "commentEdit",
+        target: commentId,
+        revision: 1,
+        body: { body: "Preview rev 2 comment" },
+      },
+      operationId: "ui_test_preview_edit_rev2_01",
+    });
+    expect(rev2.status).toBe(200);
+    expect(rev2.data.response.data.revision).toBe(2);
+    expect(rev2.data.response.data.edited_at).toBeUndefined();
+
+    const stale = await post<{
+      ok: boolean;
+      error: { code: string; message: string };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "commentEdit",
+        target: commentId,
+        revision: 1,
+        body: { body: "Stale preview edit" },
+      },
+      operationId: "ui_test_preview_edit_stale_01",
+    });
+    expect(stale.status).toBe(400);
+    expect(stale.data.ok).toBe(false);
+    expect(stale.data.error.code).toBe("conflict");
+
+    const afterStale = await post<{
+      ok: boolean;
+      response: { data: Record<string, unknown> };
+    }>("/api/query", { kind: "entry", id: commentId });
+    expect(afterStale.status).toBe(200);
+    expect(afterStale.data.response.data.revision).toBe(2);
+    expect(afterStale.data.response.data.body).toBe("Preview rev 2 comment");
+
+    const worklog = items.find((e) => e.kind === "worklog");
+    expect(worklog).toBeDefined();
+    const editWorklog = await post<{
+      ok: boolean;
+      error: { code: string };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "commentEdit",
+        target: String(worklog!.id),
+        revision: 1,
+        body: { body: "Should not edit worklog" },
+      },
+      operationId: "ui_test_preview_edit_worklog_01",
+    });
+    expect(editWorklog.status).toBe(400);
+    expect(editWorklog.data.ok).toBe(false);
+    expect(editWorklog.data.error.code).toBe("invalid");
   });
 
   it("serves read-only hosted delivery queries with pagination and rejects unsupported plural builds with 400 invalid", async () => {

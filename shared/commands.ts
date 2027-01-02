@@ -1,6 +1,7 @@
 import type {
   CLIFailure,
   ConnectionSettings,
+  EditorKind,
   JSONObject,
   Mutation,
   ReadQuery,
@@ -113,6 +114,35 @@ export function validateTaskVerifyBody(body: JSONObject): TaskVerifyPayload {
     resultGeneration: typeof body.result_generation === "number" ? body.result_generation : undefined,
     reason,
   });
+}
+
+export type SignInRequestPayload =
+  | { provider: string; reason: string }
+  | { provider: string; reason: string; project_id: string };
+
+export function resolveEditorInitialProjectId(
+  kind: EditorKind,
+  initial: JSONObject | undefined,
+  projects: JSONObject[],
+): string {
+  if (kind === "signInRequest") {
+    return asString(initial?.project_id)?.trim() ?? "";
+  }
+  return asString(initial?.project_id) ?? asString(projects[0]?.id) ?? "";
+}
+
+export function buildSignInRequestPayload(input: {
+  provider: string;
+  reason: string;
+  projectId?: string;
+}): SignInRequestPayload {
+  const provider = input.provider.trim();
+  const reason = input.reason.trim();
+  const projectId = input.projectId?.trim() ?? "";
+  if (projectId) {
+    return { provider, reason, project_id: projectId };
+  }
+  return { provider, reason };
 }
 
 export const PAGED_QUERY_KINDS = new Set<ReadQueryKind>([

@@ -8,7 +8,9 @@ import {
 import type { EditorRequest, JSONObject, Mutation, ReadQuery } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from "@shared/types";
 import {
+  buildSignInRequestPayload,
   buildTaskVerifyPayload,
+  resolveEditorInitialProjectId,
   type TaskVerifyDecision,
   validateNoteChangeReason,
 } from "@shared/commands";
@@ -107,8 +109,8 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     asString(init.description) ?? asString(init.body) ?? asString(init.content) ?? asString(init.text) ?? "",
   );
   const [criteria, setCriteria] = useState(asString(init.acceptance_criteria) ?? "");
-  const [projectId, setProjectId] = useState(
-    asString(init.project_id) ?? asString(projects[0]?.id) ?? "",
+  const [projectId, setProjectId] = useState(() =>
+    resolveEditorInitialProjectId(request.kind, init, projects),
   );
   const [assigneeId, setAssigneeId] = useState(
     asString(init.assignee_id) ?? snapshot.actor?.id ?? "",
@@ -599,8 +601,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
           refresh: [{ kind: "usage", id: t }, { kind: "agents" }],
         };
       case "signInRequest": {
-        const fields: Record<string, string> = { provider, reason: reason.trim() };
-        if (projectId) fields.project_id = projectId;
+        const fields = buildSignInRequestPayload({
+          provider,
+          reason,
+          projectId,
+        });
         return {
           mutation: {
             kind: "signInRequest",

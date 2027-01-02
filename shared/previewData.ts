@@ -3064,8 +3064,7 @@ function encodeUtf8Base64(text: string): string {
       case "sessionRepair":
       case "runtimeReset":
       case "nativeRestart":
-      case "localModelInit":
-      case "signInRequest": {
+      case "localModelInit": {
         const opId = `op_preview_${this.seq++}`;
         const op: JSONObject = {
           id: opId,
@@ -3073,6 +3072,39 @@ function encodeUtf8Base64(text: string): string {
           kind: mutation.kind,
           state: "queued",
           reason: asString(body.reason) || "Founder requested operation",
+          created_at: now,
+          preview: true,
+        };
+        this.operations[opId] = op;
+        result = op;
+        break;
+      }
+      case "signInRequest": {
+        const provider = asString(body.provider)?.trim() ?? "";
+        const reason = asString(body.reason)?.trim() ?? "";
+        const projectId = asString(body.project_id) ?? "";
+        if (projectId !== "") {
+          const project = this.projects.find((p) => asString(p.id) === projectId);
+          if (!project) {
+            throw { code: "not-found", message: "Project not found.", retryable: false };
+          }
+          if (asBool(project.archived)) {
+            throw {
+              code: "permission-denied",
+              message: "authentication refresh project is archived",
+              retryable: false,
+            };
+          }
+        }
+        const opId = `op_preview_${this.seq++}`;
+        const op: JSONObject = {
+          id: opId,
+          agent_id: mutation.target ?? PREVIEW_IDS.atlas,
+          kind: mutation.kind,
+          state: "queued",
+          provider: provider || "copilot",
+          reason: reason || "Founder requested operation",
+          ...(projectId !== "" ? { project_id: projectId } : {}),
           created_at: now,
           preview: true,
         };

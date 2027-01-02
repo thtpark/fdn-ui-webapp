@@ -21,6 +21,7 @@ import type {
 } from "../shared/types.js";
 import { asArray, asObject, formatErrorMessage } from "../shared/types.js";
 import { classifyChatAction } from "../shared/chatCommandPolicy.js";
+import { DEFAULT_TASK_PRIORITY_RANK, TASK_PRIORITIES } from "../shared/taskDetail.js";
 import type { AgentCLIAdapter } from "./cliClient.js";
 
 const DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434";
@@ -1019,6 +1020,7 @@ export class FounderChatService {
           `Never invent or fabricate tasks, agents, projects, IDs, or counts. Run read actions with "done": false first, then summarize the exact observed results (including 0 items when lists are empty) with "done": true and "actions": [].`,
           `When action_results are returned, base your final reply strictly on those completed observations and replace any earlier unverified assumptions.`,
           `Supported action types: read, mutate, ui_navigate, ui_open_sheet, shell.`,
+          `P1 is highest and P4 lowest. Report task priorities using P labels. Read and write the numeric priority field as a scheduling rank (${TASK_PRIORITIES.map((p) => p.label + "=" + p.rank).join(", ")}). Use kind "edit" and a reason for task changes. For priority-only edits omit specification fields to preserve approval.`,
           `Never attempt sudo or credential extraction. Protected flows (agent add, assistance open, share open, provider login) must use ui_open_sheet.`,
         ].join("\n");
         const messages: OllamaChatMessage[] = [
@@ -1260,6 +1262,8 @@ export class FounderChatService {
     }
 
     if (/\b(create task|new task)\b/.test(lower)) {
+      const label = lower.match(/\bp[1-4]\b/)?.[0].toUpperCase();
+      const rank = TASK_PRIORITIES.find((p) => p.label === label)?.rank ?? DEFAULT_TASK_PRIORITY_RANK;
       return {
         actions: [
           {
@@ -1272,7 +1276,7 @@ export class FounderChatService {
                 project_id: "project_44444444444444444444444444444444",
                 assignee_id: "agent_22222222222222222222222222222222",
                 status: "todo",
-                priority: 2,
+                priority: rank,
                 description: "Created from Founder AI Chat.",
               },
             },

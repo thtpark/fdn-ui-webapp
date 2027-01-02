@@ -725,6 +725,129 @@ describe("Foundation React UI", () => {
     expect(screen.getByTestId("sidebar-library")).toBeInTheDocument();
   });
 
+  it.each([["P1", 4], ["P2", 3], ["P3", 2], ["P4", 1]] as const)(
+    "creates %s as a valid draft using scheduling rank %i",
+    async (label, rank) => {
+      const { mutateRequests } = setupMockApi({ snapshot: makeSnapshot() });
+      render(
+        <AppProvider>
+          <EditorModal request={{ id: "create", kind: "taskCreate", initial: { project_id: PREVIEW_IDS.project, title: "Check" } }} />
+        </AppProvider>,
+      );
+      const publish = await screen.findByRole("button", { name: "Publish" });
+      await waitFor(() => expect(publish).toBeEnabled());
+      const field = screen.getByLabelText("Priority");
+      expect(field).toHaveValue("P3");
+      expect(screen.getByLabelText("Provider")).toHaveValue("");
+      expect(within(field).getAllByRole("option")).toHaveLength(4);
+      fireEvent.change(field, { target: { value: label } });
+      fireEvent.click(publish);
+      await waitFor(() => expect(mutateRequests).toHaveLength(1));
+      const mutation = mutateRequests[0].mutation as JSONObject;
+      expect(mutation).toMatchObject({ kind: "taskCreate", body: { priority: rank } });
+      expect(mutation.body).not.toHaveProperty("assignee_id");
+      expect(mutation.body).not.toHaveProperty("status");
+      expect(mutation.body).not.toHaveProperty("provider");
+      expect(mutation.body).not.toHaveProperty("model");
+    },
+  );
+
+  it("retains an explicit provider and model when creating a P1 task", async () => {
+    const { mutateRequests } = setupMockApi({ snapshot: makeSnapshot() });
+    render(
+      <AppProvider>
+        <EditorModal request={{
+          id: "pinned", kind: "taskCreate",
+          initial: { project_id: PREVIEW_IDS.project, title: "Check", provider: "codex", model: "test-model" },
+        }} />
+      </AppProvider>,
+    );
+    const publish = await screen.findByRole("button", { name: "Publish" });
+    await waitFor(() => expect(publish).toBeEnabled());
+    expect(screen.getByLabelText("Provider")).toHaveValue("codex");
+    fireEvent.change(screen.getByLabelText("Priority"), { target: { value: "P1" } });
+    fireEvent.click(publish);
+    await waitFor(() => expect(mutateRequests).toHaveLength(1));
+    expect(mutateRequests[0].mutation).toMatchObject({
+      kind: "taskCreate", body: { priority: 4, provider: "codex", model: "test-model" },
+    });
+  });
+
+  it("keeps priority-only edits separate from approval-invalidating specification changes", async () => {
+    const { mutateRequests } = setupMockApi({ snapshot: makeSnapshot() });
+    render(
+      <AppProvider>
+        <EditorModal request={{
+          id: "edit", kind: "taskEdit", target: PREVIEW_IDS.taskOnboarding, revision: 8,
+          initial: { title: "Check", priority: "1", importance: 3, description: "Keep this" },
+        }} />
+      </AppProvider>,
+    );
+    const publish = await screen.findByRole("button", { name: "Publish" });
+    await waitFor(() => expect(publish).toBeEnabled());
+    const field = screen.getByLabelText("Priority");
+    expect(field).toHaveValue("P4");
+    fireEvent.change(field, { target: { value: "P1" } });
+    fireEvent.click(publish);
+    await waitFor(() => expect(mutateRequests).toHaveLength(1));
+    expect(mutateRequests[0].mutation).toEqual({
+      kind: "taskChange", target: PREVIEW_IDS.taskOnboarding, revision: 8,
+      body: { kind: "edit", reason: expect.any(String), priority: 4 },
+    });
+  });
+
+  it("assigns and queues a newly created draft without changing its priority", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const draft = backend.engine.mutate({
+      kind: "taskCreate", body: { project_id: PREVIEW_IDS.project, title: "Check", priority: 4 },
+    }, "ui_draft_priority").data as JSONObject;
+    const target = String(draft.id);
+    expect(draft).toMatchObject({ status: "draft", priority: 4 });
+    const show = (kind: "taskAssign" | "taskStatus", initial: JSONObject) => render(
+      <AppProvider>
+        <EditorModal request={{ id: kind, kind, target, initial, revision: Number(initial.revision) }} />
+      </AppProvider>,
+    );
+    const assignment = show("taskAssign", draft);
+    const assignee = screen.getByLabelText("Assignee");
+    await screen.findByRole("option", { name: /Atlas/ });
+    fireEvent.change(assignee, { target: { value: PREVIEW_IDS.atlas } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    const read = () => backend.engine.query({ kind: "task", id: target }).data as JSONObject;
+    await waitFor(() => expect(read()).toMatchObject({ assignee_id: PREVIEW_IDS.atlas, priority: 4 }));
+    assignment.unmount();
+    show("taskStatus", read());
+    const publish = screen.getByRole("button", { name: "Publish" });
+    await waitFor(() => expect(publish).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "todo" } });
+    fireEvent.click(publish);
+    await waitFor(() => expect(read()).toMatchObject({ status: "todo", priority: 4 }));
+  });
+
+  it("restores saved ranks without adding an implicit priority to old drafts", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const target = PREVIEW_IDS.taskOnboarding;
+    const key = "taskEdit:" + target;
+    const initial = { title: "Existing", priority: 4 };
+    const request = { id: "draft", target, kind: "taskEdit" as const, initial };
+    const show = () => render(<AppProvider><EditorModal request={request} /></AppProvider>);
+    backend.drafts.set(key, { title: "Old draft" });
+    const first = show();
+    await screen.findByDisplayValue("Old draft");
+    expect(screen.getByLabelText("Priority")).toHaveValue("P1");
+    fireEvent.change(screen.getByLabelText("Priority"), { target: { value: "P2" } });
+    fireEvent.click(screen.getByRole("button", { name: /Keep draft & close/i }));
+    await waitFor(() => expect(backend.drafts.get(key)).toMatchObject({ priority: 3 }));
+    first.unmount();
+    show();
+    await screen.findByDisplayValue("Old draft");
+    expect(screen.getByLabelText("Priority")).toHaveValue("P2");
+  });
+
   it("keeps EditorModal free of false Manual mode alerts on delayed success, deduplicates double-click, and restores controls", async () => {
     const manualSnapshot = makeSnapshot();
     const deferred = createDeferred<MockResponse>();
@@ -1380,6 +1503,7 @@ describe("Foundation React UI", () => {
       expect(publishBtn).toBeEnabled();
     });
 
+    fireEvent.change(screen.getByPlaceholderText("Enter title"), { target: { value: "Edited" } });
     fireEvent.click(publishBtn);
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
@@ -1463,6 +1587,7 @@ describe("Foundation React UI", () => {
       expect(publishBtn).toBeEnabled();
     });
 
+    fireEvent.change(screen.getByPlaceholderText("Enter title"), { target: { value: "Edited" } });
     fireEvent.click(publishBtn);
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
@@ -1670,6 +1795,7 @@ describe("Foundation React UI", () => {
 
     const publishA = await screen.findByRole("button", { name: /^Publish$/i });
     await waitFor(() => expect(publishA).toBeEnabled());
+    fireEvent.change(screen.getByPlaceholderText("Enter title"), { target: { value: "Edited" } });
     fireEvent.click(publishA);
     await waitFor(() =>
       expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled(),
@@ -1743,6 +1869,7 @@ describe("Foundation React UI", () => {
 
     const publishB = await screen.findByRole("button", { name: /^Publish$/i });
     await waitFor(() => expect(publishB).toBeEnabled());
+    fireEvent.change(screen.getByPlaceholderText("Enter title"), { target: { value: "Edited" } });
     fireEvent.click(publishB);
     await waitFor(() =>
       expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled(),

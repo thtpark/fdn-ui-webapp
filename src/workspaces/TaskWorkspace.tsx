@@ -21,7 +21,7 @@ import {
   resolveDiscussionParent,
   type DiscussionParentContext,
 } from "@shared/discussion";
-import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
+import { compareTaskPriority, filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
 import {
   extractSubmittedResult,
   extractTaskDetailMetadata,
@@ -111,7 +111,7 @@ export const TaskWorkspace: React.FC = () => {
   const allTasks = useMemo(
     () => {
       const cached = extractItems(getResource({ kind: "tasks", limit: 200 }).value);
-      return cached.length > 0 ? cached : rawTasks;
+      return [...(cached.length > 0 ? cached : rawTasks)].sort(compareTaskPriority);
     },
     [getResource, rawTasks],
   );
@@ -155,7 +155,7 @@ export const TaskWorkspace: React.FC = () => {
   // Auto-select first task when in Focus or List
   useEffect(() => {
     if (!selectedTaskId && (taskTab === "focus" || taskTab === "list")) {
-      const first = awaitingVerification[0] ?? assignedToMe[0] ?? visibleTasks[0];
+      const first = taskTab === "list" ? visibleTasks[0] : awaitingVerification[0] ?? assignedToMe[0] ?? visibleTasks[0];
       if (first) setSelectedTaskId(asString(first.id));
     }
   }, [taskTab, selectedTaskId, awaitingVerification, assignedToMe, visibleTasks, setSelectedTaskId]);

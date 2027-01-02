@@ -10,9 +10,13 @@ import {
   Stethoscope,
   Terminal,
 } from "lucide-react";
-import type { ChatProviderId } from "@shared/types";
 import { asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import type { WorkspaceSection } from "@shared/navigation";
+import {
+  buildProviderSetupLaunch,
+  type InstallableProviderId,
+  type ProviderSetupAction,
+} from "@shared/providerSetup";
 import { snapshotBindingKey, useApp } from "../state/AppContext";
 import { EntityTimestamp, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
@@ -37,6 +41,8 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
   } = useApp();
 
   const [selectedGuideId, setSelectedGuideId] = useState("");
+  const [installVersions, setInstallVersions] = useState<Partial<Record<InstallableProviderId, string>>>({});
+  const [installErrors, setInstallErrors] = useState<Partial<Record<InstallableProviderId, string>>>({});
   const bindingKey = snapshotBindingKey(snapshot);
 
   const guidesList = extractItems(getResource({ kind: "guides" }).value);
@@ -84,6 +90,10 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
       void loadResource({ kind: "guides" });
     }
   }, [section, snapshot.connected, bindingKey, loadResource, refreshProposals, refreshChatProviders]);
+
+  useEffect(() => {
+    setInstallErrors({});
+  }, [bindingKey]);
 
   useEffect(() => {
     if (section === "help" && resolvedGuideId) {
@@ -140,32 +150,33 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
   }
 
   if (section === "providers") {
-    const launchProviderTerminal = (
-      provider: ChatProviderId,
-      action: "install" | "login" | "init",
-      flowFlag?: string,
-    ) => {
-      const titleMap = {
-        install: `Install / Update ${provider} CLI`,
-        login: `Protected Sign-In · ${provider}`,
-        init: `Initialize Local Ollama Model`,
-      };
-      const cmd =
-        action === "init"
-          ? ["local-model", "init"]
-          : action === "install"
-            ? ["provider", "install", "--provider", provider]
-            : ["provider", "login", "--provider", provider, ...(flowFlag ? ["--flow", flowFlag] : [])];
+    const clearProviderError = (provider: InstallableProviderId) => {
+      setInstallErrors((prev) => {
+        if (!prev[provider]) return prev;
+        const next = { ...prev };
+        delete next[provider];
+        return next;
+      });
+    };
+
+    const launchProviderTerminal = (request: ProviderSetupAction) => {
+      const built = buildProviderSetupLaunch(request);
+      if (!built.ok) {
+        if (request.provider !== "local") {
+          setInstallErrors((prev) => ({ ...prev, [request.provider]: built.error }));
+        }
+        return;
+      }
+      if (request.provider !== "local") {
+        clearProviderError(request.provider);
+      }
       openProtectedTerminal({
-        title: titleMap[action],
-        subtitle: "Protected interactive PTY · Credentials never enter JSON or transcripts",
+        title: built.launch.title,
+        subtitle: built.launch.subtitle,
         mode: "pty",
-        command: cmd,
-        provider,
-        instructions: [
-          "Complete authentication directly in this terminal.",
-          "Once finished, close to automatically refresh authenticated model options.",
-        ],
+        command: built.launch.command,
+        provider: built.launch.provider,
+        instructions: built.launch.instructions,
       });
     };
 
@@ -196,76 +207,137 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
           </div>
 
           <div className="metrics-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}>
-            {chatProviders.map((p) => (
-              <div key={p.id} className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div className="row-between">
-                  <strong>{p.name}</strong>
-                  <StateBadge
-                    text={
-                      p.ready && p.chatSupported !== false
-                        ? "Ready"
-                        : p.authenticated && p.chatSupported === false
-                          ? "Chat unsupported"
-                          : "Not ready"
-                    }
-                  />
-                </div>
-                <div className="small muted">{p.statusText}</div>
-                {p.models.length > 0 && (
-                  <div className="row wrap">
-                    {p.models.map((m) => (
-                      <span key={m} className="badge badge-neutral mono">{m}</span>
-                    ))}
+            {chatProviders.map((p) => {
+              const providerId = p.id;
+              return (
+                <div
+                  key={providerId}
+                  data-testid={`provider-card-${providerId}`}
+                  className="card"
+                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                >
+                  <div className="row-between">
+                    <strong>{p.name}</strong>
+                    <StateBadge
+                      text={
+                        p.ready && p.chatSupported !== false
+                          ? "Ready"
+                          : p.authenticated && p.chatSupported === false
+                            ? "Chat unsupported"
+                            : "Not ready"
+                      }
+                    />
                   </div>
-                )}
-                <div className="row wrap" style={{ marginTop: "auto" }}>
-                  {p.id === "local" ? (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => launchProviderTerminal("local", "init")}
+                  <div className="small muted">{p.statusText}</div>
+                  {p.models.length > 0 && (
+                    <div className="row wrap">
+                      {p.models.map((m) => (
+                        <span key={m} className="badge badge-neutral mono">{m}</span>
+                      ))}
+                    </div>
+                  )}
+                  {providerId !== "local" && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        launchProviderTerminal({
+                          provider: providerId,
+                          action: "install",
+                          version: installVersions[providerId] ?? "",
+                        });
+                      }}
+                      style={{ display: "flex", flexDirection: "column", gap: 6 }}
                     >
-                      <Terminal size={12} /> Initialize / Reverify Qwen
-                    </button>
-                  ) : (
-                    <>
+                      <div className="row" style={{ gap: 6 }}>
+                        <input
+                          type="text"
+                          className="input"
+                          value={installVersions[providerId] ?? ""}
+                          onChange={(e) => {
+                            const value = e.target.value;
+                            setInstallVersions((prev) => ({ ...prev, [providerId]: value }));
+                            clearProviderError(providerId);
+                          }}
+                          placeholder="Exact version (e.g. 1.2.3)"
+                          aria-label={`Exact version for ${p.name}`}
+                          data-testid={`provider-version-input-${providerId}`}
+                        />
+                        <button
+                          type="submit"
+                          className="btn btn-sm"
+                          style={{ whiteSpace: "nowrap" }}
+                          data-testid={`provider-install-version-${providerId}`}
+                        >
+                          Install version
+                        </button>
+                      </div>
+                      {installErrors[providerId] && (
+                        <div
+                          role="alert"
+                          className="small"
+                          style={{ color: "var(--orange)" }}
+                          data-testid={`provider-version-error-${providerId}`}
+                        >
+                          {installErrors[providerId]}
+                        </div>
+                      )}
+                    </form>
+                  )}
+                  <div className="row wrap" style={{ marginTop: "auto" }}>
+                    {providerId === "local" ? (
                       <button
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => launchProviderTerminal(p.id, "install")}
+                        data-testid="provider-init-local"
+                        onClick={() => launchProviderTerminal({ provider: "local", action: "init" })}
                       >
-                        Install / Update
+                        <Terminal size={12} /> Initialize / Reverify Qwen
                       </button>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() => launchProviderTerminal(p.id, "login")}
-                      >
-                        <KeyRound size={12} /> Sign in
-                      </button>
-                      {p.id === "antigravity" && (
+                    ) : (
+                      <>
                         <button
                           type="button"
                           className="btn btn-sm"
-                          onClick={() => launchProviderTerminal("antigravity", "login", "oauth")}
+                          data-testid={`provider-update-${providerId}`}
+                          onClick={() => launchProviderTerminal({ provider: providerId, action: "update" })}
                         >
-                          Google OAuth
+                          Install / Update latest
                         </button>
-                      )}
-                    </>
-                  )}
-                  {p.ready && p.chatSupported !== false && (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      onClick={() => navigate("chat")}
-                    >
-                      Use in Chat
-                    </button>
-                  )}
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          data-testid={`provider-login-${providerId}`}
+                          onClick={() => launchProviderTerminal({ provider: providerId, action: "login" })}
+                        >
+                          <KeyRound size={12} /> Sign in
+                        </button>
+                        {providerId === "antigravity" && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            data-testid="provider-oauth-antigravity"
+                            onClick={() =>
+                              launchProviderTerminal({ provider: "antigravity", action: "login", oauth: true })
+                            }
+                          >
+                            Google OAuth
+                          </button>
+                        )}
+                      </>
+                    )}
+                    {p.ready && p.chatSupported !== false && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => navigate("chat")}
+                      >
+                        Use in Chat
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {prefsObj && (

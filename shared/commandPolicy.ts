@@ -1,5 +1,10 @@
 import type { AgentSnapshot, JSONObject, Mutation, MutationKind } from "./types.js";
 import { asObject } from "./types.js";
+import {
+  INSTALLABLE_PROVIDERS,
+  isValidProviderVersion,
+  VALID_PROVIDERS,
+} from "./providerSetup.js";
 
 export type ProtectedTerminalCommandKind =
   | "agentAdd"
@@ -47,8 +52,6 @@ export type TerminalPolicyCheckResult =
       reason: string;
     };
 
-const VALID_PROVIDERS = new Set(["codex", "copilot", "antigravity", "local"]);
-const INSTALLABLE_PROVIDERS = new Set(["codex", "copilot", "antigravity"]);
 const VALID_QUANTIZATIONS = new Set(["auto", "q4_K_M", "q8_0", "bf16"]);
 
 const FORBIDDEN_GLOBAL_OR_FILE_FLAGS = new Set([
@@ -652,7 +655,7 @@ function validateProtectedTerminalArguments(
       const parsed = parseStrictFlags(
         tail,
         {
-          valueFlags: new Set(["provider", "flow"]),
+          valueFlags: new Set(["provider"]),
           boolFlags: new Set(["oauth", "gemini-api-key", "clear-api-key"]),
         },
         "provider login",
@@ -662,16 +665,20 @@ function validateProtectedTerminalArguments(
       if (provider !== undefined && !VALID_PROVIDERS.has(provider)) {
         return { ok: false, reason: "provider login --provider must be codex, copilot, antigravity, or local." };
       }
-      const flow = parsed.values.get("flow");
-      if (flow !== undefined && flow.startsWith("-")) {
-        return { ok: false, reason: "provider login --flow must be a valid flow name." };
+      const useOAuth = parsed.bools.get("oauth") === true;
+      const useGeminiKey = parsed.bools.get("gemini-api-key") === true;
+      const clearApiKey = parsed.bools.get("clear-api-key") === true;
+      if ((useOAuth || useGeminiKey || clearApiKey) && provider !== undefined && provider !== "antigravity") {
+        return {
+          ok: false,
+          reason: "--gemini-api-key, --oauth, and --clear-api-key apply to --provider antigravity only.",
+        };
       }
       const canonical = ["provider", "login"];
       if (provider !== undefined) canonical.push("--provider", provider);
-      if (parsed.bools.get("oauth")) canonical.push("--oauth");
-      if (parsed.bools.get("gemini-api-key")) canonical.push("--gemini-api-key");
-      if (parsed.bools.get("clear-api-key")) canonical.push("--clear-api-key");
-      if (flow !== undefined) canonical.push("--flow", flow);
+      if (useOAuth) canonical.push("--oauth");
+      if (useGeminiKey) canonical.push("--gemini-api-key");
+      if (clearApiKey) canonical.push("--clear-api-key");
       return { ok: true, args: canonical };
     }
 
@@ -689,15 +696,21 @@ function validateProtectedTerminalArguments(
         return { ok: false, reason: "provider install --provider must be codex, copilot, or antigravity." };
       }
       const version = parsed.values.get("version");
-      if (
-        version !== undefined &&
-        (version.startsWith("-") || version.trim() !== version || /\s/.test(version))
-      ) {
-        return { ok: false, reason: "provider install --version must be a valid version string." };
+      if (!version) {
+        return {
+          ok: false,
+          reason: "provider install requires --version; use provider update for latest.",
+        };
+      }
+      if (!isValidProviderVersion(version)) {
+        return {
+          ok: false,
+          reason: "provider install --version must be an exact semantic version (for example, 1.2.3).",
+        };
       }
       const canonical = ["provider", "install"];
       if (provider !== undefined) canonical.push("--provider", provider);
-      if (version !== undefined) canonical.push("--version", version);
+      canonical.push("--version", version);
       return { ok: true, args: canonical };
     }
 

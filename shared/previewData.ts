@@ -2017,6 +2017,7 @@ function encodeUtf8Base64(text: string): string {
               name: "Mira's Ubuntu Desktop (Preview)",
               agent_id: PREVIEW_IDS.mira,
               generation: 1,
+              state: "active",
               active: true,
               last_seen: now - 5,
             },

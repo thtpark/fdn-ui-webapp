@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { ChatProviderId } from "@shared/types";
 import { asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import { parseFounderDevice } from "@shared/founderDevice";
 import type { WorkspaceSection } from "@shared/navigation";
 import { snapshotBindingKey, useApp } from "../state/AppContext";
 import { EntityTimestamp, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
@@ -475,29 +476,48 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
               <h1>Founder devices</h1>
               <p className="page-subtitle">Enrolled Founder devices with independent identity keys and generations.</p>
             </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void loadResource({ kind: "devices" })}
+            >
+              <RefreshCw size={13} /> Refresh
+            </button>
           </div>
           <div className="card">
             <ResourceContent state={devState}>
               {(val) => {
                 const items = extractItems(val);
+                if (items.length === 0) {
+                  return <div className="small muted">No enrolled Founder devices reported.</div>;
+                }
                 return (
                   <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                    {items.map((d) => {
-                      const did = asString(d.device_id) ?? asString(d.id) ?? asString(d.agent_id) ?? "";
-                      const dname = asString(d.device_name) ?? asString(d.name) ?? did;
-                      const isActive = asBool(d.active) ?? asString(d.state) === "active";
+                    {items.map((d, idx) => {
+                      const device = parseFounderDevice(d);
+                      const rowKey = device.id
+                        ? `${device.id}-${device.generation}`
+                        : `device-${idx}-${device.generation}`;
                       return (
-                      <div key={`${did}-${asNumber(d.generation) ?? 1}`} className="row-between" style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}>
-                        <div className="row">
-                          <Laptop size={16} />
-                          <div>
-                            <strong>{dname}</strong>
-                            <div className="small muted mono">{did} · Gen {asNumber(d.generation) ?? 1}</div>
+                        <div
+                          key={rowKey}
+                          data-testid={device.id ? `founder-device-row-${device.id}` : undefined}
+                          className="row-between"
+                          style={{ padding: "8px 0", borderBottom: "1px solid var(--border)" }}
+                        >
+                          <div className="row">
+                            <Laptop size={16} />
+                            <div>
+                              <strong>{device.name}</strong>
+                              <div className="small muted mono">
+                                {device.id ? `${device.id} · ` : ""}Gen {device.generation}
+                              </div>
+                            </div>
                           </div>
+                          <StateBadge text={device.status.label} tone={device.status.tone} />
                         </div>
-                        <StateBadge text={isActive ? "active" : "revoked"} />
-                      </div>
-                    );})}
+                      );
+                    })}
                   </div>
                 );
               }}

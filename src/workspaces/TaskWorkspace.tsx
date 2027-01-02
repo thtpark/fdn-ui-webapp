@@ -21,7 +21,7 @@ import {
   resolveDiscussionParent,
   type DiscussionParentContext,
 } from "@shared/discussion";
-import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
+import { compareTaskPriority, filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
 import {
   extractSubmittedResult,
   extractTaskDetailMetadata,
@@ -40,6 +40,8 @@ import {
 } from "../components/Common";
 import { EntityLinkButton } from "../components/EntityLink";
 import { MarkdownContent } from "../components/MarkdownContent";
+import { TaskCoordination } from "../components/TaskCoordination";
+import { isProjectLead, pendingSupport, taskBadge } from "@shared/taskCoordination";
 
 const BOARD_LANES: Array<{ id: string; label: string; statuses: string[] }> = [
   { id: "backlog", label: "Backlog", statuses: ["backlog", "backlogged", "draft"] },
@@ -111,7 +113,7 @@ export const TaskWorkspace: React.FC = () => {
   const allTasks = useMemo(
     () => {
       const cached = extractItems(getResource({ kind: "tasks", limit: 200 }).value);
-      return cached.length > 0 ? cached : rawTasks;
+      return [...(cached.length > 0 ? cached : rawTasks)].sort(compareTaskPriority);
     },
     [getResource, rawTasks],
   );
@@ -142,6 +144,15 @@ export const TaskWorkspace: React.FC = () => {
     () => allTasks.filter((t) => asString(t.status) === "completed"),
     [allTasks],
   );
+  const supportQueue = useMemo(() => {
+    const managed = new Set(projects.filter((p) => isProjectLead(snapshot.actor, p)).map((p) => p.id));
+    return allTasks
+      .filter((task) => managed.has(task.project_id))
+      .flatMap((task) => pendingSupport(task)
+        .filter((s) => s.task_id && (s.escalation || !s.assignee_id || ["draft", "backlogged", "paused"].includes(asString(s.status) ?? "")))
+        .map((request) => ({ parent: task, request })))
+      .sort((a, b) => compareTaskPriority(a.request, b.request));
+  }, [allTasks, projects, snapshot.actor]);
   const assignedToMe = useMemo(
     () =>
       allTasks.filter(
@@ -155,10 +166,10 @@ export const TaskWorkspace: React.FC = () => {
   // Auto-select first task when in Focus or List
   useEffect(() => {
     if (!selectedTaskId && (taskTab === "focus" || taskTab === "list")) {
-      const first = awaitingVerification[0] ?? assignedToMe[0] ?? visibleTasks[0];
+      const first = taskTab === "list" ? visibleTasks[0] : awaitingVerification[0] ?? supportQueue[0]?.parent ?? assignedToMe[0] ?? visibleTasks[0];
       if (first) setSelectedTaskId(asString(first.id));
     }
-  }, [taskTab, selectedTaskId, awaitingVerification, assignedToMe, visibleTasks, setSelectedTaskId]);
+  }, [taskTab, selectedTaskId, awaitingVerification, supportQueue, assignedToMe, visibleTasks, setSelectedTaskId]);
 
   const selectedTaskResource = selectedTaskId
     ? getResource({ kind: "task", id: selectedTaskId })
@@ -299,6 +310,7 @@ export const TaskWorkspace: React.FC = () => {
         </div>
         <div className="row wrap small muted">
           <StateBadge text={status === "completed" ? "Awaiting verification" : status} />
+          {taskBadge(task) && <span>{taskBadge(task)}</span>}
           <span>{resolveEntityLabel(asString(task.project_id) ?? "")}</span>
           <span>· {resolveEntityLabel(asString(task.assignee_id) ?? "")}</span>
           <span style={{ marginLeft: "auto" }}>{formatRelative(asNumber(task.updated_at))}</span>
@@ -342,6 +354,8 @@ export const TaskWorkspace: React.FC = () => {
     const technicalDetails = sanitizeTaskForTechnicalDetails(selectedTask);
     const safeHistoryItems = sanitizeTaskHistoryForDetails(historyItems);
     const pinnedPubs = (asArray(selectedTask.pinned_publications) as JSONObject[]) ?? [];
+    const canSchedule = !selectedTask.support_for || (isProjectLead(snapshot.actor, projects.find((p) => p.id === projectId)) &&
+      !selectedTask.active_run && !["completed", "done", "cancelled", "wont-do"].includes(status));
 
     return (
       <div key={tid} className="split-detail">
@@ -385,7 +399,7 @@ export const TaskWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm"
-              disabled={!canWrite}
+              disabled={!canWrite || !canSchedule}
               onClick={() =>
                 openEditor({
                   kind: "taskEdit",
@@ -417,7 +431,8 @@ export const TaskWorkspace: React.FC = () => {
             <button
               type="button"
               className="btn btn-sm"
-              disabled={!canWrite}
+              disabled={!canWrite || !canSchedule || selectedTask.completion_mode === "finish-it"}
+              title={selectedTask.completion_mode === "finish-it" ? "Use Change mode to manage ownership" : undefined}
               onClick={() =>
                 openEditor({
                   kind: "taskAssign",
@@ -494,6 +509,8 @@ export const TaskWorkspace: React.FC = () => {
                 <h2 style={{ margin: 0, fontSize: 22 }}>{asString(selectedTask.title)}</h2>
                 <div className="small muted mono" style={{ marginTop: 4 }}>{tid}</div>
               </div>
+
+              <TaskCoordination task={selectedTask} />
 
               <div className="card">
                 <div className="card-title">Description</div>
@@ -1048,6 +1065,27 @@ export const TaskWorkspace: React.FC = () => {
                 )}
               </div>
 
+              {supportQueue.length > 0 && (
+                <div>
+                  <div className="field-label" style={{ marginBottom: 6 }}>SUPPORT TO COORDINATE ({supportQueue.length})</div>
+                  {supportQueue.map(({ parent, request }) => (
+                    <button
+                      type="button"
+                      className={`list-row ${selectedTaskId === request.task_id ? "active" : ""}`}
+                      key={asString(request.task_id)}
+                      onClick={() => openEntityReference({ kind: "task", id: String(request.task_id) })}
+                    >
+                      <div className="row-between small">
+                        <strong>{asString(request.capability)}</strong>
+                        <span>{formatTaskPriority(request.priority).label}</span>
+                      </div>
+                      <div className="small">{asString(request.outcome)}</div>
+                      <span className="small muted">{asString(parent.title)}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
               <div>
                 <div className="row-between" style={{ marginBottom: 6 }}>
                   <span className="field-label">PENDING MENTIONS ({mentions.length})</span>
@@ -1140,6 +1178,7 @@ export const TaskWorkspace: React.FC = () => {
                             onClick={() => setSelectedTaskId(tid)}
                           >
                             <strong style={{ fontSize: 13 }}>{asString(t.title)}</strong>
+                            {taskBadge(t) && <div className="small muted">{taskBadge(t)}</div>}
                             <div className="row-between small muted">
                               <span>{resolveEntityLabel(asString(t.project_id) ?? "")}</span>
                               <span>{cardPriority.isEmpty ? "P—" : cardPriority.label}</span>

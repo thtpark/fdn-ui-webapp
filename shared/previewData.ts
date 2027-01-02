@@ -6,7 +6,7 @@ import type {
   ObservationEvent,
   ReadQuery,
 } from "./types.js";
-import { asArray, asBool, asNumber, asObject, asString, entityIdOf } from "./types.js";
+import { asArray, asBool, asNumber, asObject, asString, entityIdOf, extractItems } from "./types.js";
 import { historyArguments, historyPrefix, historyVersion, type HistoryEntry } from "./versionHistory.js";
 import {
   MAX_NOTE_CONTENT_BYTES,
@@ -17,6 +17,8 @@ import {
 } from "./commands.js";
 import { parseNoteReference } from "./entityReference.js";
 import { isValidCommentReplyParentId } from "./discussion.js";
+import { canSupportTask, checkedRoutes, completionMode, pendingSupport, supportInput, supportRoutes } from "./taskCoordination.js";
+import { DEFAULT_TASK_PRIORITY_RANK } from "./taskDetail.js";
 
 export const PREVIEW_IDS = {
   mira: "agent_11111111111111111111111111111111",
@@ -59,6 +61,74 @@ export const PREVIEW_IDS = {
 
 function makeHexId(prefix: string, seed: number): string {
   return `${prefix}_${seed.toString(16).padStart(32, "0")}`;
+}
+
+const TERMINAL_STATUSES = new Set(["done", "cancelled", "wont-do"]);
+
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  const bytes = new TextEncoder().encode(text);
+  if (bytes.length <= maxBytes) return text;
+  let end = maxBytes;
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return `${new TextDecoder("utf-8").decode(bytes.subarray(0, end))}…`;
+}
+
+function formatAcceptedSupportEvidence(child: JSONObject): string | undefined {
+  if (asString(child.status) !== "done") return undefined;
+  const resultObj = asObject(child.result);
+  if (!resultObj) return undefined;
+  const summary = asString(resultObj.summary) ?? "";
+  const rawEvidence = resultObj.evidence;
+  const items: string[] = [];
+  if (Array.isArray(rawEvidence)) {
+    for (const entry of rawEvidence) {
+      const text = asString(entry);
+      if (text !== undefined) items.push(text);
+    }
+  } else {
+    const text = asString(rawEvidence);
+    if (text !== undefined && text.length > 0) items.push(text);
+  }
+  let combined = summary;
+  if (items.length > 0) {
+    combined = combined ? `${combined}\n${items.join("\n")}` : items.join("\n");
+  }
+  return combined ? truncateUtf8Bytes(combined, 1024) : undefined;
+}
+
+function buildSupportSummary(prior: JSONObject, child: JSONObject): JSONObject {
+  const link = asObject(child.support_for);
+  const status = asString(child.status) ?? asString(prior.status) ?? "draft";
+  const evidence = formatAcceptedSupportEvidence(child);
+  let escalation = asString(link?.escalation) ?? "";
+  if (status === "done") {
+    escalation = "";
+  } else if (TERMINAL_STATUSES.has(status)) {
+    escalation = "Support ended without acceptance. The delegate must replace or dismiss this request.";
+  } else if (asBool(child.unsafe_retry) === true || Boolean(child.waiting) || status === "paused") {
+    escalation = "The supporter needs a decision before continuing.";
+  } else if ((asNumber(child.rework_count) ?? 0) >= 2 || (asNumber(child.failures) ?? 0) >= 2) {
+    escalation = "Repeated attempts need delegate review.";
+  }
+  const next: JSONObject = {
+    ...prior,
+    task_id: asString(child.id) ?? prior.task_id,
+    capability: asString(link?.capability) ?? prior.capability,
+    outcome: asString(child.title) ?? prior.outcome,
+    status,
+    priority: child.priority ?? prior.priority,
+    assignee_id: asString(child.assignee_id) ?? "",
+    escalation,
+    priority_override: asBool(link?.priority_override) ?? false,
+  };
+  if (evidence !== undefined) {
+    next.evidence = evidence;
+  } else {
+    delete next.evidence;
+  }
+  return next;
 }
 
 export class PreviewCLIEngine {
@@ -2238,6 +2308,84 @@ function encodeUtf8Base64(text: string): string {
     }
   }
 
+  private syncSupportParent(child: JSONObject, now: number): void {
+    const link = asObject(child.support_for);
+    if (!link || asBool(link.dismissed) === true) return;
+    const parentId = asString(link.task_id);
+    const childId = asString(child.id);
+    if (!parentId || !childId) return;
+    const parentIdx = this.tasks.findIndex((t) => t.id === parentId);
+    if (parentIdx === -1) return;
+    const parent = this.tasks[parentIdx];
+    const requests = extractItems(parent.support_requests);
+    const reqIdx = requests.findIndex((r) => r.task_id === childId);
+    if (reqIdx === -1) return;
+
+    const priorSummary = requests[reqIdx];
+    const nextSummary = buildSupportSummary(priorSummary, child);
+    const currentDeps = (asArray(parent.pending_dependencies) ?? [])
+      .map((id) => asString(id) ?? "")
+      .filter(Boolean);
+    const childDone = asString(child.status) === "done";
+    const nextDeps = childDone
+      ? currentDeps.filter((id) => id !== childId)
+      : currentDeps.includes(childId)
+        ? currentDeps
+        : [...currentDeps, childId];
+
+    const summaryChanged = JSON.stringify(priorSummary) !== JSON.stringify(nextSummary);
+    const depsChanged =
+      currentDeps.length !== nextDeps.length || currentDeps.some((id, i) => id !== nextDeps[i]);
+    if (!summaryChanged && !depsChanged) return;
+
+    const nextRequests = requests.map((r, i) => (i === reqIdx ? nextSummary : r));
+    this.tasks[parentIdx] = {
+      ...parent,
+      support_requests: nextRequests,
+      pending_dependencies: nextDeps,
+      revision: (asNumber(parent.revision) ?? 1) + 1,
+      updated_at: now,
+    };
+  }
+
+  private refreshDependents(previousStatus: string, source: JSONObject, now: number): void {
+    const sourceId = asString(source.id);
+    const sourceProjectId = asString(source.project_id);
+    const sourceStatus = asString(source.status) ?? "";
+    if (!sourceId || !sourceProjectId || (previousStatus === "done") === (sourceStatus === "done")) {
+      return;
+    }
+    const supportParentId = asString(asObject(source.support_for)?.task_id);
+    const sourceDone = sourceStatus === "done";
+    for (let i = 0; i < this.tasks.length; i += 1) {
+      const waiter = this.tasks[i];
+      if (waiter.id === sourceId || waiter.id === supportParentId) continue;
+      if (waiter.project_id !== sourceProjectId || waiter.active_run || asBool(waiter.archived) === true) continue;
+      const waiterStatus = asString(waiter.status) ?? "";
+      if (TERMINAL_STATUSES.has(waiterStatus) || waiterStatus === "completed") continue;
+      const currentDeps = (asArray(waiter.pending_dependencies) ?? [])
+        .map((id) => asString(id) ?? "")
+        .filter(Boolean);
+      const dependsOn = (asArray(asObject(waiter.coordination)?.depends_on) ?? [])
+        .map((id) => asString(id) ?? "")
+        .filter(Boolean);
+      let nextDeps = currentDeps;
+      if (sourceDone) {
+        if (!currentDeps.includes(sourceId)) continue;
+        nextDeps = currentDeps.filter((id) => id !== sourceId);
+      } else {
+        if (!dependsOn.includes(sourceId) || currentDeps.includes(sourceId)) continue;
+        nextDeps = [...currentDeps, sourceId];
+      }
+      this.tasks[i] = {
+        ...waiter,
+        pending_dependencies: nextDeps,
+        revision: (asNumber(waiter.revision) ?? 1) + 1,
+        updated_at: now,
+      };
+    }
+  }
+
   public mutate(mutation: Mutation, operationId: string): CLIResponse {
     const mutationKey = JSON.stringify(mutation);
     const existing = this.receipts.get(operationId);
@@ -2264,13 +2412,31 @@ function encodeUtf8Base64(text: string): string {
     switch (mutation.kind) {
       case "taskCreate": {
         const id = makeHexId("task", 10000 + this.seq++);
+        const adhoc = body.project_id === PREVIEW_IDS.adhocProject;
+        const mode = completionMode(body.completion_mode);
+        const owner = asString(asObject(body.coordination)?.owner_id);
+        if (!mode || (mode.value === "finish-it" && (!owner || !this.agents.some((a) => a.id === owner && a.active)))) {
+          throw { code: "invalid", message: "Choose a supported mode and active owner.", retryable: false };
+        }
+        const projectId = asString(body.project_id) || PREVIEW_IDS.project;
+        const dependsOn = (asArray(asObject(body.coordination)?.depends_on) ?? [])
+          .map((dep) => asString(dep) ?? "")
+          .filter(Boolean);
+        const pendingDependencies = dependsOn.filter((depId) => {
+          const depTask = this.tasks.find((t) => t.id === depId && t.project_id === projectId);
+          return !depTask || asString(depTask.status) !== "done";
+        });
         const task: JSONObject = {
           id,
           title: asString(body.title) || "Untitled task",
-          project_id: asString(body.project_id) || PREVIEW_IDS.project,
-          assignee_id: asString(body.assignee_id) || PREVIEW_IDS.mira,
-          status: asString(body.status) || "todo",
-          priority: asNumber(body.priority) ?? 2,
+          project_id: projectId,
+          assignee_id: mode.value === "finish-it" ? owner! : asString(body.assignee_id) || (adhoc ? PREVIEW_IDS.mira : ""),
+          ...(mode.value !== "collaborative" && { completion_mode: mode.value }),
+          ...(body.coordination && { coordination: body.coordination }),
+          ...(pendingDependencies.length > 0 && { pending_dependencies: pendingDependencies }),
+          ...(body.policy && { policy: body.policy }),
+          status: asString(body.status) || (adhoc ? "todo" : "draft"),
+          priority: asNumber(body.priority) ?? DEFAULT_TASK_PRIORITY_RANK,
           importance: asNumber(body.importance) ?? 2,
           provider: asString(body.provider) || "",
           model: asString(body.model) || "",
@@ -2351,6 +2517,7 @@ function encodeUtf8Base64(text: string): string {
             };
           }
           const projectEpoch = asNumber(project?.epoch) ?? 1;
+          const previousStatus = asString(current.status) ?? "";
           if (payload.decision === "accept") {
             const updated: JSONObject = {
               ...current,
@@ -2368,6 +2535,8 @@ function encodeUtf8Base64(text: string): string {
               updated_at: now,
             };
             this.tasks[idx] = updated;
+            this.syncSupportParent(updated, now);
+            this.refreshDependents(previousStatus, updated, now);
             result = updated;
             break;
           }
@@ -2393,34 +2562,183 @@ function encodeUtf8Base64(text: string): string {
           };
           this.entries.push(reworkEntry);
           const nextSpecGen = currentSpecGen + 1;
+          const independentReadiness = asBool(policy?.independent_readiness) === true;
+          const canGrantReadiness =
+            Boolean(assigneeId) &&
+            Boolean(asString(current.description)?.trim()) &&
+            Boolean(asString(current.acceptance_criteria)?.trim()) &&
+            (!independentReadiness || actorId !== assigneeId);
           const updated: JSONObject = {
             ...current,
             status: "todo",
             spec_generation: nextSpecGen,
+            rework_count: (asNumber(current.rework_count) ?? 0) + 1,
             discussion_generation: (asNumber(current.discussion_generation) ?? 0) + 1,
             waiting: null,
             verification: null,
-            readiness: {
-              actor_id: actorId,
-              spec_generation: nextSpecGen,
-              project_epoch: projectEpoch,
-              at: now,
-              operation_id: operationId,
-            },
+            readiness: canGrantReadiness
+              ? {
+                  actor_id: actorId,
+                  spec_generation: nextSpecGen,
+                  project_epoch: projectEpoch,
+                  at: now,
+                  operation_id: operationId,
+                }
+              : null,
             revision: currentRev + 1,
             updated_at: now,
           };
           this.tasks[idx] = updated;
+          this.syncSupportParent(updated, now);
+          this.refreshDependents(previousStatus, updated, now);
           result = updated;
           break;
         }
+        if (mutation.revision !== undefined && mutation.revision !== currentRev) {
+          throw { code: "conflict", message: "Revision changed. Refresh before publishing.", retryable: false };
+        }
+        const requests = extractItems(current.support_requests);
+        const project = this.projects.find((p) => p.id === current.project_id);
+        const link = asObject(current.support_for);
+        const parent = link && this.tasks.find((t) => t.id === link.task_id);
+        let changes = { ...body };
+        if (body.kind === "approve") {
+          const actor = this.agents[0];
+          const actorId = asString(actor?.id) ?? PREVIEW_IDS.mira;
+          const delegates = (asArray(project?.delegates) ?? []).map((d) => asString(d) ?? "");
+          const policy = asObject(current.policy);
+          const requiredActors = (asArray(policy?.required_actors) ?? []).map((a) => asString(a) ?? "");
+          const independentReadiness = asBool(policy?.independent_readiness) === true;
+          const assigneeId = asString(current.assignee_id) ?? "";
+          const isAuthorized =
+            asBool(actor?.active) !== false &&
+            asBool(actor?.banned) !== true &&
+            asBool(project?.archived) !== true &&
+            (asBool(actor?.founder) === true || delegates.includes(actorId)) &&
+            (requiredActors.length === 0 || requiredActors.includes(actorId)) &&
+            (!independentReadiness || actorId !== assigneeId);
+          if (!isAuthorized) {
+            throw {
+              code: "permission-denied",
+              message: "actor does not satisfy current readiness authority/policy",
+              retryable: false,
+            };
+          }
+          if (
+            body.spec_generation !== current.spec_generation ||
+            pendingSupport(current).length > 0 ||
+            (asArray(current.pending_dependencies) ?? []).length > 0 ||
+            (body.project_epoch !== undefined && body.project_epoch !== project?.epoch)
+          ) {
+            throw { code: "conflict", message: "Review the current specification and outstanding support.", retryable: false };
+          }
+          if (
+            !assigneeId ||
+            !asString(current.description)?.trim() ||
+            !asString(current.acceptance_criteria)?.trim() ||
+            current.waiting ||
+            current.active_run
+          ) {
+            throw {
+              code: "prerequisite",
+              message: "Readiness requires an assignee, instructions, acceptance criteria, and no active run or blocker.",
+              retryable: false,
+            };
+          }
+          changes = {
+            readiness: {
+              spec_generation: current.spec_generation,
+              project_epoch: project?.epoch ?? 1,
+              actor_id: actorId,
+              at: now,
+              operation_id: operationId,
+            },
+          };
+        } else if (body.kind === "completion-mode") {
+          const mode = completionMode(body.completion_mode);
+          const owner = asString(body.agent_id) || asString(current.assignee_id);
+          if (!mode || link || pendingSupport(current).length || current.active_run || current.repetitive ||
+              (mode.value === "finish-it" && (!owner || !this.agents.some((a) => a.id === owner && a.active)))) {
+            throw { code: "prerequisite", message: "Review the current owner, task state and support requests.", retryable: false };
+          }
+          changes = { completion_mode: mode.value, readiness: null, spec_generation: (asNumber(current.spec_generation) ?? 1) + 1 };
+          if (mode.value === "finish-it" && owner) {
+            changes.assignee_id = owner;
+            changes.coordination = { ...asObject(current.coordination), owner_id: owner };
+          }
+        } else if (body.kind === "request-support") {
+          if (current.completion_mode !== "finish-it" || current.active_run || current.waiting || link) {
+            throw { code: "prerequisite", message: "Support requires an available owner in Finish it mode.", retryable: false };
+          }
+          const input = asObject(body.support_request);
+          const { capability, outcome, acceptance_criteria } = supportInput(
+            asString(input?.capability) ?? "", asString(input?.outcome) ?? "", asString(input?.acceptance_criteria) ?? "",
+          );
+          const id = makeHexId("task", 10000 + this.seq++);
+          // Preview has no live workload or execution slots. Keep requests in the delegate's queue.
+          const escalation = "Preview has no live workers. Assign this draft manually.";
+          const summary = { task_id: id, capability, outcome, status: "draft", priority: current.priority, escalation };
+          this.tasks.push({
+            id, title: outcome, project_id: current.project_id, status: "draft", priority: current.priority,
+            importance: current.importance, parent_id: current.id, description: outcome, acceptance_criteria,
+            policy: { required_actors: [], independent_readiness: true, independent_verification: true },
+            support_for: { capability, task_id: current.id, owner_id: current.assignee_id, escalation },
+            spec_generation: 1, result_generation: 0, discussion_generation: 0, revision: 1, created_at: now, updated_at: now,
+          });
+          changes = { support_requests: [...requests, summary], pending_dependencies: [...(asArray(current.pending_dependencies) ?? []), id] };
+        } else if (body.kind === "dismiss-support") {
+          const childIndex = this.tasks.findIndex((t) => t.id === body.support_task_id && asObject(t.support_for)?.task_id === current.id);
+          const child = this.tasks[childIndex];
+          if (!child || child.active_run || child.status === "completed") {
+            throw { code: "prerequisite", message: "Review the linked request before dismissing it.", retryable: false };
+          }
+          this.tasks[childIndex] = { ...child, status: "cancelled", revision: (asNumber(child.revision) ?? 1) + 1,
+            support_for: { ...asObject(child.support_for), dismissed: true, escalation: "" } };
+          changes = { support_requests: requests.filter((r) => r.task_id !== body.support_task_id),
+            pending_dependencies: (asArray(current.pending_dependencies) ?? []).filter((id) => id !== body.support_task_id) };
+        } else if (body.kind === "inherit-priority") {
+          if (!parent || !link?.priority_override) throw { code: "invalid", message: "No separate priority to clear.", retryable: false };
+          changes = { priority: parent.priority, support_for: { ...link, priority_override: false } };
+        } else if (body.kind === "edit" || body.kind === "status" || body.kind === "assign") {
+          delete changes.kind;
+          delete changes.reason;
+          if (body.kind === "edit" && body.priority !== undefined) {
+            if (link) changes.support_for = { ...link, priority_override: true };
+            if (requests.length) {
+              changes.support_requests = requests.map((r) => {
+                if (r.priority_override || ["done", "cancelled", "wont-do"].includes(String(r.status))) return r;
+                const childIndex = this.tasks.findIndex((t) => t.id === r.task_id);
+                if (childIndex < 0) return r;
+                const child = this.tasks[childIndex];
+                this.tasks[childIndex] = { ...child, priority: body.priority, revision: (asNumber(child.revision) ?? 1) + 1 };
+                return { ...r, priority: body.priority };
+              });
+            }
+          }
+          if (body.kind === "assign") {
+            const agent = this.agents.find((a) => a.id === body.agent_id);
+            if ((current.completion_mode === "finish-it" && current.assignee_id !== body.agent_id) ||
+                (link && (!agent || !canSupportTask(agent, current, project)))) {
+              throw { code: "denied", message: "Choose an eligible supporter and retain the owner.", retryable: false };
+            }
+            if (link) changes.support_for = { ...link, escalation: "", automatic: false };
+            if (current.assignee_id && current.assignee_id !== body.agent_id) {
+              changes.handoff_count = (asNumber(current.handoff_count) ?? 0) + 1;
+            }
+            changes.assignee_id = body.agent_id;
+            delete changes.agent_id;
+          }
+        }
+        const previousStatus = asString(current.status) ?? "";
         const updated: JSONObject = {
           ...current,
-          ...body,
+          ...changes,
           revision: currentRev + 1,
           updated_at: now,
         };
         this.tasks[idx] = updated;
+        this.syncSupportParent(updated, now);
+        this.refreshDependents(previousStatus, updated, now);
         result = updated;
         break;
       }
@@ -2625,11 +2943,19 @@ function encodeUtf8Base64(text: string): string {
       case "projectChange": {
         const idx = this.projects.findIndex((p) => p.id === mutation.target);
         if (idx === -1) throw { code: "not-found", message: "Project not found.", retryable: false };
+        if ("support_routes" in body) {
+          if (mutation.revision !== this.projects[idx].revision) {
+            throw { code: "conflict", message: "Project changed. Refresh before publishing.", retryable: false };
+          }
+          const routes = supportRoutes(body.support_routes);
+          if (!routes) throw { code: "invalid", message: "Check capability routes.", retryable: false };
+          checkedRoutes(routes);
+        }
         this.projects[idx] = {
           ...this.projects[idx],
-          ...body,
+          ...("support_routes" in body ? { support_routes: body.support_routes } : body),
           revision: (asNumber(this.projects[idx].revision) ?? 1) + 1,
-          epoch: (asNumber(this.projects[idx].epoch) ?? 1) + 1,
+          epoch: (asNumber(this.projects[idx].epoch) ?? 1) + ("support_routes" in body ? 0 : 1),
           updated_at: now,
         };
         result = this.projects[idx];

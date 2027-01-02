@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { ProjectSupportRoutes } from "../components/SupportRoutes";
 import {
   CreditCard,
   FolderOpen,
@@ -535,6 +536,7 @@ const ProjectDetail: React.FC<{
           </div>
         </div>
 
+        <ProjectSupportRoutes project={project} />
         <JSONInspector value={project} title="Project record JSON" />
       </div>
     </div>

@@ -266,7 +266,7 @@ describe("TaskWorkspace submitted result evidence and task metadata", () => {
     expect(detailPane).not.toBeNull();
     const detail = within(detailPane);
 
-    expect(detail.getByTestId("task-detail-priority")).toHaveTextContent("P2");
+    expect(detail.getByTestId("task-detail-priority")).toHaveTextContent("P3");
     expect(detail.getByTestId("task-detail-importance")).toHaveTextContent("3 (High)");
     expect(detail.getByTestId("task-detail-importance")).not.toHaveTextContent(/normal/i);
     expect(detail.getByTestId("task-detail-workspace")).toHaveTextContent(WORKSPACE_REF_A);
@@ -341,7 +341,7 @@ describe("TaskWorkspace submitted result evidence and task metadata", () => {
     expect(within(emptyEvidenceCard).getByTestId("task-result-evidence-empty")).toHaveTextContent(
       "No evidence submitted.",
     );
-    expect(getDetail().getByTestId("task-detail-priority")).toHaveTextContent("P4");
+    expect(getDetail().getByTestId("task-detail-priority")).toHaveTextContent("P1");
     expect(getDetail().getByTestId("task-detail-importance")).toHaveTextContent("1 (Low)");
     expect(getDetail().getByTestId("task-detail-workspace")).toHaveTextContent(WORKSPACE_REF_C);
     expect(document.body.textContent).not.toContain(WORKSPACE_REF_A);

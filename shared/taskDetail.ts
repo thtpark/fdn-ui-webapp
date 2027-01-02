@@ -55,23 +55,27 @@ export function extractOpaqueWorkspaceRef(task: JSONObject | undefined): string 
   return trimmed;
 }
 
+// Foundation stores the scheduling rank, including in drafts and proposal receipts.
+// Keep that contract stable and translate only at the human-facing boundary.
+export const TASK_PRIORITIES = [
+  { rank: 4, level: 1, label: "P1", title: "P1 (highest)" },
+  { rank: 3, level: 2, label: "P2", title: "P2" },
+  { rank: 2, level: 3, label: "P3", title: "P3" },
+  { rank: 1, level: 4, label: "P4", title: "P4 (lowest)" },
+] as const;
+
+export const DEFAULT_TASK_PRIORITY_RANK = 2;
+
+export function priorityForRank(value: JSONValue | undefined) {
+  const rank = typeof value === "string" ? value.trim() : value;
+  return TASK_PRIORITIES.find((entry) => entry.rank === rank || String(entry.rank) === rank);
+}
+
 export function formatTaskPriority(value: JSONValue | undefined): FormattedLevel {
-  if (typeof value === "number") {
-    if (Number.isInteger(value) && value >= 1) {
-      return { level: value, label: `P${value}`, isEmpty: false };
-    }
-    return { label: "Not set", isEmpty: true };
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (/^[1-9]\d*$/.test(trimmed)) {
-      const parsed = Number.parseInt(trimmed, 10);
-      if (Number.isSafeInteger(parsed) && parsed >= 1) {
-        return { level: parsed, label: `P${parsed}`, isEmpty: false };
-      }
-    }
-  }
-  return { label: "Not set", isEmpty: true };
+  const priority = priorityForRank(value);
+  return priority
+    ? { level: priority.level, label: priority.label, isEmpty: false }
+    : { label: "Not set", isEmpty: true };
 }
 
 export function formatTaskImportance(value: JSONValue | undefined): FormattedLevel {

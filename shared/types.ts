@@ -453,6 +453,11 @@ export interface ChatConversation {
 export type EditorKind =
   | "taskCreate"
   | "taskEdit"
+  | "taskCompletion"
+  | "taskSupport"
+  | "taskInherit"
+  | "taskDismiss"
+  | "projectRoutes"
   | "taskAssign"
   | "taskProvider"
   | "taskWorkspace"

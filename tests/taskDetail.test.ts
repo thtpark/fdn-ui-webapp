@@ -11,6 +11,7 @@ import {
   sanitizeTaskHistoryForDetails,
 } from "../shared/taskDetail";
 import type { JSONObject } from "../shared/types";
+import { DEFAULT_TASK_FILTERS, filterAndSortTasks } from "../shared/navigation";
 
 describe("shared/taskDetail", () => {
   describe("extractSubmittedResult", () => {
@@ -131,14 +132,32 @@ describe("shared/taskDetail", () => {
   });
 
   describe("formatTaskPriority", () => {
-    it("formats numeric priority levels and marks missing values as Not set", () => {
-      expect(formatTaskPriority(1)).toEqual({ level: 1, label: "P1", isEmpty: false });
-      expect(formatTaskPriority(2)).toEqual({ level: 2, label: "P2", isEmpty: false });
-      expect(formatTaskPriority(4)).toEqual({ level: 4, label: "P4", isEmpty: false });
-      expect(formatTaskPriority("3")).toEqual({ level: 3, label: "P3", isEmpty: false });
-      expect(formatTaskPriority(undefined)).toEqual({ label: "Not set", isEmpty: true });
-      expect(formatTaskPriority(0)).toEqual({ label: "Not set", isEmpty: true });
-      expect(formatTaskPriority("")).toEqual({ label: "Not set", isEmpty: true });
+    it("maps stored ranks to P labels and rejects unknown ranks", () => {
+      for (const [rank, level] of [[1, 4], [2, 3], [3, 2], [4, 1]]) {
+        const expected = { level, label: `P${level}`, isEmpty: false };
+        expect(formatTaskPriority(rank)).toEqual(expected);
+        expect(formatTaskPriority(String(rank))).toEqual(expected);
+      }
+      for (const missing of [undefined, 0, 5, 2.5, "", "5", "P1"]) {
+        expect(formatTaskPriority(missing)).toEqual({ label: "Not set", isEmpty: true });
+      }
+    });
+
+    it("orders P1 first with stable recency and ID tie breaks without rewriting tasks", () => {
+      const tasks: JSONObject[] = [
+        { id: "task_unknown", updated_at: 999 },
+        { id: "task_p4", priority: 1, updated_at: 99 },
+        { id: "task_p2", priority: "3", updated_at: 5 },
+        { id: "task_p1_c", priority: 4, updated_at: 1 },
+        { id: "task_p1_b", priority: 4, updated_at: 2 },
+        { id: "task_p1_a", priority: 4, updated_at: 2 },
+        { id: "task_p3", priority: 2, updated_at: 7 },
+      ];
+      const initial = structuredClone(tasks);
+      expect(filterAndSortTasks(tasks, DEFAULT_TASK_FILTERS)).toEqual([
+        tasks[5], tasks[4], tasks[3], tasks[2], tasks[6], tasks[1], tasks[0],
+      ]);
+      expect(tasks).toEqual(initial);
     });
   });
 
@@ -195,7 +214,7 @@ describe("shared/taskDetail", () => {
       };
 
       expect(extractTaskDetailMetadata(task)).toEqual({
-        priority: { level: 2, label: "P2", isEmpty: false },
+        priority: { level: 3, label: "P3", isEmpty: false },
         importance: { level: 3, label: "3 (High)", isEmpty: false },
         workspaceRef: "workspace_a1ed831cf6d29e7e8c347adbec58ede3",
       });

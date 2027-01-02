@@ -13,6 +13,55 @@ for **Linux (Ubuntu)** in `.deb` and AppImage formats. It uses the installed
 Foundation `agent-cli`. The [source reference](foundation-source.json) records
 the original Foundation 0.3.84 baseline and does not select or install a runtime.
 
+## Task priorities
+
+P1 is highest and P4 is lowest. Focus groups, board lanes and the list put
+P1 first. New tasks default to P3. Use **Edit** to change an existing priority.
+Changing priority alone preserves the task specification and its approval.
+
+Older versions offered a fifth priority and labelled 1 highest even though
+the scheduler accepted ranks 1 through 4 and ran rank 4 first. Existing
+tasks keep their scheduling order. The app shows ranks 4, 3, 2 and 1 as
+P1, P2, P3 and P4 respectively. The CLI, stored proposals and technical
+JSON retain those numeric ranks. If you entered 1 using the old editor
+and wanted the highest urgency, choose P1 in the updated editor.
+
+## Completion modes and project support
+
+When creating a project task, choose **Collaborative**, **Finish it** or
+**Review only**. Existing tasks default to Collaborative. On an eligible open
+task, the Founder or a project delegate can select **Finish it**, pick the owner
+or another mode, and publish against the displayed revision. Finish it keeps
+the assignee responsible until the outcome is resolved. Review only returns
+an assessment with agent tools disabled. Changing mode preserves priority and
+requires fresh readiness. Choose **Review readiness** separately when eligible.
+Finish it never approves a task or marks it done.
+
+Use **Request support** on a Finish it task to describe a missing capability,
+the outcome and the evidence needed. The project delegate coordinates the
+linked task. Its priority follows the parent unless a delegate uses **Edit**
+on the support task to override priority. **Use parent priority** restores
+inheritance. The owner can resume once the request is accepted and all other
+requirements are satisfied. Dismissing a request can cancel unfinished work
+and releases that dependency without accepting the result.
+
+- **Projects → Support routing** lets project leadership define capability
+  pools. Select eligible agents and opt into automatic assignment per route.
+  A project without routes uses delegate scheduling. Routing never grants
+  access or changes a task's approval policy.
+- **Tasks → Focus** shows loaded requests needing coordination in priority
+  order. Open either end of a request to inspect its owner, assigned helper,
+  status, escalations and accepted evidence. Repeated handoffs or rework can
+  trigger a suggestion to choose one owner.
+- In connected Founder chat, identify the task and owner, for example
+  “Have the current assignee finish it on this task.” The assistant needs
+  enough context to resolve the task before proposing a change.
+
+These operations require a Foundation server, worker and local CLI with
+completion-mode support. Upgrade those components before using new actions.
+Older records remain readable. Preview mode simulates requests locally and
+leaves them for manual scheduling because it has no live workers.
+
 ## Foundation version history
 
 Open **Account → Diagnostics & maintenance → Version history**. Releases shows

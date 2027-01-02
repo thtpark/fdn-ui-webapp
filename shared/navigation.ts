@@ -1,5 +1,6 @@
 import type { JSONValue, ReadQuery } from "./types.js";
 import { asNumber, asObject, asString, entityIdOf } from "./types.js";
+import { priorityForRank } from "./taskDetail.js";
 
 export type PrimaryDestination = "tasks" | "messages" | "agents" | "library";
 
@@ -206,6 +207,12 @@ export function taskSummaryQuery(
   };
 }
 
+export function compareTaskPriority(a: JSONValue, b: JSONValue): number {
+  const aRank = priorityForRank(asObject(a)?.priority)?.rank ?? 0;
+  const bRank = priorityForRank(asObject(b)?.priority)?.rank ?? 0;
+  return bRank - aRank;
+}
+
 export function filterAndSortTasks(tasks: JSONValue[], filters: TaskFilters): JSONValue[] {
   const needle = filters.search.trim().toLowerCase();
   return tasks
@@ -217,6 +224,8 @@ export function filterAndSortTasks(tasks: JSONValue[], filters: TaskFilters): JS
       return title.includes(needle) || id.includes(needle);
     })
     .sort((a, b) => {
+      const priority = compareTaskPriority(a, b);
+      if (priority !== 0) return priority;
       const aTime = asNumber(asObject(a)?.updated_at) ?? 0;
       const bTime = asNumber(asObject(b)?.updated_at) ?? 0;
       if (aTime !== bTime) return bTime - aTime;

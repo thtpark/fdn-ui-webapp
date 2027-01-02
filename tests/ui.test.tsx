@@ -11,6 +11,8 @@ import type {
 import { App } from "../src/App";
 import { MarkdownContent } from "../src/components/MarkdownContent";
 import { AppProvider, reconcileSameBindingSnapshot, useApp } from "../src/state/AppContext";
+import { TaskCoordination } from "../src/components/TaskCoordination";
+import { ProjectSupportRoutes } from "../src/components/SupportRoutes";
 import { EditorModal } from "../src/components/EditorModal";
 import { AnnouncementModal } from "../src/components/AnnouncementModal";
 import { PreviewCLIEngine, PREVIEW_IDS } from "../shared/previewData";
@@ -725,6 +727,429 @@ describe("Foundation React UI", () => {
     expect(screen.getByTestId("sidebar-library")).toBeInTheDocument();
   });
 
+  it.each([["P1", 4], ["P2", 3], ["P3", 2], ["P4", 1]] as const)(
+    "creates %s as a valid draft using scheduling rank %i",
+    async (label, rank) => {
+      const { mutateRequests } = setupMockApi({ snapshot: makeSnapshot() });
+      render(
+        <AppProvider>
+          <EditorModal request={{ id: "create", kind: "taskCreate", initial: { project_id: PREVIEW_IDS.project, title: "Check" } }} />
+        </AppProvider>,
+      );
+      const publish = await screen.findByRole("button", { name: "Publish" });
+      await waitFor(() => expect(publish).toBeEnabled());
+      const field = screen.getByLabelText("Priority");
+      expect(field).toHaveValue("P3");
+      expect(screen.getByLabelText("Provider")).toHaveValue("");
+      expect(within(field).getAllByRole("option")).toHaveLength(4);
+      fireEvent.change(field, { target: { value: label } });
+      fireEvent.click(publish);
+      await waitFor(() => expect(mutateRequests).toHaveLength(1));
+      const mutation = mutateRequests[0].mutation as JSONObject;
+      expect(mutation).toMatchObject({ kind: "taskCreate", body: { priority: rank } });
+      expect(mutation.body).not.toHaveProperty("assignee_id");
+      expect(mutation.body).not.toHaveProperty("status");
+      expect(mutation.body).not.toHaveProperty("provider");
+      expect(mutation.body).not.toHaveProperty("model");
+    },
+  );
+
+  it("creates a finish-it task for an explicit owner at the chosen priority", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    render(<AppProvider>
+      <EditorModal request={{ id: "new", kind: "taskCreate", initial: { project_id: PREVIEW_IDS.project, title: "Inspect" } }} />
+    </AppProvider>);
+    fireEvent.change(await screen.findByLabelText("Completion mode"), { target: { value: "finish-it" } });
+    const publish = screen.getByRole("button", { name: "Publish" });
+    fireEvent.click(publish);
+    expect(await screen.findByText("Choose an active outcome owner.")).toBeInTheDocument();
+    expect(backend.mutateCalls).toHaveLength(0);
+    await screen.findByRole("option", { name: "Ember" });
+    fireEvent.change(screen.getByLabelText("Outcome owner"), { target: { value: PREVIEW_IDS.ember } });
+    fireEvent.change(screen.getByLabelText("Priority"), { target: { value: "P2" } });
+    fireEvent.click(publish);
+    await waitFor(() => expect(backend.mutateCalls[0]?.mutation).toMatchObject({
+      kind: "taskCreate",
+      body: { title: "Inspect", completion_mode: "finish-it", coordination: { owner_id: PREVIEW_IDS.ember }, priority: 3 },
+    }));
+    expect(backend.mutateCalls[0].mutation.body).not.toHaveProperty("assignee_id");
+  });
+
+  it("sends review-only on the selected revision without assigning or approving", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const target = PREVIEW_IDS.taskBrief;
+    const initial = backend.engine.query({ kind: "task", id: target }).data as JSONObject;
+    render(<AppProvider>
+      <EditorModal request={{ id: "review", kind: "taskCompletion", target, revision: Number(initial.revision), initial }} />
+    </AppProvider>);
+    const option = await screen.findByRole("option", { name: "Review only" });
+    await waitFor(() => expect(option).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("Completion mode"), { target: { value: "review-only" } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    await waitFor(() => expect(backend.mutateCalls[0]?.mutation).toEqual({
+      kind: "taskChange", target, revision: initial.revision,
+      body: { kind: "completion-mode", completion_mode: "review-only", reason: expect.any(String) },
+    }));
+  });
+
+  it("links a scoped support request to its owner, shows escalation and protects pending work", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const target = PREVIEW_IDS.taskBrief;
+    const initial = backend.engine.mutate({
+      kind: "taskChange", target, revision: 2,
+      body: { kind: "completion-mode", completion_mode: "finish-it", agent_id: PREVIEW_IDS.ember, reason: "Continuity" },
+    }, "set_mode").data as JSONObject;
+    const read = () => backend.engine.query({ kind: "task", id: target }).data as JSONObject;
+    const view = render(<AppProvider>
+      <TaskCoordination task={initial} />
+      <EditorModal request={{ id: "request", kind: "taskSupport", target, revision: Number(initial.revision), initial }} />
+    </AppProvider>);
+    await screen.findByRole("button", { name: "Request support" });
+    fireEvent.change(screen.getByLabelText("Required capability"), { target: { value: "  Independent assessment " } });
+    fireEvent.change(screen.getByLabelText("Requested outcome"), { target: { value: "Inspect a sample" } });
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "Provide a signed report" } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    await waitFor(() => expect(read().support_requests).toHaveLength(1));
+    expect(backend.mutateCalls[0].mutation).toMatchObject({
+      kind: "taskChange", target, revision: 3,
+      body: { kind: "request-support", support_request: {
+        capability: "Independent assessment", outcome: "Inspect a sample", acceptance_criteria: "Provide a signed report",
+      }},
+    });
+    expect(read()).toMatchObject({ assignee_id: PREVIEW_IDS.ember, coordination: { owner_id: PREVIEW_IDS.ember } });
+    view.rerender(<AppProvider><TaskCoordination task={read()} /></AppProvider>);
+    expect(screen.getByText("Waiting for support · 1")).toBeInTheDocument();
+    expect(screen.getByText("Inspect a sample")).toBeInTheDocument();
+    expect(screen.getByText(/Preview has no live workers/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Change mode" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Dismiss request" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /Independent assessment/ })).toBeEnabled();
+  });
+
+  it("opens Finish it from task details and keeps the current owner and priority", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    render(<App />);
+    fireEvent.click(await screen.findByText("Review the project brief"));
+    fireEvent.click(await screen.findByRole("button", { name: "Finish it" }));
+    expect(await screen.findByLabelText("Completion mode")).toHaveValue("finish-it");
+    expect(screen.getByLabelText("Outcome owner")).toHaveValue(PREVIEW_IDS.mira);
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    await waitFor(() => expect(backend.mutateCalls[0]?.mutation).toEqual({
+      kind: "taskChange", target: PREVIEW_IDS.taskBrief, revision: 2,
+      body: { kind: "completion-mode", completion_mode: "finish-it", agent_id: PREVIEW_IDS.mira, reason: expect.any(String) },
+    }));
+    const task = backend.engine.query({ kind: "task", id: PREVIEW_IDS.taskBrief }).data;
+    expect(task).toMatchObject({ status: "todo", priority: 3, coordination: { owner_id: PREVIEW_IDS.mira } });
+    expect(await screen.findByRole("button", { name: "Request support" })).toBeEnabled();
+  });
+
+  it("renews readiness separately against the exact revision and specification after a mode change", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const target = PREVIEW_IDS.taskBrief;
+    const task = backend.engine.mutate({
+      kind: "taskChange", target, revision: 2,
+      body: { kind: "completion-mode", completion_mode: "finish-it", agent_id: PREVIEW_IDS.ember, reason: "One owner" },
+    }, "initial_mode").data as JSONObject;
+    const initial = { ...task, project_epoch: 1 };
+    render(<AppProvider>
+      <TaskCoordination task={task} />
+      <EditorModal request={{ id: "approve", kind: "taskApprove", target, revision: Number(task.revision), initial }} />
+    </AppProvider>);
+    await screen.findByRole("button", { name: "Review readiness" });
+    expect(screen.getByText("Specification v2")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/Non-secret reason/), { target: { value: "Inspected the latest specification" } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    expect(backend.mutateCalls).toHaveLength(0);
+    fireEvent.click(screen.getByRole("checkbox", { name: /intentionally authorize/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    await waitFor(() => expect(backend.mutateCalls[0]?.mutation).toEqual({
+      kind: "taskChange", target, revision: 3, body: {
+        kind: "approve", reason: "Inspected the latest specification", spec_generation: 2, project_epoch: 1,
+      },
+    }));
+  });
+
+  it("replaces project routes against their reviewed revision and preserves existing pools", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const target = PREVIEW_IDS.project;
+    const original = { capability: "Inspection", agent_ids: [PREVIEW_IDS.ember], automatic: false };
+    const initial = backend.engine.mutate({
+      kind: "projectChange", target, revision: 3, body: { support_routes: [original], reason: "Existing" },
+    }, "set_routes").data as JSONObject;
+    render(<AppProvider>
+      <ProjectSupportRoutes project={initial} />
+      <EditorModal request={{ id: "routes", kind: "projectRoutes", target, revision: Number(initial.revision), initial }} />
+    </AppProvider>);
+    await screen.findByRole("button", { name: "Edit routes" });
+    fireEvent.click(screen.getByRole("button", { name: "Add route" }));
+    const route = within(screen.getByRole("group", { name: "Route 2" }));
+    fireEvent.change(route.getByLabelText("Capability"), { target: { value: "Spatial analysis" } });
+    fireEvent.click(await route.findByRole("checkbox", { name: "Atlas" }));
+    fireEvent.click(route.getByLabelText("Assign automatically"));
+    fireEvent.change(screen.getByLabelText(/Non-secret reason/), { target: { value: "Direct suitable work" } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    await waitFor(() => expect(backend.mutateCalls[0]?.mutation).toEqual({
+      kind: "projectChange", target, revision: 4,
+      body: { support_routes: [original, { capability: "Spatial analysis", agent_ids: [PREVIEW_IDS.atlas], automatic: true }],
+        reason: "Direct suitable work" },
+    }));
+  });
+
+  it("refreshes the parent task view after preview verification rework and acceptance across multiple support requests", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    let opSeq = 1;
+    const nextOp = (prefix: string) => `${prefix}_${opSeq++}`;
+    const read = (id: string) => backend.engine.query({ kind: "task", id }).data as JSONObject;
+    const change = (id: string, body: JSONObject) =>
+      backend.engine.mutate(
+        { kind: "taskChange", target: id, revision: Number(read(id).revision), body },
+        nextOp("ui_sup"),
+      ).data as JSONObject;
+
+    const parent = backend.engine.mutate({
+      kind: "taskCreate",
+      body: {
+        title: "Ship calibrated build",
+        project_id: PREVIEW_IDS.project,
+        completion_mode: "finish-it",
+        coordination: { owner_id: PREVIEW_IDS.ember },
+        priority: 4,
+        status: "todo",
+        description: "Publish calibrated build after both checks pass",
+        acceptance_criteria: "Thermal and acoustic support evidence accepted",
+        policy: { required_actors: [], independent_readiness: true, independent_verification: true },
+      },
+    }, nextOp("ui_parent")).data as JSONObject;
+    const parentId = String(parent.id);
+
+    change(parentId, {
+      kind: "request-support",
+      support_request: {
+        capability: "Thermal check",
+        outcome: "Measure board thermals",
+        acceptance_criteria: "Record load temperatures",
+      },
+    });
+    change(parentId, {
+      kind: "request-support",
+      support_request: {
+        capability: "Acoustic check",
+        outcome: "Measure fan noise",
+        acceptance_criteria: "Record dBA at idle and load",
+      },
+    });
+    const reqs = read(parentId).support_requests as JSONObject[];
+    const childThermal = String(reqs[0].task_id);
+    const childAcoustic = String(reqs[1].task_id);
+
+    change(childThermal, { kind: "assign", agent_id: PREVIEW_IDS.atlas });
+    change(childThermal, {
+      status: "completed",
+      result_generation: 1,
+      result: {
+        spec_generation: 1,
+        summary: "Thermal draft submitted.",
+        evidence: ["Missing soak duration"],
+      },
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "List" }));
+    fireEvent.click((await screen.findAllByText("Ship calibrated build"))[0]);
+    const coordSection = () => screen.getByRole("region", { name: "Task coordination" });
+    await waitFor(() => expect(within(coordSection()).getByText("Waiting for support · 2")).toBeInTheDocument());
+    expect(within(coordSection()).getByText("Awaiting verification")).toBeInTheDocument();
+    expect(within(coordSection()).queryByText("Evidence")).not.toBeInTheDocument();
+    expect(within(coordSection()).queryByRole("button", { name: "Review readiness" })).not.toBeInTheDocument();
+
+    // Open Thermal support child and request rework via Review & Verify
+    fireEvent.click(within(coordSection()).getByRole("button", { name: /Thermal check/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Review & Verify/i }));
+    const reworkModal = screen.getByText(/Reviewing/i).closest(".modal-panel") as HTMLElement;
+    fireEvent.click(within(reworkModal).getByRole("radio", { name: /Request rework/i }));
+    fireEvent.change(within(reworkModal).getByLabelText(/Rework feedback \(required\)/i), {
+      target: { value: "Include a 30-minute soak duration." },
+    });
+    fireEvent.click(within(reworkModal).getByRole("checkbox"));
+    fireEvent.click(within(reworkModal).getByRole("button", { name: /Request rework/i }));
+    await waitFor(() => expect(read(childThermal).status).toBe("todo"));
+
+    // Navigate back to the parent task and confirm refreshed rework state
+    fireEvent.click(within(coordSection()).getByRole("button", { name: /Ship calibrated build/ }));
+    await waitFor(() => expect(within(coordSection()).getByText("Waiting for support · 2")).toBeInTheDocument());
+    expect(within(coordSection()).queryByText("Awaiting verification")).not.toBeInTheDocument();
+    expect(within(coordSection()).getByText("todo")).toBeInTheDocument();
+    expect(within(coordSection()).queryByText("Evidence")).not.toBeInTheDocument();
+    expect(within(coordSection()).queryByRole("button", { name: "Review readiness" })).not.toBeInTheDocument();
+
+    // Complete v2 on Thermal child, navigate to it, and independently accept
+    change(childThermal, {
+      status: "completed",
+      result_generation: 2,
+      result: {
+        spec_generation: 2,
+        summary: "Thermal soak passed.",
+        evidence: ["64C peak after 30m soak"],
+      },
+    });
+    fireEvent.click(within(coordSection()).getByRole("button", { name: /Thermal check/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Review & Verify/i }));
+    const acceptModal1 = screen.getByText(/Reviewing/i).closest(".modal-panel") as HTMLElement;
+    fireEvent.change(within(acceptModal1).getByLabelText(/Verification reason \(required\)/i), {
+      target: { value: "Verified 30m soak temperatures." },
+    });
+    fireEvent.click(within(acceptModal1).getByRole("checkbox"));
+    fireEvent.click(within(acceptModal1).getByRole("button", { name: /Accept result/i }));
+    await waitFor(() => expect(read(childThermal).status).toBe("done"));
+
+    // Return to parent: Thermal shows done + accepted evidence; Acoustic keeps parent waiting & blocked
+    fireEvent.click(within(coordSection()).getByRole("button", { name: /Ship calibrated build/ }));
+    await waitFor(() => expect(within(coordSection()).getByText("Waiting for support · 1")).toBeInTheDocument());
+    expect(within(coordSection()).getByText("done")).toBeInTheDocument();
+    expect(within(coordSection()).getByText(/Thermal soak passed\./)).toBeInTheDocument();
+    expect(within(coordSection()).getByText(/64C peak after 30m soak/)).toBeInTheDocument();
+    expect(within(coordSection()).getByText("draft")).toBeInTheDocument();
+    expect(within(coordSection()).queryByRole("button", { name: "Review readiness" })).not.toBeInTheDocument();
+
+    // Complete and accept second support child -> parent clears wait and enables Review readiness
+    change(childAcoustic, { kind: "assign", agent_id: PREVIEW_IDS.atlas });
+    change(childAcoustic, {
+      status: "completed",
+      result_generation: 1,
+      result: {
+        spec_generation: 1,
+        summary: "Acoustic profile verified.",
+        evidence: ["31 dBA under full load"],
+      },
+    });
+    fireEvent.click(within(coordSection()).getByRole("button", { name: /Acoustic check/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Review & Verify/i }));
+    const acceptModal2 = screen.getByText(/Reviewing/i).closest(".modal-panel") as HTMLElement;
+    fireEvent.change(within(acceptModal2).getByLabelText(/Verification reason \(required\)/i), {
+      target: { value: "Verified acoustic log." },
+    });
+    fireEvent.click(within(acceptModal2).getByRole("checkbox"));
+    fireEvent.click(within(acceptModal2).getByRole("button", { name: /Accept result/i }));
+    await waitFor(() => expect(read(childAcoustic).status).toBe("done"));
+
+    fireEvent.click(within(coordSection()).getByRole("button", { name: /Ship calibrated build/ }));
+    await waitFor(() => expect(within(coordSection()).queryByText(/Waiting for support/)).not.toBeInTheDocument());
+    expect(within(coordSection()).getByText(/Thermal soak passed\./)).toBeInTheDocument();
+    expect(within(coordSection()).getByText(/Acoustic profile verified\./)).toBeInTheDocument();
+    expect(within(coordSection()).getByText(/31 dBA under full load/)).toBeInTheDocument();
+    expect(within(coordSection()).getByRole("button", { name: "Review readiness" })).toBeEnabled();
+  });
+
+  it("retains an explicit provider and model when creating a P1 task", async () => {
+    const { mutateRequests } = setupMockApi({ snapshot: makeSnapshot() });
+    render(
+      <AppProvider>
+        <EditorModal request={{
+          id: "pinned", kind: "taskCreate",
+          initial: { project_id: PREVIEW_IDS.project, title: "Check", provider: "codex", model: "test-model" },
+        }} />
+      </AppProvider>,
+    );
+    const publish = await screen.findByRole("button", { name: "Publish" });
+    await waitFor(() => expect(publish).toBeEnabled());
+    expect(screen.getByLabelText("Provider")).toHaveValue("codex");
+    fireEvent.change(screen.getByLabelText("Priority"), { target: { value: "P1" } });
+    fireEvent.click(publish);
+    await waitFor(() => expect(mutateRequests).toHaveLength(1));
+    expect(mutateRequests[0].mutation).toMatchObject({
+      kind: "taskCreate", body: { priority: 4, provider: "codex", model: "test-model" },
+    });
+  });
+
+  it("keeps priority-only edits separate from approval-invalidating specification changes", async () => {
+    const { mutateRequests } = setupMockApi({ snapshot: makeSnapshot() });
+    render(
+      <AppProvider>
+        <EditorModal request={{
+          id: "edit", kind: "taskEdit", target: PREVIEW_IDS.taskOnboarding, revision: 8,
+          initial: { title: "Check", priority: "1", importance: 3, description: "Keep this" },
+        }} />
+      </AppProvider>,
+    );
+    const publish = await screen.findByRole("button", { name: "Publish" });
+    await waitFor(() => expect(publish).toBeEnabled());
+    const field = screen.getByLabelText("Priority");
+    expect(field).toHaveValue("P4");
+    fireEvent.change(field, { target: { value: "P1" } });
+    fireEvent.click(publish);
+    await waitFor(() => expect(mutateRequests).toHaveLength(1));
+    expect(mutateRequests[0].mutation).toEqual({
+      kind: "taskChange", target: PREVIEW_IDS.taskOnboarding, revision: 8,
+      body: { kind: "edit", reason: expect.any(String), priority: 4 },
+    });
+  });
+
+  it("assigns and queues a newly created draft without changing its priority", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const draft = backend.engine.mutate({
+      kind: "taskCreate", body: { project_id: PREVIEW_IDS.project, title: "Check", priority: 4 },
+    }, "ui_draft_priority").data as JSONObject;
+    const target = String(draft.id);
+    expect(draft).toMatchObject({ status: "draft", priority: 4 });
+    const show = (kind: "taskAssign" | "taskStatus", initial: JSONObject) => render(
+      <AppProvider>
+        <EditorModal request={{ id: kind, kind, target, initial, revision: Number(initial.revision) }} />
+      </AppProvider>,
+    );
+    const assignment = show("taskAssign", draft);
+    const assignee = screen.getByLabelText("Assignee");
+    await screen.findByRole("option", { name: /Atlas/ });
+    fireEvent.change(assignee, { target: { value: PREVIEW_IDS.atlas } });
+    fireEvent.click(screen.getByRole("button", { name: "Publish" }));
+    const read = () => backend.engine.query({ kind: "task", id: target }).data as JSONObject;
+    await waitFor(() => expect(read()).toMatchObject({ assignee_id: PREVIEW_IDS.atlas, priority: 4 }));
+    assignment.unmount();
+    show("taskStatus", read());
+    const publish = screen.getByRole("button", { name: "Publish" });
+    await waitFor(() => expect(publish).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("Status"), { target: { value: "todo" } });
+    fireEvent.click(publish);
+    await waitFor(() => expect(read()).toMatchObject({ status: "todo", priority: 4 }));
+  });
+
+  it("restores saved ranks without adding an implicit priority to old drafts", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    const target = PREVIEW_IDS.taskOnboarding;
+    const key = "taskEdit:" + target;
+    const initial = { title: "Existing", priority: 4 };
+    const request = { id: "draft", target, kind: "taskEdit" as const, initial };
+    const show = () => render(<AppProvider><EditorModal request={request} /></AppProvider>);
+    backend.drafts.set(key, { title: "Old draft" });
+    const first = show();
+    await screen.findByDisplayValue("Old draft");
+    expect(screen.getByLabelText("Priority")).toHaveValue("P1");
+    fireEvent.change(screen.getByLabelText("Priority"), { target: { value: "P2" } });
+    fireEvent.click(screen.getByRole("button", { name: /Keep draft & close/i }));
+    await waitFor(() => expect(backend.drafts.get(key)).toMatchObject({ priority: 3 }));
+    first.unmount();
+    show();
+    await screen.findByDisplayValue("Old draft");
+    expect(screen.getByLabelText("Priority")).toHaveValue("P2");
+  });
+
   it("keeps EditorModal free of false Manual mode alerts on delayed success, deduplicates double-click, and restores controls", async () => {
     const manualSnapshot = makeSnapshot();
     const deferred = createDeferred<MockResponse>();
@@ -1380,6 +1805,7 @@ describe("Foundation React UI", () => {
       expect(publishBtn).toBeEnabled();
     });
 
+    fireEvent.change(screen.getByPlaceholderText("Enter title"), { target: { value: "Edited" } });
     fireEvent.click(publishBtn);
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
@@ -1463,6 +1889,7 @@ describe("Foundation React UI", () => {
       expect(publishBtn).toBeEnabled();
     });
 
+    fireEvent.change(screen.getByPlaceholderText("Enter title"), { target: { value: "Edited" } });
     fireEvent.click(publishBtn);
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled();
@@ -1670,6 +2097,7 @@ describe("Foundation React UI", () => {
 
     const publishA = await screen.findByRole("button", { name: /^Publish$/i });
     await waitFor(() => expect(publishA).toBeEnabled());
+    fireEvent.change(screen.getByPlaceholderText("Enter title"), { target: { value: "Edited" } });
     fireEvent.click(publishA);
     await waitFor(() =>
       expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled(),
@@ -1743,6 +2171,7 @@ describe("Foundation React UI", () => {
 
     const publishB = await screen.findByRole("button", { name: /^Publish$/i });
     await waitFor(() => expect(publishB).toBeEnabled());
+    fireEvent.change(screen.getByPlaceholderText("Enter title"), { target: { value: "Edited" } });
     fireEvent.click(publishB);
     await waitFor(() =>
       expect(screen.getByRole("button", { name: /Publishing\.\.\./i })).toBeDisabled(),

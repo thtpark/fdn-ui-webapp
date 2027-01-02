@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { queryKey } from "../shared/commands";
 import type { ConnectionSnapshot, JSONObject, ReadQuery } from "../shared/types";
 import { App } from "../src/App";
 
@@ -84,6 +85,9 @@ function setupMessagesAlertHarness(options: {
   fx: SharedFixtures;
   getPage1: () => JSONObject[];
   getPage2: () => JSONObject[];
+  getPage1NextCursor?: () => string | null;
+  getPage2NextCursor?: () => string | null;
+  getPage3?: () => JSONObject[];
   roomUnreadCount?: number;
 }) {
   const { fx } = options;
@@ -174,6 +178,22 @@ function setupMessagesAlertHarness(options: {
       }
       if (q.kind === "inbox") {
         inboxQueries.push(q);
+        if (q.cursor === "cursor_page_3" && options.getPage3) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              response: {
+                data: {
+                  items: options.getPage3!(),
+                  next_cursor: null,
+                },
+                warnings: [],
+              },
+            }),
+          };
+        }
         if (q.cursor === "cursor_page_2") {
           return {
             ok: true,
@@ -183,7 +203,7 @@ function setupMessagesAlertHarness(options: {
               response: {
                 data: {
                   items: options.getPage2(),
-                  next_cursor: null,
+                  next_cursor: options.getPage2NextCursor ? options.getPage2NextCursor() : null,
                 },
                 warnings: [],
               },
@@ -198,7 +218,7 @@ function setupMessagesAlertHarness(options: {
             response: {
               data: {
                 items: options.getPage1(),
-                next_cursor: "cursor_page_2",
+                next_cursor: options.getPage1NextCursor ? options.getPage1NextCursor() : "cursor_page_2",
               },
               warnings: [],
             },
@@ -439,6 +459,261 @@ describe("Web Messages grouped alerts UI", () => {
     expect(within(noisyRowAfter).getByRole("region")).toBeInTheDocument();
 
     expect(getGroupOrder()).toEqual(initialOrder);
+    expect(mutateCalls).toHaveLength(0);
+  });
+
+  it("keeps Load more alerts reachable when loaded inbox pages contain only ordinary messages so later-page protected notices remain accessible", async () => {
+    const fx = loadSharedFixtures();
+    const founderId = fx.actors.founder;
+    const workerA = fx.actors.worker_a;
+    const ordinaryPage1: JSONObject[] = [
+      {
+        id: "message_ordinary_p1_1",
+        sender_id: workerA,
+        recipient_id: founderId,
+        origin: "human",
+        kind: "direct",
+        state: "pending",
+        created_at: 1700050100,
+        body: "Ordinary direct message on page 1",
+      },
+    ];
+    const ordinaryPage2: JSONObject[] = [
+      {
+        id: "message_ordinary_p2_1",
+        sender_id: workerA,
+        recipient_id: founderId,
+        origin: "human",
+        kind: "direct",
+        state: "pending",
+        created_at: 1700050050,
+        body: "Ordinary direct message on page 2",
+      },
+    ];
+    const protectedNoticePage3 = fx.client_pagination_and_legacy.page_1.find(
+      (m) => m.id === "message_auth_fixture_1",
+    )!;
+
+    const { mutateCalls } = setupMessagesAlertHarness({
+      fx,
+      getPage1: () => ordinaryPage1,
+      getPage2: () => ordinaryPage2,
+      getPage1NextCursor: () => "cursor_page_2",
+      getPage2NextCursor: () => "cursor_page_3",
+      getPage3: () => [protectedNoticePage3],
+    });
+
+    render(<App />);
+    await openMessagesWorkspace();
+
+    const section = await screen.findByTestId("agent-alerts-section");
+    expect(within(section).getByTestId("alerts-group-count")).toHaveTextContent("0 groups");
+    expect(within(section).getByTestId("alerts-empty-page")).toBeInTheDocument();
+    expect(within(section).queryAllByRole("listitem")).toHaveLength(0);
+
+    // Load page 2 (still ordinary-only) -> Load more alerts stays reachable
+    fireEvent.click(within(section).getByTestId("alerts-load-more"));
+    await waitFor(() => {
+      expect(within(section).getByTestId("alerts-load-more")).not.toBeDisabled();
+    });
+    expect(within(section).getByTestId("alerts-group-count")).toHaveTextContent("0 groups");
+    expect(within(section).getByTestId("alerts-empty-page")).toBeInTheDocument();
+
+    // Load page 3 (contains protected auth handoff) -> renders action button, hides empty notice & load-more
+    fireEvent.click(within(section).getByTestId("alerts-load-more"));
+    const authBtn = await within(section).findByTestId("alert-action-message_auth_fixture_1");
+    expect(authBtn).toBeInTheDocument();
+    expect(within(section).getByTestId("alerts-group-count")).toHaveTextContent("1 group");
+    expect(within(section).queryByTestId("alerts-empty-page")).toBeNull();
+    expect(within(section).queryByTestId("alerts-load-more")).toBeNull();
+    expect(mutateCalls).toHaveLength(0);
+  });
+
+  it("refreshes loaded extra inbox pages on live observer updates and reconnect, updating page-2 state and removing handled or expired items", async () => {
+    const fx = loadSharedFixtures();
+    let currentPage1: JSONObject[] = fx.client_pagination_and_legacy.page_1.map((m) => ({ ...m }));
+    let currentPage2: JSONObject[] = fx.client_pagination_and_legacy.page_2.map((m) => ({ ...m }));
+    let currentPage1Cursor: string | null = "cursor_page_2";
+
+    const { mutateCalls } = setupMessagesAlertHarness({
+      fx,
+      getPage1: () => currentPage1,
+      getPage2: () => currentPage2,
+      getPage1NextCursor: () => currentPage1Cursor,
+    });
+
+    render(<App />);
+    await openMessagesWorkspace();
+
+    const section = await screen.findByTestId("agent-alerts-section");
+    fireEvent.click(within(section).getByTestId("alerts-load-more"));
+    await waitFor(() => {
+      expect(within(section).getByTestId("alerts-group-count")).toHaveTextContent("8 groups");
+    });
+
+    // Select & expand a page-2 protected handoff row (message_perm_fixture_1)
+    const permBtn = within(section).getByTestId("alert-action-message_perm_fixture_1");
+    const permRow = permBtn.closest('[role="listitem"]') as HTMLElement;
+    const permTestId = permRow.getAttribute("data-testid")!;
+    fireEvent.click(within(permRow).getByRole("button", { expanded: false }));
+    expect(permRow).toHaveAttribute("data-selected", "true");
+    expect(within(section).getByTestId("alert-action-message_help_fixture_1")).toBeInTheDocument();
+
+    // 1. Live observer push while continuously connected (NO reconnect):
+    //    - Page 1 noisy alert increments 42 -> 46
+    //    - Page 2 removes expired message_help_fixture_1 and marks message_health_legacy_003 read
+    const noisyGroupId = (currentPage1[0].alert as JSONObject).group_id as string;
+    currentPage1 = currentPage1.map((msg, idx) => {
+      if (idx !== 0) return msg;
+      return {
+        ...msg,
+        alert: {
+          ...(msg.alert as JSONObject),
+          occurrence_count: 46,
+          last_seen_at: 1700005062,
+        },
+      };
+    });
+    currentPage2 = currentPage2
+      .filter((m) => m.id !== "message_help_fixture_1")
+      .map((m) =>
+        m.id === "message_health_legacy_003"
+          ? { ...m, revision: 2, read_at: 1700005200 }
+          : m,
+      );
+
+    act(() => {
+      const inboxQ: ReadQuery = { kind: "inbox", limit: 50 };
+      emitWs({
+        type: "observation",
+        event: {
+          type: "snapshot",
+          queryKey: queryKey(inboxQ),
+          query: inboxQ,
+          response: {
+            data: { items: currentPage1, next_cursor: currentPage1Cursor },
+            warnings: [],
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(within(section).getByTestId(`alert-occurrence-count-${noisyGroupId}`)).toHaveTextContent("×46");
+      expect(within(section).queryByTestId("alert-action-message_help_fixture_1")).toBeNull();
+    });
+
+    // Removed expired page-2 item disappears; read page-2 item drops from unread counts; surviving selected row stays selected/expanded
+    expect(within(section).getByTestId("alerts-group-count")).toHaveTextContent("7 groups");
+    expect(within(section).getByTestId("alerts-unread-items-count")).toHaveTextContent("6 unread items");
+    expect(within(section).getByTestId("alerts-unread-groups-count")).toHaveTextContent("5 unread groups");
+    const permRowAfterLive = within(section).getByTestId(permTestId);
+    expect(permRowAfterLive).toHaveAttribute("data-selected", "true");
+    expect(within(permRowAfterLive).getByRole("button", { expanded: true })).toBeInTheDocument();
+
+    // 2. Disconnect + reconnect after all page-2 items were handled/expired (page 1 next_cursor becomes null)
+    currentPage2 = [];
+    currentPage1Cursor = null;
+
+    act(() => {
+      emitWs({ type: "observation", event: { type: "connection", live: false } });
+    });
+    act(() => {
+      emitWs({ type: "observation", event: { type: "connection", live: true } });
+    });
+
+    await waitFor(() => {
+      expect(within(section).getByTestId("alerts-group-count")).toHaveTextContent("3 groups");
+    });
+    expect(within(section).queryByTestId("alert-action-message_perm_fixture_1")).toBeNull();
+    expect(within(section).queryByTestId("alerts-load-more")).toBeNull();
+    expect(mutateCalls).toHaveLength(0);
+  });
+
+  it("preserves legacy row identity, selection, expansion, and DOM focus when an earlier legacy alert arrives in the same five-minute window", async () => {
+    const fx = loadSharedFixtures();
+    const base = 1700060000;
+    const laterLegacy: JSONObject = {
+      id: "message_legacy_focus_later",
+      sender_id: fx.actors.worker_a,
+      recipient_id: fx.actors.founder,
+      origin: "service",
+      kind: "health",
+      urgent: true,
+      state: "pending",
+      created_at: base + 120,
+      revision: 1,
+      body: `Foundation server health observation for ${fx.actors.worker_a}: active incident (incident_focus_2). Reason: controller-error. Current task scope: ${fx.actors.task_1}.`,
+    };
+    const earlierLegacy: JSONObject = {
+      id: "message_legacy_focus_earlier",
+      sender_id: fx.actors.worker_a,
+      recipient_id: fx.actors.founder,
+      origin: "service",
+      kind: "health",
+      urgent: true,
+      state: "pending",
+      created_at: base,
+      revision: 1,
+      body: `Foundation server health observation for ${fx.actors.worker_a}: active incident (incident_focus_1). Reason: controller-error. Current task scope: ${fx.actors.task_1}.`,
+    };
+
+    let currentPage1: JSONObject[] = [laterLegacy];
+
+    const { mutateCalls } = setupMessagesAlertHarness({
+      fx,
+      getPage1: () => currentPage1,
+      getPage2: () => [earlierLegacy],
+      getPage1NextCursor: () => "cursor_page_2",
+    });
+
+    render(<App />);
+    await openMessagesWorkspace();
+
+    const section = await screen.findByTestId("agent-alerts-section");
+    const rowBefore = within(section).getAllByRole("listitem")[0];
+    const rowTestId = rowBefore.getAttribute("data-testid")!;
+    const groupId = rowTestId.replace("alert-group-row-", "");
+    const toggleBtnBefore = within(rowBefore).getByRole("button", { expanded: false });
+
+    // Select, expand, and focus the legacy alert row
+    fireEvent.click(toggleBtnBefore);
+    toggleBtnBefore.focus();
+    expect(document.activeElement).toBe(toggleBtnBefore);
+    expect(rowBefore).toHaveAttribute("data-selected", "true");
+    expect(toggleBtnBefore).toHaveAttribute("aria-expanded", "true");
+    expect(within(rowBefore).getByTestId(`alert-occurrence-count-${groupId}`)).toHaveTextContent("×1");
+
+    // Earlier equivalent legacy record arrives via live snapshot push while row toggle holds keyboard focus
+    currentPage1 = [laterLegacy, earlierLegacy];
+    act(() => {
+      const inboxQ: ReadQuery = { kind: "inbox", limit: 50 };
+      emitWs({
+        type: "observation",
+        event: {
+          type: "snapshot",
+          queryKey: queryKey(inboxQ),
+          query: inboxQ,
+          response: {
+            data: { items: currentPage1, next_cursor: null },
+            warnings: [],
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(within(section).getByTestId(`alert-occurrence-count-${groupId}`)).toHaveTextContent("×2");
+    });
+
+    // Exact same row identity & DOM element (no remount), preserved selection/expansion/focus
+    const rowAfter = within(section).getByTestId(rowTestId);
+    const toggleBtnAfter = within(rowAfter).getByRole("button", { expanded: true });
+    expect(rowAfter).toBe(rowBefore);
+    expect(toggleBtnAfter).toBe(toggleBtnBefore);
+    expect(document.activeElement).toBe(toggleBtnBefore);
+    expect(rowAfter).toHaveAttribute("data-selected", "true");
+    expect(within(rowAfter).getByRole("region")).toBeInTheDocument();
     expect(mutateCalls).toHaveLength(0);
   });
 });

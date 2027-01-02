@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import type { JSONObject } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import type { AlertGroupItem } from "@shared/alertGrouping";
 import { groupAlertMessages } from "@shared/alertGrouping";
 import { getManualWriteEligibility } from "@shared/writePolicy";
 import { snapshotBindingKey, useApp } from "../state/AppContext";
@@ -72,6 +73,10 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   const [extraNextCursor, setExtraNextCursor] = useState<string | null | undefined>(undefined);
   const [loadingMoreAlerts, setLoadingMoreAlerts] = useState(false);
   const alertBindingKeyRef = useRef<string | null>(snapshotBindingKey(snapshot));
+  const loadedExtraPageCountRef = useRef(0);
+  const inboxRefreshSeqRef = useRef(0);
+  const lastHandledPage1SeqRef = useRef<number | undefined>(undefined);
+  const previousLegacyGroupsRef = useRef<AlertGroupItem[]>([]);
 
   // New conversation modal fields
   const [newRoomKind, setNewRoomKind] = useState<"direct" | "group" | "project">("direct");
@@ -114,15 +119,85 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     }
   }, [roomNavigationSeq]);
 
+  const walkExtraInboxPages = useCallback(
+    async (
+      startCursor: string | null,
+      targetCount: number,
+      refreshSeq: number,
+      bindingAtStart: string | null,
+    ) => {
+      if (targetCount <= 0) {
+        if (
+          inboxRefreshSeqRef.current === refreshSeq &&
+          alertBindingKeyRef.current === bindingAtStart
+        ) {
+          loadedExtraPageCountRef.current = 0;
+          setExtraInboxPages([]);
+          setExtraNextCursor(undefined);
+        }
+        return;
+      }
+      const pages: JSONObject[][] = [];
+      let cursor: string | null = startCursor;
+      for (let i = 0; i < targetCount && cursor; i += 1) {
+        const res = await loadResource({ kind: "inbox", limit: 50, cursor });
+        if (
+          inboxRefreshSeqRef.current !== refreshSeq ||
+          alertBindingKeyRef.current !== bindingAtStart
+        ) {
+          return;
+        }
+        if (res.failure) {
+          return;
+        }
+        pages.push(extractItems(res.value));
+        cursor = asString(asObject(res.value)?.next_cursor) ?? null;
+      }
+      if (
+        inboxRefreshSeqRef.current !== refreshSeq ||
+        alertBindingKeyRef.current !== bindingAtStart
+      ) {
+        return;
+      }
+      loadedExtraPageCountRef.current = pages.length;
+      setExtraInboxPages(pages);
+      setExtraNextCursor(pages.length > 0 ? cursor : undefined);
+    },
+    [loadResource],
+  );
+
   useEffect(() => {
     void loadResource({ kind: "rooms" });
-    void loadResource({ kind: "inbox", limit: 50 });
-  }, [loadResource, reconnectVersion]);
+    const refreshSeq = ++inboxRefreshSeqRef.current;
+    const bindingAtStart = alertBindingKeyRef.current;
+    void (async () => {
+      const page1Res = await loadResource({ kind: "inbox", limit: 50 });
+      if (
+        inboxRefreshSeqRef.current !== refreshSeq ||
+        alertBindingKeyRef.current !== bindingAtStart ||
+        page1Res.failure
+      ) {
+        return;
+      }
+      if (page1Res.receivedSeq !== undefined) {
+        lastHandledPage1SeqRef.current = page1Res.receivedSeq;
+      }
+      const freshPage1Cursor = asString(asObject(page1Res.value)?.next_cursor) ?? null;
+      const targetExtraPages = loadedExtraPageCountRef.current;
+      if (targetExtraPages > 0) {
+        await walkExtraInboxPages(freshPage1Cursor, targetExtraPages, refreshSeq, bindingAtStart);
+      }
+    })();
+  }, [loadResource, reconnectVersion, walkExtraInboxPages]);
 
   const currentBindingKey = snapshotBindingKey(snapshot);
   useEffect(() => {
     if (alertBindingKeyRef.current !== currentBindingKey) {
       alertBindingKeyRef.current = currentBindingKey;
+      inboxRefreshSeqRef.current += 1;
+      loadedExtraPageCountRef.current = 0;
+      lastHandledPage1SeqRef.current = undefined;
+      previousLegacyGroupsRef.current = [];
       setExtraInboxPages([]);
       setExtraNextCursor(undefined);
       setSelectedAlertGroupId(null);
@@ -139,13 +214,71 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   const activeAlertNextCursor =
     extraNextCursor !== undefined ? extraNextCursor : page1NextCursor;
 
+  useEffect(() => {
+    const seq = inboxPage1State.receivedSeq;
+    if (seq === undefined || seq === lastHandledPage1SeqRef.current) {
+      return;
+    }
+    lastHandledPage1SeqRef.current = seq;
+    const targetExtraPages = loadedExtraPageCountRef.current;
+    if (targetExtraPages <= 0) {
+      return;
+    }
+    const refreshSeq = ++inboxRefreshSeqRef.current;
+    const bindingAtStart = alertBindingKeyRef.current;
+    void walkExtraInboxPages(page1NextCursor, targetExtraPages, refreshSeq, bindingAtStart);
+  }, [inboxPage1State.receivedSeq, page1NextCursor, walkExtraInboxPages]);
+
+  const preferredAlertGroupIds = useMemo(() => {
+    const ids = new Set<string>(expandedAlertGroupIds);
+    if (selectedAlertGroupId) ids.add(selectedAlertGroupId);
+    return ids;
+  }, [selectedAlertGroupId, expandedAlertGroupIds]);
+
   const alertSummary = useMemo(
     () =>
       groupAlertMessages([inboxPage1Items, ...extraInboxPages], {
         viewerId: snapshot.actor?.id,
+        previousGroups:
+          alertBindingKeyRef.current === currentBindingKey
+            ? previousLegacyGroupsRef.current
+            : undefined,
+        preferredGroupIds: preferredAlertGroupIds,
       }),
-    [inboxPage1Items, extraInboxPages, snapshot.actor?.id],
+    [
+      inboxPage1Items,
+      extraInboxPages,
+      snapshot.actor?.id,
+      currentBindingKey,
+      preferredAlertGroupIds,
+    ],
   );
+
+  useEffect(() => {
+    previousLegacyGroupsRef.current = alertSummary.groups.filter((g) => g.isLegacyUngrouped);
+    const validIds = new Set(alertSummary.groups.map((g) => g.groupId));
+    const remap = alertSummary.reconciledGroupIds;
+    setSelectedAlertGroupId((prev) => {
+      if (!prev) return prev;
+      const mapped = remap[prev] ?? prev;
+      return validIds.has(mapped) ? mapped : null;
+    });
+    setExpandedAlertGroupIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        const mapped = remap[id] ?? id;
+        if (mapped !== id) changed = true;
+        if (validIds.has(mapped)) {
+          next.add(mapped);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [alertSummary]);
 
   const handleSelectAndToggleAlertGroup = useCallback((groupId: string) => {
     // Passive viewing: selecting or expanding an alert group never marks read or mutates disposition.
@@ -163,14 +296,22 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
 
   const handleLoadMoreAlerts = useCallback(async () => {
     if (!activeAlertNextCursor || loadingMoreAlerts) return;
+    const refreshSeq = ++inboxRefreshSeqRef.current;
+    const bindingAtStart = alertBindingKeyRef.current;
     setLoadingMoreAlerts(true);
     try {
       const res = await loadResource({ kind: "inbox", limit: 50, cursor: activeAlertNextCursor });
+      if (
+        inboxRefreshSeqRef.current !== refreshSeq ||
+        alertBindingKeyRef.current !== bindingAtStart ||
+        res.failure
+      ) {
+        return;
+      }
       const items = extractItems(res.value);
       const nextCursor = asString(asObject(res.value)?.next_cursor) ?? null;
-      if (items.length > 0) {
-        setExtraInboxPages((prev) => [...prev, items]);
-      }
+      loadedExtraPageCountRef.current += 1;
+      setExtraInboxPages((prev) => [...prev, items]);
       setExtraNextCursor(nextCursor);
     } finally {
       setLoadingMoreAlerts(false);

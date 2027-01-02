@@ -235,4 +235,228 @@ describe("shared alert grouping contract", () => {
     });
     expect(kFounder.semanticKey).not.toBe(kDelegate.semanticKey);
   });
+
+  it("keeps distinct legacy service actions and unidentified health notices separate without attributing self-addressed notices to the recipient", () => {
+    const base = 1700030000;
+    const founder = fx.actors.founder;
+    const workerA = fx.actors.worker_a;
+    const workerB = fx.actors.worker_b;
+    const project1 = fx.actors.project_1;
+    const task1 = fx.actors.task_1;
+    const task2 = "task_22222222222222222222222222222222";
+
+    const legacyMessages: JSONObject[] = [
+      // Two supervision notices for different workers (sender_id === recipient_id === founder)
+      {
+        id: "health_sup_worker_a_1",
+        sender_id: founder,
+        recipient_id: founder,
+        origin: "service",
+        kind: "health",
+        urgent: true,
+        state: "pending",
+        created_at: base,
+        body: `Worker @${workerA} has waiting work with no completed action for 1800 seconds. Check progress and arrange independent coverage within existing authority. Check project @${project1}.`,
+      },
+      {
+        id: "health_sup_worker_a_2",
+        sender_id: founder,
+        recipient_id: founder,
+        origin: "service",
+        kind: "health",
+        urgent: true,
+        state: "pending",
+        created_at: base + 60,
+        body: `Worker @${workerA} has waiting work with no completed action for 1860 seconds. Check progress and arrange independent coverage within existing authority. Check project @${project1}.`,
+      },
+      {
+        id: "health_sup_worker_b_1",
+        sender_id: founder,
+        recipient_id: founder,
+        origin: "service",
+        kind: "health",
+        urgent: true,
+        state: "pending",
+        created_at: base + 20,
+        body: `Worker @${workerB} has waiting work with no completed action for 1820 seconds. Check progress and arrange independent coverage within existing authority. Check project @${project1}.`,
+      },
+      // Project attention notice
+      {
+        id: "health_proj_attn_1",
+        sender_id: founder,
+        recipient_id: founder,
+        origin: "service",
+        kind: "health",
+        urgent: true,
+        state: "pending",
+        created_at: base + 30,
+        body: `Foundation project @${project1} needs attention. Check readiness review on @${task1} and the remaining project queue. Pending approval.`,
+      },
+      // Task escalation notices for two different tasks
+      {
+        id: "health_esc_task_1",
+        sender_id: founder,
+        recipient_id: founder,
+        origin: "service",
+        kind: "health",
+        urgent: true,
+        state: "pending",
+        created_at: base + 40,
+        body: `Foundation escalation for @${task1} in @${project1}. The task has been waiting in blocked since 2027-01-01T00:00:00Z. Review the task and its outstanding decisions before intervening.`,
+      },
+      {
+        id: "health_esc_task_2",
+        sender_id: founder,
+        recipient_id: founder,
+        origin: "service",
+        kind: "health",
+        urgent: true,
+        state: "pending",
+        created_at: base + 45,
+        body: `Foundation escalation for @${task2} in @${project1}. The task has been waiting in blocked since 2027-01-01T00:00:00Z. Review the task and its outstanding decisions before intervening.`,
+      },
+      // Automatic recovery review notice
+      {
+        id: "health_rec_review_1",
+        sender_id: founder,
+        recipient_id: founder,
+        origin: "service",
+        kind: "health",
+        urgent: true,
+        state: "pending",
+        created_at: base + 50,
+        body: `Automatic recovery needs review in @${project1} for @${task1}, @${task2}. An inspection could not establish safe continuation.`,
+      },
+      // Two responsibility handoffs (always distinct)
+      {
+        id: "health_handoff_1",
+        sender_id: founder,
+        recipient_id: founder,
+        origin: "service",
+        kind: "health",
+        urgent: true,
+        state: "pending",
+        created_at: base + 55,
+        body: `Responsibility resp_1 changed in @${project1}. Review the linked tasks and coordinate unfinished work. @${task1} (active)`,
+      },
+      {
+        id: "health_handoff_2",
+        sender_id: founder,
+        recipient_id: founder,
+        origin: "service",
+        kind: "health",
+        urgent: true,
+        state: "pending",
+        created_at: base + 56,
+        body: `Responsibility resp_1 changed in @${project1}. Review the linked tasks and coordinate unfinished work. @${task2} (active)`,
+      },
+      // Two unidentified legacy service health notices (must NOT merge or blame founder)
+      {
+        id: "health_unidentified_1",
+        sender_id: founder,
+        recipient_id: founder,
+        origin: "service",
+        kind: "health",
+        urgent: true,
+        state: "pending",
+        created_at: base + 70,
+        body: "Custom legacy service check A requires Founder inspection.",
+      },
+      {
+        id: "health_unidentified_2",
+        sender_id: founder,
+        recipient_id: founder,
+        origin: "service",
+        kind: "health",
+        urgent: true,
+        state: "pending",
+        created_at: base + 75,
+        body: "Custom legacy service check B requires Founder inspection.",
+      },
+    ];
+
+    const summary = groupAlertMessages(legacyMessages, { viewerId: founder });
+    // 11 source messages -> only workerA supervision (2) coalesces -> 10 distinct groups
+    expect(summary.totalSourceItems).toBe(11);
+    expect(summary.totalGroups).toBe(10);
+
+    // No self-addressed service notice may ever attribute affectedAgentId to Founder
+    for (const group of summary.groups) {
+      expect(group.affectedAgentId).not.toBe(founder);
+    }
+
+    const supWorkerA = summary.groups.find((g) => g.affectedAgentId === workerA && g.cause === "work-stalled");
+    const supWorkerB = summary.groups.find((g) => g.affectedAgentId === workerB && g.cause === "work-stalled");
+    expect(supWorkerA?.occurrenceCount).toBe(2);
+    expect(supWorkerB?.occurrenceCount).toBe(1);
+
+    const projAttn = summary.groups.find((g) => g.primaryMessageId === "health_proj_attn_1");
+    expect(projAttn?.cause).toBe("project-attention:readiness-review");
+    expect(projAttn?.projectId).toBe(project1);
+    expect(projAttn?.taskId).toBe(task1);
+    expect(projAttn?.affectedAgentId).toBe("");
+
+    const escalations = summary.groups.filter((g) => g.cause === "task-escalation");
+    expect(escalations).toHaveLength(2);
+    expect(escalations.map((g) => g.taskId).sort()).toEqual([task1, task2].sort());
+
+    const recReview = summary.groups.find((g) => g.cause === "recovery-review");
+    expect(recReview?.projectId).toBe(project1);
+    expect(recReview?.severity).toBe("critical");
+
+    const handoffs = summary.groups.filter((g) => g.cause === "responsibility-handoff");
+    expect(handoffs).toHaveLength(2);
+
+    const unidentified = summary.groups.filter((g) => g.episodeKey.startsWith("legacy:unidentified:"));
+    expect(unidentified).toHaveLength(2);
+    expect(unidentified.every((g) => g.occurrenceCount === 1 && g.affectedAgentId === "")).toBe(true);
+  });
+
+  it("preserves legacy group identity when an earlier equivalent record arrives inside the same five-minute window", () => {
+    const base = 1700040000;
+    const laterMsg: JSONObject = {
+      id: "message_legacy_later",
+      sender_id: fx.actors.worker_a,
+      recipient_id: fx.actors.founder,
+      origin: "service",
+      kind: "health",
+      urgent: true,
+      state: "pending",
+      created_at: base + 100,
+      revision: 1,
+      body: `Foundation server health observation for ${fx.actors.worker_a}: active incident (incident_later). Reason: controller-error. Current task scope: ${fx.actors.task_1}.`,
+    };
+    const earlierMsg: JSONObject = {
+      id: "message_legacy_earlier",
+      sender_id: fx.actors.worker_a,
+      recipient_id: fx.actors.founder,
+      origin: "service",
+      kind: "health",
+      urgent: true,
+      state: "pending",
+      created_at: base,
+      revision: 1,
+      body: `Foundation server health observation for ${fx.actors.worker_a}: active incident (incident_earlier). Reason: controller-error. Current task scope: ${fx.actors.task_1}.`,
+    };
+
+    const initial = groupAlertMessages([laterMsg], { viewerId: fx.actors.founder });
+    expect(initial.totalGroups).toBe(1);
+    const initialGroupId = initial.groups[0].groupId;
+
+    const updated = groupAlertMessages([laterMsg, earlierMsg], {
+      viewerId: fx.actors.founder,
+      previousGroups: initial.groups,
+      preferredGroupIds: new Set([initialGroupId]),
+    });
+
+    expect(updated.totalGroups).toBe(1);
+    expect(updated.groups[0].groupId).toBe(initialGroupId);
+    expect(updated.groups[0].occurrenceCount).toBe(2);
+    expect(updated.groups[0].firstSeenAt).toBe(base);
+    expect(updated.groups[0].lastSeenAt).toBe(base + 100);
+    expect(updated.groups[0].sourceMessageIds.sort()).toEqual([
+      "message_legacy_earlier",
+      "message_legacy_later",
+    ]);
+  });
 });

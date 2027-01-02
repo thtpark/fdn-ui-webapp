@@ -92,7 +92,7 @@ export const AlertGroupList: React.FC<AlertGroupListProps> = ({
   loadingMore = false,
   onLoadMore,
 }) => {
-  if (summary.totalGroups === 0) {
+  if (summary.totalGroups === 0 && !hasMore) {
     return null;
   }
 
@@ -148,6 +148,16 @@ export const AlertGroupList: React.FC<AlertGroupListProps> = ({
           aria-label="Grouped agent alerts"
           className="alert-groups-list"
         >
+          {summary.groups.length === 0 && (
+            <div
+              className="small muted"
+              data-testid="alerts-empty-page"
+              style={{ padding: "6px 8px" }}
+            >
+              No alerts in the loaded inbox pages yet. Load older inbox pages to check for alerts
+              or handoffs.
+            </div>
+          )}
           {summary.groups.map((group) => {
             const isExpanded = expandedGroupIds.has(group.groupId);
             const isSelected = selectedGroupId === group.groupId;

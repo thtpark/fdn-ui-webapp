@@ -84,6 +84,13 @@ export interface AlertGroupingSummary {
   unreadItems: number;
   totalOccurrences: number;
   protectedHandoffCount: number;
+  reconciledGroupIds: Record<string, string>;
+}
+
+export interface GroupAlertMessagesOptions {
+  viewerId?: string;
+  previousGroups?: readonly AlertGroupItem[];
+  preferredGroupIds?: ReadonlySet<string>;
 }
 
 // Pure synchronous FIPS 180-4 SHA-256 over UTF-8 bytes so browser, Electron,
@@ -504,18 +511,22 @@ interface LegacyInference {
   taskId?: string;
   projectId?: string;
   summary: string;
+  preserveDistinct: boolean;
 }
 
 function inferLegacyAlertFields(msg: JSONObject, viewerId: string): LegacyInference {
   const id = (asString(msg.id) ?? "").trim();
   const kind = (asString(msg.kind) ?? "").trim().toLowerCase();
   const body = asString(msg.body) ?? "";
+  const createdAt = asNumber(msg.created_at) ?? 0;
   const recipientId = (asString(msg.recipient_id) ?? asString(msg.to) ?? viewerId).trim();
   const senderId = (asString(msg.sender_id) ?? asString(msg.from) ?? "").trim();
+  const nonSelfSenderId = senderId && senderId !== recipientId ? senderId : "";
   const recipientScope = alertRecipientScope(recipientId, "private");
+  const urgent = asBool(msg.urgent) === true;
 
   if (isProtectedAlertMessage(msg)) {
-    const action = extractProtectedAction(msg, senderId);
+    const action = extractProtectedAction(msg, nonSelfSenderId || senderId);
     const provider = action?.provider?.trim().toLowerCase();
     const purpose = action?.purpose?.trim().toLowerCase();
     const causeBase = kind || (asObject(msg.help_scope) ? "authentication" : "protected-handoff");
@@ -528,7 +539,7 @@ function inferLegacyAlertFields(msg: JSONObject, viewerId: string): LegacyInfere
         : `notice:${id}`;
     const { semanticKey } = canonicalAlertSemanticKey({
       recipientScope,
-      affectedAgentId: senderId,
+      affectedAgentId: nonSelfSenderId || senderId,
       cause,
       episodeKey,
       taskOrAction,
@@ -537,7 +548,7 @@ function inferLegacyAlertFields(msg: JSONObject, viewerId: string): LegacyInfere
     });
     return {
       recipientScope,
-      affectedAgentId: senderId,
+      affectedAgentId: nonSelfSenderId || senderId,
       cause,
       episodeKey,
       taskOrAction,
@@ -547,72 +558,223 @@ function inferLegacyAlertFields(msg: JSONObject, viewerId: string): LegacyInfere
       taskId: action?.taskId,
       projectId: action?.projectId,
       summary: action?.reason || body.slice(0, 160),
+      preserveDistinct: true,
     };
   }
 
-  // Legacy ungrouped health/service alert: infer structured semantic dimensions
-  // without matching volatile timestamps or per-retry incident IDs.
-  const agentMatch = body.match(/observation for ([A-Za-z0-9_:-]+):/i);
-  const affectedAgentId = senderId || (agentMatch ? agentMatch[1].trim() : "");
-  const reasonMatch = body.match(/Reason:\s*([^.;\n]+)/i);
-  const cause = (reasonMatch ? reasonMatch[1].trim().toLowerCase() : kind || "health");
-  const taskMatch = body.match(/Current task scope:\s*([^.;\n]+)/i);
-  const rawTaskScope = taskMatch ? taskMatch[1].trim() : "";
-  const taskId = rawTaskScope.startsWith("task_") ? rawTaskScope : undefined;
-  const taskOrAction = taskId
-    ? `task:${taskId}`
-    : rawTaskScope || (affectedAgentId ? `agent:${affectedAgentId}` : "");
-  const incidentMatch = body.match(/\((incident_[^)\s]+)\)/);
-  const incidentId = incidentMatch ? incidentMatch[1] : undefined;
-  const urgent = asBool(msg.urgent) === true;
-  const isResolved =
-    /observed recovery or transition/i.test(body) ||
-    (!urgent && cause === "within-phase-deadline");
+  const buildInference = (params: {
+    affectedAgentId: string;
+    cause: string;
+    episodeKey: string;
+    taskOrAction: string;
+    severity: AlertSeverity;
+    actionableState: AlertActionableState;
+    incidentId?: string;
+    taskId?: string;
+    projectId?: string;
+    summary: string;
+    preserveDistinct: boolean;
+  }): LegacyInference => {
+    const { semanticKey } = canonicalAlertSemanticKey({
+      recipientScope,
+      affectedAgentId: params.affectedAgentId,
+      cause: params.cause,
+      episodeKey: params.episodeKey,
+      taskOrAction: params.taskOrAction,
+      severity: params.severity,
+      actionableState: params.actionableState,
+    });
+    return {
+      recipientScope,
+      ...params,
+      semanticKey,
+    };
+  };
 
-  let severity: AlertSeverity;
-  let actionableState: AlertActionableState;
-  if (isResolved) {
-    severity = "info";
-    actionableState = "resolved";
-  } else if (
-    cause.startsWith("invocation-uncertain") ||
-    cause.startsWith("authentication-required")
-  ) {
-    severity = "critical";
-    actionableState = "action-required";
-  } else {
-    severity = urgent ? "warning" : "info";
-    actionableState = "active";
+  // 1. Legacy health monitor observation (Foundation server health observation for <agent>: ... Reason: <reason>.)
+  const obsAgentMatch = body.match(/observation for ([A-Za-z0-9_:-]+):/i);
+  const reasonMatch = body.match(/Reason:\s*([^.;\n]+)/i);
+  if (obsAgentMatch && reasonMatch) {
+    const affectedAgentId = obsAgentMatch[1].trim() || nonSelfSenderId;
+    const cause = reasonMatch[1].trim().toLowerCase();
+    const taskMatch = body.match(/Current task scope:\s*([^.;\n]+)/i);
+    const rawTaskScope = taskMatch ? taskMatch[1].trim() : "";
+    const taskId = rawTaskScope.startsWith("task_") ? rawTaskScope : undefined;
+    const taskOrAction = taskId
+      ? `task:${taskId}`
+      : rawTaskScope || (affectedAgentId ? `agent:${affectedAgentId}` : "");
+    const incidentMatch = body.match(/\((incident_[^)\s]+)\)/);
+    const incidentId = incidentMatch ? incidentMatch[1] : undefined;
+    const isResolved =
+      /observed recovery or transition/i.test(body) ||
+      (!urgent && cause === "within-phase-deadline");
+
+    let severity: AlertSeverity;
+    let actionableState: AlertActionableState;
+    if (isResolved) {
+      severity = "info";
+      actionableState = "resolved";
+    } else if (
+      cause.startsWith("invocation-uncertain") ||
+      cause.startsWith("authentication-required")
+    ) {
+      severity = "critical";
+      actionableState = "action-required";
+    } else {
+      severity = urgent ? "warning" : "info";
+      actionableState = "active";
+    }
+
+    return buildInference({
+      affectedAgentId,
+      cause,
+      episodeKey: `legacy:${kind || "health"}:${taskOrAction || affectedAgentId || "general"}`,
+      taskOrAction,
+      severity,
+      actionableState,
+      incidentId,
+      taskId,
+      summary: incidentId
+        ? `${isResolved ? "recovered" : "active"} incident (${incidentId}): ${cause}`
+        : `${isResolved ? "recovered" : "active"}: ${cause}`,
+      preserveDistinct: false,
+    });
   }
 
-  const episodeKey = `legacy:${kind || "health"}:${taskOrAction || affectedAgentId || "general"}`;
-  const { semanticKey } = canonicalAlertSemanticKey({
-    recipientScope,
-    affectedAgentId,
-    cause,
-    episodeKey,
-    taskOrAction,
-    severity,
-    actionableState,
+  // 2. Legacy work supervision notice (Worker @<agent> has waiting work with no completed action ...)
+  const supervisionMatch = body.match(
+    /^Worker @([A-Za-z0-9_:-]+) has waiting work with no completed action/i,
+  );
+  if (supervisionMatch) {
+    const affectedAgentId = supervisionMatch[1].trim();
+    const projectMatch = body.match(/Check project @([A-Za-z0-9_:-]+)/i);
+    const projectId = projectMatch ? projectMatch[1].trim() : undefined;
+    const taskOrAction = projectId
+      ? `project:${projectId}:agent:${affectedAgentId}`
+      : `agent:${affectedAgentId}`;
+    return buildInference({
+      affectedAgentId,
+      cause: "work-stalled",
+      episodeKey: `legacy:work-stalled:${taskOrAction}`,
+      taskOrAction,
+      severity: urgent ? "critical" : "warning",
+      actionableState: "action-required",
+      projectId,
+      summary: body.slice(0, 160),
+      preserveDistinct: false,
+    });
+  }
+
+  // 3. Legacy project attention notice (Foundation project @<project> needs attention. Check <duty> on @<task> ...)
+  const projectAttentionMatch = body.match(
+    /^Foundation project @([A-Za-z0-9_:-]+) needs attention\.\s*Check ([^\n]+?) on @([A-Za-z0-9_:-]+)/i,
+  );
+  if (projectAttentionMatch) {
+    const projectId = projectAttentionMatch[1].trim();
+    const duty = projectAttentionMatch[2].trim().toLowerCase().replace(/\s+/g, "-");
+    const taskId = projectAttentionMatch[3].trim();
+    const cause = `project-attention:${duty}`;
+    return buildInference({
+      affectedAgentId: "",
+      cause,
+      episodeKey: `legacy:project-attention:${projectId}:${taskId}:${duty}`,
+      taskOrAction: `task:${taskId}`,
+      severity: urgent ? "warning" : "info",
+      actionableState: "action-required",
+      taskId,
+      projectId,
+      summary: body.slice(0, 160),
+      preserveDistinct: false,
+    });
+  }
+
+  // 4. Legacy task escalation notice (Foundation escalation for @<task> in @<project>. ...)
+  const taskEscalationMatch = body.match(
+    /^Foundation escalation for @([A-Za-z0-9_:-]+) in @([A-Za-z0-9_:-]+)\./i,
+  );
+  if (taskEscalationMatch) {
+    const taskId = taskEscalationMatch[1].trim();
+    const projectId = taskEscalationMatch[2].trim();
+    return buildInference({
+      affectedAgentId: "",
+      cause: "task-escalation",
+      episodeKey: `legacy:task-escalation:${projectId}:${taskId}`,
+      taskOrAction: `task:${taskId}`,
+      severity: "critical",
+      actionableState: "action-required",
+      taskId,
+      projectId,
+      summary: body.slice(0, 160),
+      preserveDistinct: false,
+    });
+  }
+
+  // 5. Legacy automatic recovery review notice (Automatic recovery needs review in @<project> for @<task>...)
+  const recoveryReviewMatch = body.match(
+    /^Automatic recovery needs review in @([A-Za-z0-9_:-]+) for ([^.\n]+)\./i,
+  );
+  if (recoveryReviewMatch) {
+    const projectId = recoveryReviewMatch[1].trim();
+    const mentionedTasks = Array.from(recoveryReviewMatch[2].matchAll(/@([A-Za-z0-9_:-]+)/g))
+      .map((m) => m[1].trim())
+      .filter(Boolean);
+    const uniqueTasks = Array.from(new Set(mentionedTasks)).sort();
+    const taskId = uniqueTasks[0];
+    const hasTasks = uniqueTasks.length > 0;
+    const taskOrAction = hasTasks
+      ? `project:${projectId}:tasks:${uniqueTasks.join(",")}`
+      : `project:${projectId}`;
+    const fallbackToken = id || `anon:${createdAt}:${sha256Hex(body).slice(0, 16)}`;
+    return buildInference({
+      affectedAgentId: "",
+      cause: "recovery-review",
+      episodeKey: hasTasks
+        ? `legacy:recovery-review:${projectId}:${uniqueTasks.join(",")}`
+        : `legacy:recovery-review:${fallbackToken}`,
+      taskOrAction,
+      severity: "critical",
+      actionableState: "action-required",
+      taskId,
+      projectId,
+      summary: body.slice(0, 160),
+      preserveDistinct: !hasTasks,
+    });
+  }
+
+  // 6. Legacy responsibility handoff notice (Responsibility <id> changed in @<project>. ...)
+  const handoffMatch = body.match(
+    /^Responsibility ([A-Za-z0-9_:-]+) changed in @([A-Za-z0-9_:-]+)\./i,
+  );
+  if (handoffMatch) {
+    const responsibilityId = handoffMatch[1].trim();
+    const projectId = handoffMatch[2].trim();
+    const fallbackToken = id || `${responsibilityId}:${projectId}:${sha256Hex(body).slice(0, 16)}`;
+    return buildInference({
+      affectedAgentId: "",
+      cause: "responsibility-handoff",
+      episodeKey: `legacy:responsibility-handoff:${fallbackToken}`,
+      taskOrAction: `responsibility:${responsibilityId}`,
+      severity: urgent ? "warning" : "info",
+      actionableState: "action-required",
+      projectId,
+      summary: body.slice(0, 160),
+      preserveDistinct: true,
+    });
+  }
+
+  // 7. Conservative fallback: keep unidentified legacy service notices distinct and
+  // never attribute self-addressed notices (sender_id === recipient_id) to the recipient.
+  const fallbackToken = id || `anon:${createdAt}:${sha256Hex(body).slice(0, 16)}`;
+  return buildInference({
+    affectedAgentId: nonSelfSenderId,
+    cause: kind || "health",
+    episodeKey: `legacy:unidentified:${fallbackToken}`,
+    taskOrAction: id ? `notice:${id}` : "",
+    severity: urgent ? "warning" : "info",
+    actionableState: urgent ? "action-required" : "active",
+    summary: body.slice(0, 160) || `${kind || "health"} notice`,
+    preserveDistinct: true,
   });
-
-  const summary = incidentId
-    ? `${isResolved ? "recovered" : "active"} incident (${incidentId}): ${cause}`
-    : `${isResolved ? "recovered" : "active"}: ${cause}`;
-
-  return {
-    recipientScope,
-    affectedAgentId,
-    cause,
-    episodeKey,
-    taskOrAction,
-    severity,
-    actionableState,
-    semanticKey,
-    incidentId,
-    taskId,
-    summary,
-  };
 }
 
 function severityRank(severity: AlertSeverity): number {
@@ -641,7 +803,7 @@ export function formatAlertCauseLabel(cause: string): string {
 
 export function groupAlertMessages(
   sources: readonly (JSONObject | readonly JSONObject[])[],
-  options?: { viewerId?: string },
+  options?: GroupAlertMessagesOptions,
 ): AlertGroupingSummary {
   const viewerId = (options?.viewerId ?? "").trim();
   const deduped = deduplicateAlertMessages(sources).filter((msg) => {
@@ -773,6 +935,7 @@ export function groupAlertMessages(
     });
 
     let current: AlertGroupItem | null = null;
+    let currentPreserveDistinct = false;
     for (const entry of entries) {
       const { msg, inferred, createdAt, id } = entry;
       const protectedAction = extractProtectedAction(msg, inferred.affectedAgentId);
@@ -789,6 +952,8 @@ export function groupAlertMessages(
       const canCoalesce =
         current !== null &&
         !current.isProtectedHandoff &&
+        !currentPreserveDistinct &&
+        !inferred.preserveDistinct &&
         protectedAction === null &&
         createdAt >= current.windowStartAt &&
         createdAt < current.windowStartAt + ALERT_WINDOW_SECONDS;
@@ -828,6 +993,7 @@ export function groupAlertMessages(
           taskId: inferred.taskId,
           projectId: inferred.projectId,
         };
+        currentPreserveDistinct = inferred.preserveDistinct;
         legacyGroups.push(current);
       } else {
         current.occurrenceCount += 1;
@@ -845,6 +1011,55 @@ export function groupAlertMessages(
             current.unreadItemCount += 1;
             current.isUnread = true;
           }
+        }
+      }
+    }
+  }
+
+  // Stabilize legacy group IDs when earlier equivalent records arrive inside the
+  // same five-minute window (for example, while loading older inbox pages), so
+  // React rows keep their identity, selection, expansion state, and keyboard focus.
+  const reconciledGroupIds: Record<string, string> = {};
+  const previousLegacyGroups = options?.previousGroups?.filter((g) => g.isLegacyUngrouped) ?? [];
+  if (previousLegacyGroups.length > 0 && legacyGroups.length > 0) {
+    const preferredIds = options?.preferredGroupIds;
+    const claimedIds = new Set<string>();
+    for (const group of legacyGroups) {
+      if (group.sourceMessageIds.length === 0) continue;
+      const memberIds = new Set(group.sourceMessageIds);
+      const matches: Array<{ prev: AlertGroupItem; overlap: number; preferred: boolean }> = [];
+      for (const prev of previousLegacyGroups) {
+        if (prev.semanticKey !== group.semanticKey || claimedIds.has(prev.groupId)) continue;
+        let overlap = 0;
+        for (const msgId of prev.sourceMessageIds) {
+          if (memberIds.has(msgId)) overlap += 1;
+        }
+        if (overlap > 0) {
+          matches.push({
+            prev,
+            overlap,
+            preferred: preferredIds?.has(prev.groupId) === true,
+          });
+        }
+      }
+      if (matches.length === 0) continue;
+      matches.sort((a, b) => {
+        if (a.preferred !== b.preferred) return a.preferred ? -1 : 1;
+        if (a.overlap !== b.overlap) return b.overlap - a.overlap;
+        return a.prev.groupId.localeCompare(b.prev.groupId);
+      });
+      const chosen = matches[0].prev;
+      const computedId = group.groupId;
+      group.groupId = chosen.groupId;
+      claimedIds.add(chosen.groupId);
+      if (computedId !== chosen.groupId) {
+        reconciledGroupIds[computedId] = chosen.groupId;
+      }
+      for (let i = 1; i < matches.length; i += 1) {
+        const absorbedId = matches[i].prev.groupId;
+        claimedIds.add(absorbedId);
+        if (absorbedId !== chosen.groupId) {
+          reconciledGroupIds[absorbedId] = chosen.groupId;
         }
       }
     }
@@ -871,5 +1086,6 @@ export function groupAlertMessages(
     unreadItems,
     totalOccurrences,
     protectedHandoffCount,
+    reconciledGroupIds,
   };
 }

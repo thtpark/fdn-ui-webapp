@@ -880,6 +880,14 @@ export class FoundationLocalServer {
       }
 
       const dispatchMutation = policy.resolvedMutation ?? params.mutation;
+      if (dispatchMutation.kind === "agentRecovery" && !this.availableCommands.includes("agent recover-work")) {
+        return {
+          outcome: "denied",
+          status: 400,
+          error: { code: "prerequisite", message: "Update the connected CLI to use Recover Agent.", retryable: false },
+          snapshot: this.getConnectionSnapshot(),
+        };
+      }
       if (params.operationId !== undefined) {
         try {
           validateOperationId(params.operationId);
@@ -934,6 +942,16 @@ export class FoundationLocalServer {
       const existing = params.operationId
         ? store.listProposals(binding).find((p) => p.id === opId)
         : undefined;
+      if (existing && (existing.mutation.kind === "agentRecovery" || dispatchMutation.kind === "agentRecovery") &&
+          (existing.mutation.kind !== dispatchMutation.kind || existing.mutation.target !== dispatchMutation.target ||
+           existing.mutation.body?.reason !== dispatchMutation.body?.reason)) {
+        return {
+          outcome: "denied",
+          status: 400,
+          error: { code: "invalid", message: "Reconcile the original recovery request without changes.", retryable: false },
+          snapshot: this.getConnectionSnapshot(),
+        };
+      }
       if (dispatchMutation.kind === "noteSet" && !existing) {
         const rawReason = asString(dispatchMutation.body?.reason) ?? "";
         if (validateNoteChangeReason(rawReason)) {

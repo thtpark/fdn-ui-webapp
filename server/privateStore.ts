@@ -163,7 +163,13 @@ export class PrivateStore {
       }
       items.push(rec);
     }
-    return items.sort((a, b) => b.updatedAt - a.updatedAt);
+    const isUnresolved = (state: ProposalRecord["state"]) => state === "uncertain" || state === "sending";
+    return items.sort(
+      (a, b) =>
+        b.updatedAt - a.updatedAt ||
+        Number(isUnresolved(b.state)) - Number(isUnresolved(a.state)) ||
+        b.createdAt - a.createdAt,
+    );
   }
 
   public getDraft(binding: IdentityBinding, draftKey: string): JSONValue | null {

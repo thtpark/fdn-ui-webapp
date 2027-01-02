@@ -665,6 +665,7 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     assistanceRevoke: { prefix: ["assistance", "revoke"], needsTarget: true },
     sessionClose: { prefix: ["session", "change"], needsTarget: true },
     sessionRepair: { prefix: ["agent", "repair"], needsTarget: true },
+    agentRecovery: { prefix: ["agent", "recover-work"], needsTarget: true },
     runtimeReset: { prefix: ["agent", "reset"], needsTarget: true },
     nativeRestart: { prefix: ["agent", "restart"], needsTarget: true },
     localModelInit: { prefix: ["local-model", "init"], needsTarget: true },
@@ -692,6 +693,17 @@ export function buildMutationArguments(mutation: Mutation): { args: string[]; us
     validateTaskVerifyBody(body);
   }
 
+  if (mutation.kind === "agentRecovery") {
+    const reason = asString(body.reason);
+    if (
+      typeof target !== "string" || !target.trim() || target !== target.trim() ||
+      mutation.revision !== undefined || mutation.inspectionID !== undefined || mutation.localFilePath !== undefined ||
+      Object.keys(body).length !== 1 || !reason?.trim() || reason.includes("\0") ||
+      utf8ByteLength(reason) > MAX_CHANGE_REASON_BYTES
+    ) {
+      throw invalidMutationError("Recover Agent accepts only the selected agent and a non-secret reason of at most 8192 bytes.");
+    }
+  }
   const spec = table[mutation.kind];
   if (!spec) {
     throw invalidMutationError(`Unsupported mutation kind: ${String(mutation.kind)}`);

@@ -300,6 +300,7 @@ export type MutationKind =
   | "sessionClose"
   | "diagnosticRefresh"
   | "sessionRepair"
+  | "agentRecovery"
   | "runtimeReset"
   | "nativeRestart"
   | "localModelInit"

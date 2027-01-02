@@ -3,6 +3,7 @@ import { AlertTriangle, RefreshCw, RotateCcw, ShieldAlert, Wrench } from "lucide
 import type { JSONObject, MutationKind } from "@shared/types";
 import { asArray, asNumber, asObject, asString } from "@shared/types";
 import { snapshotBindingKey, useApp } from "../state/AppContext";
+import { AgentRecovery } from "../components/AgentRecovery";
 import { EntityTimestamp, ErrorNotice, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
 
 export const AgentDiagnosticsView: React.FC = () => {
@@ -35,6 +36,7 @@ export const AgentDiagnosticsView: React.FC = () => {
   const bindingKey = snapshotBindingKey(snapshot);
   const query = { kind: "diagnostics" as const, id: diagnosticsAgentId };
   const state = getResource(query);
+  const selected = agents.find((a) => a.id === diagnosticsAgentId);
 
   useEffect(() => {
     if (diagnosticsAgentId && snapshot.connected && bindingKey) {
@@ -147,6 +149,10 @@ export const AgentDiagnosticsView: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {selected && isFounder && bindingKey && (
+        <AgentRecovery key={bindingKey + ":" + diagnosticsAgentId} agent={selected} />
+      )}
 
       {pendingControl && (
         <div className="card" style={{ borderColor: "var(--orange)" }}>

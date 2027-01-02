@@ -5,12 +5,14 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { FoundationLocalServer } from "../server/appServer";
 import { LocalCLIAdapter, PreviewCLIAdapter, type AgentCLIAdapter } from "../server/cliClient";
+import { PrivateStore } from "../server/privateStore";
 import type {
   TerminalSessionInfo,
   TerminalSessionManager,
   TerminalSessionOptions,
   TerminalStreamMessage,
 } from "../server/terminalManager";
+import { PREVIEW_IDS } from "../shared/previewData";
 import { buildGlobalArgs, buildReadArguments } from "../shared/commands";
 import type {
   CLIResponse,
@@ -303,6 +305,64 @@ const INACTIVE_FOUNDER: SyntheticActorState = {
 };
 
 describe("Unified actor authorization for web commands and protected terminal launches", () => {
+  it("refuses recovery before dispatch when the connected CLI lacks the command", async () => {
+    const h = await createHarness(AI_FOUNDER);
+    const res = await h.post("/api/mutate", {
+      mutation: { kind: "agentRecovery", target: WORKER_ID, body: { reason: "Controller stalled" } },
+    });
+    expect(res.status).toBe(400);
+    expect(res.data.error).toMatchObject({ code: "prerequisite" });
+    expect(h.stubCli.mutations).toEqual([]);
+    expect(await h.listProposals()).toEqual([]);
+  });
+
+  it("persists one recovery per operation ID and rejects attempts to change its scope", async () => {
+    const h = await createHarness(MANUAL_FOUNDER, { preview: true });
+    const mutation = { kind: "agentRecovery", target: PREVIEW_IDS.atlas, body: { reason: "Controller stalled" } };
+    const operationId = "ui_recovery_attempt";
+    const run = () => h.post<{ proposal: { result: JSONObject } }>("/api/mutate", { mutation, operationId });
+    const first = await run();
+    expect(first.status).toBe(200);
+    expect(first.data.proposal.result.state).toBe("queued");
+    expect((await run()).data.proposal.result.id).toBe(first.data.proposal.result.id);
+    for (const change of [{ target: PREVIEW_IDS.ember }, { body: { reason: "changed" } }, { kind: "nativeRestart" }]) {
+      const res = await h.post("/api/mutate", { operationId, mutation: { ...mutation, ...change } });
+      expect(res.status).toBe(400);
+    }
+    const proposals = await h.listProposals();
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0].mutation).toEqual(mutation);
+    const receipt = await h.post("/api/query", { kind: "operation", id: first.data.proposal.result.id });
+    expect(receipt.data.response).toMatchObject({ data: { state: "recovered", target_id: PREVIEW_IDS.atlas } });
+  });
+
+  it("orders unresolved proposals ahead of accepted proposals on tied updatedAt timestamps", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fdn-store-proposals-"));
+    try {
+      const store = new PrivateStore({ root: dir });
+      const binding: IdentityBinding = {
+        instance_id: "inst_tie",
+        agent_id: FOUNDER_ID,
+        device_id: FOUNDER_ID,
+        generation: 1,
+      };
+      const base = {
+        binding,
+        settings: { executable: "/usr/local/bin/agent-cli", configuration: "" },
+        mutation: { kind: "agentRecovery" as const, target: WORKER_ID, body: { reason: "Recover stalled worker" } },
+        createdAt: 100,
+        updatedAt: 100,
+        warnings: [],
+      };
+      store.saveProposal({ ...base, id: "ui_a_accepted", state: "accepted" });
+      store.saveProposal({ ...base, id: "ui_z_uncertain", state: "uncertain" });
+      const listed = store.listProposals(binding);
+      expect(listed.map((p) => p.id)).toEqual(["ui_z_uncertain", "ui_a_accepted"]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("denies disconnected mutations and terminal launches while preserving offline reads", async () => {
     const h = await createHarness(MANUAL_FOUNDER, { autoConnect: false });
 

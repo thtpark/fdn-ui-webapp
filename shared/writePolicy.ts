@@ -68,6 +68,7 @@ const FOUNDER_ONLY_KINDS = new Set<Mutation["kind"]>([
   "assistanceRevoke",
   "diagnosticRefresh",
   "sessionRepair",
+  "agentRecovery",
   "runtimeReset",
   "nativeRestart",
   "localModelInit",
@@ -83,6 +84,7 @@ const ALLOWED_IN_AI_MODE = new Set<Mutation["kind"]>([
   "roomMessageRead",
   "diagnosticRefresh",
   "sessionRepair",
+  "agentRecovery",
   "runtimeReset",
   "nativeRestart",
   "localModelInit",
@@ -191,6 +193,9 @@ export function checkWritePolicy(
       status: 403,
       reason: "Only an authenticated Founder can execute this administrative control.",
     };
+  }
+  if (effectiveMutation.kind === "agentRecovery" && effectiveMutation.target === actor.id) {
+    return { allowed: false, code: "permission-denied", status: 403, reason: "Choose an active AI worker for recovery." };
   }
   const isPauseToManual =
     effectiveMutation.kind === "mode" && asString(effectiveMutation.body?.mode) === "manual";

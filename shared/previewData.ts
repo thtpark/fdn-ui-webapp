@@ -1486,6 +1486,7 @@ function encodeUtf8Base64(text: string): string {
             "history",
             "status",
             "agent",
+            "agent recover-work",
             "project",
             "task",
             "discussion",
@@ -3058,6 +3059,28 @@ function encodeUtf8Base64(text: string): string {
           }
         }
         result = { ...s, server_observed_at: now };
+        break;
+      }
+      case "agentRecovery": {
+        const target = this.agents.find((a) => a.id === mutation.target);
+        if (!target?.active || target.founder || target.mode !== "ai") {
+          throw { code: "prerequisite", message: "Choose an active AI worker.", retryable: false };
+        }
+        const id = `agent_operation_preview_${this.seq++}`;
+        const op: JSONObject = {
+          id, version: 1, revision: 1, requester_id: PREVIEW_IDS.mira, requester_generation: 1,
+          target_id: target.id, target_generation: 1, kind: "work-recovery", expected_fence: "a".repeat(64),
+          state: "queued", reason: body.reason, created_at: now, expires_at: now + 900,
+          server_observed_at: now, preview: true,
+        };
+        this.operations[id] = {
+          ...op, revision: 2, state: "recovered", started_at: now, finished_at: now,
+          result: {
+            code: "work-rechecked", mode_at_check: "ai", captured_at: now, automation_may_resume: false,
+            observation: { observed_at: now, work_slot: "free" },
+          },
+        };
+        result = op;
         break;
       }
       case "diagnosticRefresh":

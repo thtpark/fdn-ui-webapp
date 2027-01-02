@@ -15,6 +15,7 @@ export type CommandClassification =
 
 const DESTRUCTIVE_MUTATION_KINDS = new Set<Mutation["kind"]>([
   "fileDelete",
+  "agentRecovery",
   "runtimeReset",
   "nativeRestart",
   "usageReset",
@@ -36,6 +37,7 @@ const FORBIDDEN_SHELL_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
 ];
 
 const CONFIRM_SHELL_PATTERNS: Array<{ pattern: RegExp; title: string; reason: string }> = [
+  { pattern: /\bagent-cli\b.*\bagent\s+recover-work\b/, title: "Recover Agent", reason: "Recovery may use AI credits or restart this agent’s services." },
   { pattern: /(?:^|[;&|]\s*)(rm|unlink|shred)\b/, title: "Delete files or directories", reason: "Removing files via rm/unlink is irreversible and requires Founder confirmation." },
   { pattern: /\bgit\s+reset\s+--hard\b/, title: "Hard Git reset", reason: "git reset --hard discards uncommitted work and requires Founder confirmation." },
   { pattern: /\bgit\s+clean\s+-[a-zA-Z]*f/, title: "Force Git clean", reason: "git clean -f permanently deletes untracked files." },
@@ -110,6 +112,7 @@ export function classifyMutation(mutation: Mutation): CommandClassification {
   if (DESTRUCTIVE_MUTATION_KINDS.has(mutation.kind)) {
     const titles: Partial<Record<Mutation["kind"], string>> = {
       fileDelete: "Delete shared file",
+      agentRecovery: "Recover Agent",
       runtimeReset: "Reset agent runtime",
       nativeRestart: "Restart native agent service",
       usageReset: "Reset credit usage counter",
@@ -118,7 +121,9 @@ export function classifyMutation(mutation: Mutation): CommandClassification {
     return {
       decision: "confirm",
       title: titles[mutation.kind] ?? `Confirm ${mutation.kind}`,
-      reason: "This irreversible or high-impact Foundation action requires explicit Founder confirmation.",
+      reason: mutation.kind === "agentRecovery"
+        ? "Foundation may authorize a fresh AI review using credits, reset the runtime or restart this agent’s services."
+        : "This irreversible or high-impact Foundation action requires explicit Founder confirmation.",
     };
   }
   if (mutation.kind === "taskChange") {

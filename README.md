@@ -13,6 +13,22 @@ for **Linux (Ubuntu)** in `.deb` and AppImage formats. It uses the installed
 Foundation `agent-cli`. The [source reference](foundation-source.json) records
 the original Foundation 0.3.84 baseline and does not select or install a runtime.
 
+## Recover one agent
+
+In the web or Linux app, open **Account → Diagnostics & maintenance** as Founder.
+Choose an active AI worker, select **Recover Agent** and confirm the displayed
+target. Foundation chooses the action from current evidence. A fresh AI review
+can use credits. A runtime reset or service restart can interrupt that agent.
+The request preserves holds, approvals and uncertain work.
+
+The connected CLI must advertise `agent recover-work`. The server and worker
+must also support the selected action. The app never falls back to a restart
+when recovery is unavailable. It follows the returned operation ID and
+refreshes diagnostics at completion. Queued and checking are pending states.
+If submission is uncertain, use **Reconcile original request** to keep the
+same target, reason and operation ID. A review authorization still needs the
+worker to carry out that review.
+
 ## Foundation version history
 
 Open **Account → Diagnostics & maintenance → Version history**. Releases shows

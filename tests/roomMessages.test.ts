@@ -8,6 +8,7 @@ import {
   extractRoomMessagesPage,
   failLoadingOlderRoomMessages,
   getOrderedRoomMessages,
+  isRoomHistoryClearedByResource,
 } from "../shared/roomMessages";
 import { PreviewCLIEngine } from "../shared/previewData";
 import type { JSONObject } from "../shared/types";
@@ -234,6 +235,44 @@ describe("roomMessages pagination state machine", () => {
       "rmsg_0002_B",
       "rmsg_0003_a",
     ]);
+  });
+
+  it("detects authorization-cleared resources and monotonic clearedSeq invalidations while preserving transient failures", () => {
+    const stateAt0 = applyLatestRoomMessagesPage(
+      createEmptyRoomHistoryState(0),
+      extractRoomMessagesPage({ items: [makeMessage(ROOM_A, 1)], next_cursor: "c2" }, ROOM_A),
+    );
+
+    expect(
+      isRoomHistoryClearedByResource(stateAt0, { failureCode: "permission-denied", clearedSeq: 1 }),
+    ).toBe(true);
+    expect(
+      isRoomHistoryClearedByResource(stateAt0, { failureCode: "not-found", clearedSeq: 1 }),
+    ).toBe(true);
+    // Even if failureCode is cleared during a subsequent reload or recovery, a higher clearedSeq invalidates old cache
+    expect(
+      isRoomHistoryClearedByResource(stateAt0, { failureCode: undefined, clearedSeq: 1 }),
+    ).toBe(true);
+
+    // Transient failures without a clearedSeq bump preserve cached history
+    expect(
+      isRoomHistoryClearedByResource(stateAt0, { failureCode: "unavailable", clearedSeq: 0 }),
+    ).toBe(false);
+    expect(
+      isRoomHistoryClearedByResource(stateAt0, { failureCode: "timeout", clearedSeq: undefined }),
+    ).toBe(false);
+
+    // Fresh history hydrated at the matching clearedSeq is valid again
+    const recoveredAt1 = applyLatestRoomMessagesPage(
+      createEmptyRoomHistoryState(1),
+      extractRoomMessagesPage({ items: [makeMessage(ROOM_A, 2)], next_cursor: null }, ROOM_A),
+    );
+    expect(
+      isRoomHistoryClearedByResource(recoveredAt1, { failureCode: undefined, clearedSeq: 1 }),
+    ).toBe(false);
+    expect(
+      isRoomHistoryClearedByResource(recoveredAt1, { failureCode: undefined, clearedSeq: 2 }),
+    ).toBe(true);
   });
 });
 

@@ -532,8 +532,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // timeline state so older pages never accumulate unboundedly in global cache
     // or collide with live first-page refreshes.
     if (q.kind === "roomMessages" && q.cursor) {
+      const baseKey = q.id ? queryKey({ kind: "roomMessages", id: q.id }) : null;
       const keyAtStart = bindingKeyRef.current;
       const seqAtStart = connectionSeqRef.current;
+      const clearedSeqAtStart = baseKey ? (clearedSeqRef.current[baseKey] ?? 0) : 0;
       try {
         const { response } = await api.query(q);
         if (bindingKeyRef.current !== keyAtStart || connectionSeqRef.current !== seqAtStart) {
@@ -544,18 +546,57 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             warnings: [],
           };
         }
+        if (baseKey && (clearedSeqRef.current[baseKey] ?? 0) !== clearedSeqAtStart) {
+          return {
+            loading: false,
+            clearedSeq: clearedSeqRef.current[baseKey],
+            failure: "Room history was cleared before older messages finished loading.",
+            failureCode: "permission-denied",
+            warnings: [],
+          };
+        }
         return {
           loading: false,
           loadedAt: Date.now(),
           receivedSeq: ++resourceSeqRef.current,
+          clearedSeq: baseKey ? clearedSeqRef.current[baseKey] : undefined,
           value: response.data,
           warnings: response.warnings ?? [],
         };
       } catch (err) {
+        const failure = formatErrorMessage(err, "Could not load older messages.");
+        const failureCode = failureCodeFromError(err);
+        const clearValue = shouldClearValueOnFailure(q.kind, failureCode);
+        let nextClearedSeq = baseKey ? clearedSeqRef.current[baseKey] : undefined;
+        if (
+          baseKey &&
+          clearValue &&
+          bindingKeyRef.current === keyAtStart &&
+          connectionSeqRef.current === seqAtStart &&
+          (clearedSeqRef.current[baseKey] ?? 0) === clearedSeqAtStart
+        ) {
+          requestSeqRef.current[baseKey] = (requestSeqRef.current[baseKey] ?? 0) + 1;
+          nextClearedSeq = (clearedSeqRef.current[baseKey] ?? 0) + 1;
+          clearedSeqRef.current[baseKey] = nextClearedSeq;
+          setResources((prev) => ({
+            ...prev,
+            [baseKey]: {
+              loading: false,
+              value: undefined,
+              loadedAt: undefined,
+              receivedSeq: undefined,
+              clearedSeq: nextClearedSeq,
+              failure,
+              failureCode,
+              warnings: [],
+            },
+          }));
+        }
         return {
           loading: false,
-          failure: formatErrorMessage(err, "Could not load older messages."),
-          failureCode: failureCodeFromError(err),
+          clearedSeq: nextClearedSeq,
+          failure,
+          failureCode,
           warnings: [],
         };
       }
@@ -583,6 +624,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         loading: false,
         loadedAt: Date.now(),
         receivedSeq: ++resourceSeqRef.current,
+        clearedSeq: clearedSeqRef.current[key],
         value: response.data,
         failure: undefined,
         failureCode: undefined,
@@ -615,6 +657,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const clearValue = shouldClearValueOnFailure(q.kind, failureCode);
       let nextState: ResourceState = {
         loading: false,
+        clearedSeq: clearedSeqRef.current[key],
         failure,
         failureCode,
         warnings: [],
@@ -626,8 +669,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ) {
         return nextState;
       }
+      let nextClearedSeq = clearedSeqRef.current[key];
       if (clearValue) {
-        clearedSeqRef.current[key] = (clearedSeqRef.current[key] ?? 0) + 1;
+        nextClearedSeq = (clearedSeqRef.current[key] ?? 0) + 1;
+        clearedSeqRef.current[key] = nextClearedSeq;
+        nextState = { ...nextState, clearedSeq: nextClearedSeq };
       }
       setResources((prev) => {
         nextState = {
@@ -635,6 +681,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           value: clearValue ? undefined : prev[key]?.value,
           loadedAt: clearValue ? undefined : prev[key]?.loadedAt,
           receivedSeq: clearValue ? undefined : prev[key]?.receivedSeq,
+          clearedSeq: clearValue ? nextClearedSeq : prev[key]?.clearedSeq,
           failure,
           failureCode,
           warnings: [],
@@ -1220,6 +1267,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               loading: false,
               loadedAt: Date.now(),
               receivedSeq: ++resourceSeqRef.current,
+              clearedSeq: clearedSeqRef.current[qk],
               value: response.data,
               failure: undefined,
               failureCode: undefined,
@@ -1232,8 +1280,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             const { queryKey: qk, query, failure } = msg.event;
             requestSeqRef.current[qk] = (requestSeqRef.current[qk] ?? 0) + 1;
             const clearValue = shouldClearValueOnFailure(query?.kind, failure.code);
+            let nextClearedSeq = clearedSeqRef.current[qk];
             if (clearValue) {
-              clearedSeqRef.current[qk] = (clearedSeqRef.current[qk] ?? 0) + 1;
+              nextClearedSeq = (clearedSeqRef.current[qk] ?? 0) + 1;
+              clearedSeqRef.current[qk] = nextClearedSeq;
             }
             setResources((prev) => ({
               ...prev,
@@ -1242,6 +1292,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 value: clearValue ? undefined : prev[qk]?.value,
                 loadedAt: clearValue ? undefined : prev[qk]?.loadedAt,
                 receivedSeq: clearValue ? undefined : prev[qk]?.receivedSeq,
+                clearedSeq: clearValue ? nextClearedSeq : prev[qk]?.clearedSeq,
                 failure: failure.message,
                 failureCode: failure.code,
                 warnings: [],

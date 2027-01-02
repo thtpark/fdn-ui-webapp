@@ -31,7 +31,9 @@ import {
   extractRoomMessagesPage,
   failLoadingOlderRoomMessages,
   getOrderedRoomMessages,
+  isRoomHistoryClearedByResource,
 } from "@shared/roomMessages";
+import { isAuthorizationClearedFailure } from "@shared/sharing";
 import { getManualWriteEligibility } from "@shared/writePolicy";
 import { snapshotBindingKey, useApp } from "../state/AppContext";
 import { ErrorNotice, formatRelative, StateBadge } from "../components/Common";
@@ -109,6 +111,9 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   historyByRoomRef.current = historyByRoom;
   const inFlightRoomsRef = useRef<Set<string>>(new Set());
   const olderReqSeqRef = useRef<Map<string, number>>(new Map());
+  const clearedRoomSeqRef = useRef<Map<string, number>>(new Map());
+  const getResourceRef = useRef(getResource);
+  getResourceRef.current = getResource;
   const selectedRoomIdRef = useRef<string | undefined>(selectedRoomId);
   selectedRoomIdRef.current = selectedRoomId;
   const pendingOlderScrollRef = useRef<PendingOlderScrollAnchor | null>(null);
@@ -217,6 +222,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
       bindingEpochRef.current += 1;
       inFlightRoomsRef.current.clear();
       olderReqSeqRef.current.clear();
+      clearedRoomSeqRef.current.clear();
       pendingOlderScrollRef.current = null;
       pendingScrollToBottomRoomRef.current = null;
       lastAckedReadRef.current.clear();
@@ -227,9 +233,39 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
         newestId: undefined,
         count: 0,
       };
+      setReplyTo(null);
       setHistoryByRoom({});
     }
   }, [bindingKey]);
+
+  const invalidateRoomHistory = useCallback((roomId: string, minClearedSeq?: number) => {
+    olderReqSeqRef.current.set(roomId, (olderReqSeqRef.current.get(roomId) ?? 0) + 1);
+    inFlightRoomsRef.current.delete(roomId);
+    if (pendingOlderScrollRef.current?.roomId === roomId) {
+      pendingOlderScrollRef.current = null;
+    }
+    if (pendingScrollToBottomRoomRef.current === roomId) {
+      pendingScrollToBottomRoomRef.current = null;
+    }
+    lastAckedReadRef.current.delete(roomId);
+    setReplyTo((prev) => {
+      if (!prev) return prev;
+      const prevRoomId = asString(prev.room_id);
+      return prevRoomId === roomId || (!prevRoomId && selectedRoomIdRef.current === roomId)
+        ? null
+        : prev;
+    });
+    setHistoryByRoom((prev) => {
+      const existing = prev[roomId];
+      if (!existing) return prev;
+      if (minClearedSeq !== undefined && existing.clearedSeq >= minClearedSeq) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[roomId];
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     if (selectedRoomId && !showingAssistant) {
@@ -243,9 +279,15 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     : undefined;
 
   const latestPageForSelectedRoom = useMemo(() => {
-    if (!selectedRoomId || roomMessagesState?.value === undefined) return null;
+    if (
+      !selectedRoomId ||
+      roomMessagesState?.value === undefined ||
+      isAuthorizationClearedFailure(roomMessagesState.failureCode)
+    ) {
+      return null;
+    }
     return extractRoomMessagesPage(roomMessagesState.value, selectedRoomId);
-  }, [selectedRoomId, roomMessagesState?.value]);
+  }, [selectedRoomId, roomMessagesState?.value, roomMessagesState?.failureCode]);
 
   const latestPageForSelectedRoomRef = useRef<{
     roomId: string | undefined;
@@ -257,25 +299,86 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   };
 
   useEffect(() => {
-    if (!selectedRoomId || !latestPageForSelectedRoom) return;
+    const candidateRoomIds = new Set<string>([
+      ...Object.keys(historyByRoomRef.current),
+      ...inFlightRoomsRef.current,
+    ]);
+    if (selectedRoomId) {
+      candidateRoomIds.add(selectedRoomId);
+    }
+    for (const roomId of candidateRoomIds) {
+      const res = getResource({ kind: "roomMessages", id: roomId });
+      const existing = historyByRoomRef.current[roomId];
+      const resourceClearedSeq = res.clearedSeq ?? 0;
+      const authCleared = isAuthorizationClearedFailure(res.failureCode);
+      const lastHandledClear = clearedRoomSeqRef.current.get(roomId) ?? 0;
+      const hasStaleClearedSeq =
+        resourceClearedSeq > lastHandledClear ||
+        (existing !== undefined && resourceClearedSeq > existing.clearedSeq);
+      const hasAuthFailureWithState =
+        authCleared &&
+        (existing !== undefined ||
+          inFlightRoomsRef.current.has(roomId) ||
+          pendingOlderScrollRef.current?.roomId === roomId);
+      if (hasStaleClearedSeq || hasAuthFailureWithState) {
+        if (resourceClearedSeq > lastHandledClear) {
+          clearedRoomSeqRef.current.set(roomId, resourceClearedSeq);
+        }
+        invalidateRoomHistory(roomId, authCleared ? undefined : resourceClearedSeq);
+      }
+    }
+  }, [getResource, selectedRoomId, invalidateRoomHistory]);
+
+  useEffect(() => {
+    if (
+      !selectedRoomId ||
+      !latestPageForSelectedRoom ||
+      isAuthorizationClearedFailure(roomMessagesState?.failureCode)
+    ) {
+      return;
+    }
+    const resourceClearedSeq = roomMessagesState?.clearedSeq ?? 0;
     setHistoryByRoom((prev) => {
-      const current = prev[selectedRoomId] ?? createEmptyRoomHistoryState();
+      const existing = prev[selectedRoomId];
+      const current =
+        existing && existing.clearedSeq >= resourceClearedSeq
+          ? existing
+          : createEmptyRoomHistoryState(resourceClearedSeq);
       const updated = applyLatestRoomMessagesPage(current, latestPageForSelectedRoom);
-      if (updated === current) return prev;
+      if (updated === existing) return prev;
       return { ...prev, [selectedRoomId]: updated };
     });
-  }, [selectedRoomId, latestPageForSelectedRoom, roomMessagesState?.receivedSeq, roomMessagesState?.loadedAt]);
+  }, [
+    selectedRoomId,
+    latestPageForSelectedRoom,
+    roomMessagesState?.receivedSeq,
+    roomMessagesState?.loadedAt,
+    roomMessagesState?.clearedSeq,
+    roomMessagesState?.failureCode,
+  ]);
 
   const activeRoomHistory = useMemo(() => {
     if (!selectedRoomId) return createEmptyRoomHistoryState();
+    const resourceClearedSeq = roomMessagesState?.clearedSeq ?? 0;
+    if (isAuthorizationClearedFailure(roomMessagesState?.failureCode)) {
+      return createEmptyRoomHistoryState(resourceClearedSeq);
+    }
+    const stored =
+      prevBindingKeyRef.current === bindingKey ? historyByRoom[selectedRoomId] : undefined;
     const base =
-      prevBindingKeyRef.current === bindingKey
-        ? historyByRoom[selectedRoomId] ?? createEmptyRoomHistoryState()
-        : createEmptyRoomHistoryState();
+      stored && !isRoomHistoryClearedByResource(stored, roomMessagesState)
+        ? stored
+        : createEmptyRoomHistoryState(resourceClearedSeq);
     return latestPageForSelectedRoom
       ? applyLatestRoomMessagesPage(base, latestPageForSelectedRoom)
       : base;
-  }, [selectedRoomId, bindingKey, historyByRoom, latestPageForSelectedRoom]);
+  }, [
+    selectedRoomId,
+    bindingKey,
+    historyByRoom,
+    latestPageForSelectedRoom,
+    roomMessagesState,
+  ]);
 
   const roomMessages = useMemo(
     () => (selectedRoomId ? getOrderedRoomMessages(activeRoomHistory, selectedRoomId) : []),
@@ -319,29 +422,45 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     const targetRoomId = selectedRoomIdRef.current;
     if (!targetRoomId || inFlightRoomsRef.current.has(targetRoomId)) return;
 
-    const currentStored = historyByRoomRef.current[targetRoomId] ?? createEmptyRoomHistoryState();
+    const currentResource = getResourceRef.current({ kind: "roomMessages", id: targetRoomId });
+    if (isAuthorizationClearedFailure(currentResource.failureCode)) {
+      invalidateRoomHistory(targetRoomId);
+      return;
+    }
+
+    const resourceClearedSeq = currentResource.clearedSeq ?? 0;
+    const currentStored = historyByRoomRef.current[targetRoomId];
+    const validStored =
+      currentStored && currentStored.clearedSeq >= resourceClearedSeq
+        ? currentStored
+        : createEmptyRoomHistoryState(resourceClearedSeq);
     const latestForTarget =
       latestPageForSelectedRoomRef.current.roomId === targetRoomId
         ? latestPageForSelectedRoomRef.current.page
         : null;
     const baseState = latestForTarget
-      ? applyLatestRoomMessagesPage(currentStored, latestForTarget)
-      : currentStored;
+      ? applyLatestRoomMessagesPage(validStored, latestForTarget)
+      : validStored;
 
     const started = beginLoadingOlderRoomMessages(baseState);
     if (!started) return;
 
     const { cursor } = started;
     const bindingEpoch = bindingEpochRef.current;
+    const clearedSeqAtStart = baseState.clearedSeq;
     const reqSeq = (olderReqSeqRef.current.get(targetRoomId) ?? 0) + 1;
     olderReqSeqRef.current.set(targetRoomId, reqSeq);
     inFlightRoomsRef.current.add(targetRoomId);
 
     setHistoryByRoom((prev) => {
-      const existing = prev[targetRoomId] ?? createEmptyRoomHistoryState();
+      const existing = prev[targetRoomId];
+      const validExisting =
+        existing && existing.clearedSeq >= clearedSeqAtStart
+          ? existing
+          : createEmptyRoomHistoryState(clearedSeqAtStart);
       const hydrated = latestForTarget
-        ? applyLatestRoomMessagesPage(existing, latestForTarget)
-        : existing;
+        ? applyLatestRoomMessagesPage(validExisting, latestForTarget)
+        : validExisting;
       const nextStarted = beginLoadingOlderRoomMessages(hydrated);
       if (!nextStarted) return prev;
       return { ...prev, [targetRoomId]: nextStarted.state };
@@ -362,12 +481,30 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
         return;
       }
 
+      const latestResource = getResourceRef.current({ kind: "roomMessages", id: targetRoomId });
+      const latestClearedSeq = Math.max(res.clearedSeq ?? 0, latestResource.clearedSeq ?? 0);
+      const authCleared =
+        isAuthorizationClearedFailure(res.failureCode) ||
+        isAuthorizationClearedFailure(latestResource.failureCode);
+      if (authCleared || latestClearedSeq > clearedSeqAtStart) {
+        if (latestClearedSeq > (clearedRoomSeqRef.current.get(targetRoomId) ?? 0)) {
+          clearedRoomSeqRef.current.set(targetRoomId, latestClearedSeq);
+        }
+        invalidateRoomHistory(
+          targetRoomId,
+          authCleared && latestClearedSeq === clearedSeqAtStart ? undefined : latestClearedSeq,
+        );
+        return;
+      }
+
       if (res.failure) {
         setHistoryByRoom((prev) => {
-          const existing = prev[targetRoomId] ?? createEmptyRoomHistoryState();
+          const existing = prev[targetRoomId];
+          if (existing && existing.clearedSeq > clearedSeqAtStart) return prev;
+          const base = existing ?? createEmptyRoomHistoryState(clearedSeqAtStart);
           return {
             ...prev,
-            [targetRoomId]: failLoadingOlderRoomMessages(existing, cursor, res.failure!),
+            [targetRoomId]: failLoadingOlderRoomMessages(base, cursor, res.failure!),
           };
         });
         return;
@@ -378,10 +515,12 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
         pendingOlderScrollRef.current = captureScrollAnchor(targetRoomId);
       }
       setHistoryByRoom((prev) => {
-        const existing = prev[targetRoomId] ?? createEmptyRoomHistoryState();
+        const existing = prev[targetRoomId];
+        if (existing && existing.clearedSeq > clearedSeqAtStart) return prev;
+        const base = existing ?? createEmptyRoomHistoryState(clearedSeqAtStart);
         return {
           ...prev,
-          [targetRoomId]: applyOlderRoomMessagesPage(existing, cursor, page),
+          [targetRoomId]: applyOlderRoomMessagesPage(base, cursor, page),
         };
       });
     } catch (err) {
@@ -391,12 +530,33 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
       ) {
         return;
       }
+      const errCode =
+        typeof (err as { code?: unknown })?.code === "string"
+          ? String((err as { code: string }).code)
+          : undefined;
+      const latestResource = getResourceRef.current({ kind: "roomMessages", id: targetRoomId });
+      const latestClearedSeq = latestResource.clearedSeq ?? 0;
+      const authCleared =
+        isAuthorizationClearedFailure(errCode) ||
+        isAuthorizationClearedFailure(latestResource.failureCode);
+      if (authCleared || latestClearedSeq > clearedSeqAtStart) {
+        if (latestClearedSeq > (clearedRoomSeqRef.current.get(targetRoomId) ?? 0)) {
+          clearedRoomSeqRef.current.set(targetRoomId, latestClearedSeq);
+        }
+        invalidateRoomHistory(
+          targetRoomId,
+          authCleared && latestClearedSeq === clearedSeqAtStart ? undefined : latestClearedSeq,
+        );
+        return;
+      }
       const message = err instanceof Error ? err.message : "Could not load older messages.";
       setHistoryByRoom((prev) => {
-        const existing = prev[targetRoomId] ?? createEmptyRoomHistoryState();
+        const existing = prev[targetRoomId];
+        if (existing && existing.clearedSeq > clearedSeqAtStart) return prev;
+        const base = existing ?? createEmptyRoomHistoryState(clearedSeqAtStart);
         return {
           ...prev,
-          [targetRoomId]: failLoadingOlderRoomMessages(existing, cursor, message),
+          [targetRoomId]: failLoadingOlderRoomMessages(base, cursor, message),
         };
       });
     } finally {
@@ -407,7 +567,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
         inFlightRoomsRef.current.delete(targetRoomId);
       }
     }
-  }, [loadResource]);
+  }, [invalidateRoomHistory, loadResource]);
 
   // Automatically acknowledge unread messages once displayed in the currently open room
   useEffect(() => {

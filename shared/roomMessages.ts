@@ -1,5 +1,6 @@
-import type { JSONObject, JSONValue } from "./types.js";
+import type { JSONObject, JSONValue, ResourceState } from "./types.js";
 import { asNumber, asObject, asString, extractItems } from "./types.js";
+import { isAuthorizationClearedFailure } from "./sharing.js";
 
 export const ROOM_MESSAGES_PAGE_SIZE = 50;
 
@@ -19,9 +20,10 @@ export interface RoomHistoryState {
   retryCursor: string | null;
   consumedCursors: string[];
   initialized: boolean;
+  clearedSeq: number;
 }
 
-export function createEmptyRoomHistoryState(): RoomHistoryState {
+export function createEmptyRoomHistoryState(clearedSeq = 0): RoomHistoryState {
   return {
     messagesById: {},
     nextCursor: null,
@@ -33,7 +35,20 @@ export function createEmptyRoomHistoryState(): RoomHistoryState {
     retryCursor: null,
     consumedCursors: [],
     initialized: false,
+    clearedSeq,
   };
+}
+
+export function isRoomHistoryClearedByResource(
+  state: RoomHistoryState | undefined,
+  resource: Pick<ResourceState, "failureCode" | "clearedSeq"> | undefined,
+): boolean {
+  if (!resource) return false;
+  if (isAuthorizationClearedFailure(resource.failureCode)) {
+    return true;
+  }
+  const resourceClearedSeq = resource.clearedSeq ?? 0;
+  return Boolean(state && resourceClearedSeq > state.clearedSeq);
 }
 
 export function extractRoomMessagesPage(

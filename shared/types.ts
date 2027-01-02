@@ -351,6 +351,7 @@ export interface ResourceState {
   loading: boolean;
   loadedAt?: number;
   receivedSeq?: number;
+  clearedSeq?: number;
   value?: JSONValue;
   failure?: string;
   failureCode?: string;

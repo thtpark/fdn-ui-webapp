@@ -730,4 +730,576 @@ describe("MessagesWorkspace room history pagination UI", () => {
       .getBoundingClientRect().top;
     expect(msg10AfterTop).toBe(msg10BeforeTop);
   });
+
+  it("clears cached room history and fences a late older-page success on observer permission-denied while preserving other rooms", async () => {
+    const msgsA = makeRoomMessages(ROOM_A_ID, "SecretAlpha", 56, 1798000000);
+    const msgsB = makeRoomMessages(ROOM_B_ID, "AllowedBeta", 10, 1798100000);
+    const deferredPage2A = createDeferred<Response>();
+    let allowRoomA = true;
+    let roomAOlderCalls = 0;
+
+    installMockBackend({
+      rooms: [
+        {
+          id: ROOM_A_ID,
+          kind: "group",
+          name: "Alpha Room",
+          member_ids: [FOUNDER_ID, WORKER_ID],
+          unread_count: 0,
+          last_message_at: 1798000056,
+        },
+        {
+          id: ROOM_B_ID,
+          kind: "group",
+          name: "Beta Room",
+          member_ids: [FOUNDER_ID, WORKER_ID],
+          unread_count: 0,
+          last_message_at: 1798100010,
+        },
+      ],
+      onRoomMessagesQuery: (q) => {
+        if (q.id === ROOM_A_ID) {
+          if (!allowRoomA) {
+            return errResponse(403, "permission-denied", "Access to Alpha Room was revoked.");
+          }
+          if (!q.cursor) {
+            return okResponse({ items: [...msgsA.slice(6)].reverse(), next_cursor: "cursor_alpha_p2" });
+          }
+          if (q.cursor === "cursor_alpha_p2") {
+            roomAOlderCalls += 1;
+            if (roomAOlderCalls === 1) return deferredPage2A.promise;
+            return okResponse({ items: [...msgsA.slice(0, 6)].reverse(), next_cursor: null });
+          }
+        }
+        if (q.id === ROOM_B_ID) {
+          return okResponse({ items: [...msgsB].reverse(), next_cursor: null });
+        }
+        return errResponse(400, "invalid", `Unexpected query ${q.id}`);
+      },
+    });
+
+    render(
+      <AppProvider>
+        <MessagesWorkspace />
+      </AppProvider>,
+    );
+
+    const timeline = await screen.findByTestId("room-messages-timeline");
+    await within(timeline).findByText("SecretAlpha msg 56");
+    expect(getRenderedBubbleIds(timeline)).toHaveLength(50);
+
+    // Start loading older page 2 (remains in flight)
+    fireEvent.click(screen.getByTestId("room-history-load-older"));
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-load-older")).toBeDisabled();
+    });
+
+    // Live observer delivers permission-denied for Room A while room metadata remains cached in rooms
+    allowRoomA = false;
+    const page1QueryA: ReadQuery = { kind: "roomMessages", id: ROOM_A_ID };
+    act(() => {
+      emitWs({
+        type: "observation",
+        event: {
+          type: "failure",
+          queryKey: queryKey(page1QueryA),
+          query: page1QueryA,
+          failure: {
+            code: "permission-denied",
+            message: "Access to Alpha Room was revoked.",
+            retryable: false,
+          },
+        },
+      });
+    });
+
+    // Cached messages and pagination controls clear immediately
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-initial-error")).toHaveTextContent(
+        "Access to Alpha Room was revoked.",
+      );
+    });
+    expect(getRenderedBubbleIds(timeline)).toEqual([]);
+    expect(screen.queryByText(/SecretAlpha msg/)).toBeNull();
+    expect(screen.queryByTestId("room-history-load-older")).toBeNull();
+    expect(screen.queryByTestId("room-history-older-error")).toBeNull();
+    expect(screen.queryByTestId("room-history-exhausted")).toBeNull();
+    expect(screen.queryByTestId("room-history-refresh-error")).toBeNull();
+
+    // Delayed older-page HTTP 200 arrives after invalidation: must NOT repopulate cleared history
+    await act(async () => {
+      deferredPage2A.resolve(
+        okResponse({ items: [...msgsA.slice(0, 6)].reverse(), next_cursor: null }),
+      );
+    });
+
+    expect(getRenderedBubbleIds(timeline)).toEqual([]);
+    expect(screen.queryByText(/SecretAlpha msg/)).toBeNull();
+    expect(screen.queryByTestId("room-history-load-older")).toBeNull();
+    expect(screen.queryByTestId("room-history-exhausted")).toBeNull();
+    expect(screen.getByTestId("room-history-initial-error")).toHaveTextContent(
+      "Access to Alpha Room was revoked.",
+    );
+
+    // Room B remains completely unaffected
+    fireEvent.click(screen.getByRole("button", { name: /Beta Room/i }));
+    await within(timeline).findByText("AllowedBeta msg 10");
+    expect(getRenderedBubbleIds(timeline)).toEqual(msgsB.map((m) => String(m.id)));
+    expect(screen.queryByTestId("room-history-initial-error")).toBeNull();
+
+    // Once access is re-granted, Room A recovers cleanly and older pagination works again
+    allowRoomA = true;
+    fireEvent.click(screen.getByRole("button", { name: /Alpha Room/i }));
+    await within(timeline).findByText("SecretAlpha msg 56");
+    expect(getRenderedBubbleIds(timeline)).toHaveLength(50);
+    fireEvent.click(screen.getByTestId("room-history-load-older"));
+    await within(timeline).findByText("SecretAlpha msg 01");
+    expect(getRenderedBubbleIds(timeline)).toEqual(msgsA.map((m) => String(m.id)));
+  });
+
+  it("clears full cached history and controls on HTTP page-1 not-found failure after older pages were loaded", async () => {
+    const msgsA = makeRoomMessages(ROOM_A_ID, "DeletedAlpha", 56, 1798000000);
+    const msgsB = makeRoomMessages(ROOM_B_ID, "HealthyBeta", 6, 1798100000);
+    let roomAMode: "ok" | "not-found" | "transient" = "ok";
+
+    installMockBackend({
+      rooms: [
+        {
+          id: ROOM_A_ID,
+          kind: "group",
+          name: "Alpha Room",
+          member_ids: [FOUNDER_ID, WORKER_ID],
+          unread_count: 0,
+          last_message_at: 1798000056,
+        },
+        {
+          id: ROOM_B_ID,
+          kind: "group",
+          name: "Beta Room",
+          member_ids: [FOUNDER_ID, WORKER_ID],
+          unread_count: 0,
+          last_message_at: 1798100006,
+        },
+      ],
+      onRoomMessagesQuery: (q) => {
+        if (q.id === ROOM_A_ID) {
+          if (roomAMode === "not-found") {
+            return errResponse(404, "not-found", "Alpha Room was not found.");
+          }
+          if (roomAMode === "transient") {
+            return errResponse(500, "unavailable", "Temporary backend outage.");
+          }
+          if (!q.cursor) {
+            return okResponse({ items: [...msgsA.slice(6)].reverse(), next_cursor: "cursor_del_p2" });
+          }
+          return okResponse({ items: [...msgsA.slice(0, 6)].reverse(), next_cursor: null });
+        }
+        if (q.id === ROOM_B_ID) {
+          return okResponse({ items: [...msgsB].reverse(), next_cursor: null });
+        }
+        return errResponse(400, "invalid", `Unexpected query ${q.id}`);
+      },
+    });
+
+    render(
+      <AppProvider>
+        <MessagesWorkspace />
+      </AppProvider>,
+    );
+
+    const timeline = await screen.findByTestId("room-messages-timeline");
+    await within(timeline).findByText("DeletedAlpha msg 56");
+
+    // Load older page 2 so all 56 messages and exhausted indicator are cached in historyByRoom
+    fireEvent.click(screen.getByTestId("room-history-load-older"));
+    await within(timeline).findByText("DeletedAlpha msg 01");
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-exhausted")).toBeInTheDocument();
+    });
+    expect(getRenderedBubbleIds(timeline)).toHaveLength(56);
+
+    // Backend starts returning HTTP 404 not-found while room metadata remains in rooms list
+    roomAMode = "not-found";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "visible",
+    });
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-initial-error")).toHaveTextContent(
+        "Alpha Room was not found.",
+      );
+    });
+    expect(getRenderedBubbleIds(timeline)).toEqual([]);
+    expect(screen.queryByText(/DeletedAlpha msg/)).toBeNull();
+    expect(screen.queryByTestId("room-history-exhausted")).toBeNull();
+    expect(screen.queryByTestId("room-history-load-older")).toBeNull();
+    expect(screen.queryByTestId("room-history-refresh-error")).toBeNull();
+
+    // Switching away and back when the reload hits a transient 500 must NOT resurrect cleared history
+    fireEvent.click(screen.getByRole("button", { name: /Beta Room/i }));
+    await within(timeline).findByText("HealthyBeta msg 06");
+    roomAMode = "transient";
+    fireEvent.click(screen.getByRole("button", { name: /Alpha Room/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-initial-error")).toHaveTextContent(
+        "Temporary backend outage.",
+      );
+    });
+    expect(getRenderedBubbleIds(timeline)).toEqual([]);
+    expect(screen.queryByText(/DeletedAlpha msg/)).toBeNull();
+  });
+
+  it("clears cached page-1 history and controls when a cursor-page request fails with permission-denied or not-found", async () => {
+    const msgsA = makeRoomMessages(ROOM_A_ID, "RevokedAlpha", 56, 1798000000);
+    const msgsB = makeRoomMessages(ROOM_B_ID, "VanishedBeta", 56, 1798100000);
+
+    installMockBackend({
+      rooms: [
+        {
+          id: ROOM_A_ID,
+          kind: "group",
+          name: "Alpha Room",
+          member_ids: [FOUNDER_ID, WORKER_ID],
+          unread_count: 0,
+          last_message_at: 1798000056,
+        },
+        {
+          id: ROOM_B_ID,
+          kind: "group",
+          name: "Beta Room",
+          member_ids: [FOUNDER_ID, WORKER_ID],
+          unread_count: 0,
+          last_message_at: 1798100056,
+        },
+      ],
+      onRoomMessagesQuery: (q) => {
+        if (q.id === ROOM_A_ID) {
+          if (!q.cursor) {
+            return okResponse({ items: [...msgsA.slice(6)].reverse(), next_cursor: "cursor_revoked_p2" });
+          }
+          return errResponse(403, "permission-denied", "Room membership revoked.");
+        }
+        if (q.id === ROOM_B_ID) {
+          if (!q.cursor) {
+            return okResponse({ items: [...msgsB.slice(6)].reverse(), next_cursor: "cursor_vanished_p2" });
+          }
+          return errResponse(404, "not-found", "Beta Room was deleted.");
+        }
+        return errResponse(400, "invalid", `Unexpected query ${q.id}`);
+      },
+    });
+
+    render(
+      <AppProvider>
+        <MessagesWorkspace />
+      </AppProvider>,
+    );
+
+    const timeline = await screen.findByTestId("room-messages-timeline");
+    await within(timeline).findByText("RevokedAlpha msg 56");
+    expect(getRenderedBubbleIds(timeline)).toHaveLength(50);
+
+    // Cursor fetch receives 403 permission-denied -> clears cached page-1 messages & older controls
+    fireEvent.click(screen.getByTestId("room-history-load-older"));
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-initial-error")).toHaveTextContent(
+        "Room membership revoked.",
+      );
+    });
+    expect(getRenderedBubbleIds(timeline)).toEqual([]);
+    expect(screen.queryByText(/RevokedAlpha msg/)).toBeNull();
+    expect(screen.queryByTestId("room-history-older-error")).toBeNull();
+    expect(screen.queryByTestId("room-history-load-older")).toBeNull();
+    expect(screen.queryByTestId("room-history-exhausted")).toBeNull();
+
+    // Switch to Room B and test cursor-page 404 not-found
+    fireEvent.click(screen.getByRole("button", { name: /Beta Room/i }));
+    await within(timeline).findByText("VanishedBeta msg 56");
+    expect(getRenderedBubbleIds(timeline)).toHaveLength(50);
+
+    fireEvent.click(screen.getByTestId("room-history-load-older"));
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-initial-error")).toHaveTextContent(
+        "Beta Room was deleted.",
+      );
+    });
+    expect(getRenderedBubbleIds(timeline)).toEqual([]);
+    expect(screen.queryByText(/VanishedBeta msg/)).toBeNull();
+    expect(screen.queryByTestId("room-history-older-error")).toBeNull();
+    expect(screen.queryByTestId("room-history-load-older")).toBeNull();
+    expect(screen.queryByTestId("room-history-exhausted")).toBeNull();
+  });
+
+  it("fences a late older-page success arriving in the same tick as an observer not-found failure", async () => {
+    const msgsA = makeRoomMessages(ROOM_A_ID, "RaceRoom", 56, 1798000000);
+    const deferredPage2 = createDeferred<Response>();
+
+    installMockBackend({
+      rooms: [
+        {
+          id: ROOM_A_ID,
+          kind: "group",
+          name: "Race Room",
+          member_ids: [FOUNDER_ID, WORKER_ID],
+          unread_count: 0,
+          last_message_at: 1798000056,
+        },
+      ],
+      onRoomMessagesQuery: (q) => {
+        if (!q.cursor) {
+          return okResponse({ items: [...msgsA.slice(6)].reverse(), next_cursor: "cursor_race_p2" });
+        }
+        return deferredPage2.promise;
+      },
+    });
+
+    render(
+      <AppProvider>
+        <MessagesWorkspace />
+      </AppProvider>,
+    );
+
+    const timeline = await screen.findByTestId("room-messages-timeline");
+    await within(timeline).findByText("RaceRoom msg 56");
+
+    fireEvent.click(screen.getByTestId("room-history-load-older"));
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-load-older")).toBeDisabled();
+    });
+
+    // Emit observer not-found AND immediately resolve the deferred cursor response in the same act() tick
+    const page1Query: ReadQuery = { kind: "roomMessages", id: ROOM_A_ID };
+    await act(async () => {
+      emitWs({
+        type: "observation",
+        event: {
+          type: "failure",
+          queryKey: queryKey(page1Query),
+          query: page1Query,
+          failure: {
+            code: "not-found",
+            message: "Race Room no longer exists.",
+            retryable: false,
+          },
+        },
+      });
+      deferredPage2.resolve(
+        okResponse({ items: [...msgsA.slice(0, 6)].reverse(), next_cursor: null }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-initial-error")).toHaveTextContent(
+        "Race Room no longer exists.",
+      );
+    });
+    expect(getRenderedBubbleIds(timeline)).toEqual([]);
+    expect(screen.queryByText(/RaceRoom msg/)).toBeNull();
+    expect(screen.queryByTestId("room-history-load-older")).toBeNull();
+    expect(screen.queryByTestId("room-history-exhausted")).toBeNull();
+  });
+
+  it("preserves cached history, pagination controls, and in-flight older loads on transient HTTP and observer failures", async () => {
+    const msgsA = makeRoomMessages(ROOM_A_ID, "TransientRoom", 56, 1798000000);
+    const deferredPage2 = createDeferred<Response>();
+    let page1Calls = 0;
+
+    installMockBackend({
+      rooms: [
+        {
+          id: ROOM_A_ID,
+          kind: "group",
+          name: "Transient Room",
+          member_ids: [FOUNDER_ID, WORKER_ID],
+          unread_count: 0,
+          last_message_at: 1798000056,
+        },
+      ],
+      onRoomMessagesQuery: (q) => {
+        if (!q.cursor) {
+          page1Calls += 1;
+          if (page1Calls === 1) {
+            return okResponse({ items: [...msgsA.slice(6)].reverse(), next_cursor: "cursor_transient_p2" });
+          }
+          return errResponse(500, "unavailable", "Transient HTTP refresh failure.");
+        }
+        return deferredPage2.promise;
+      },
+    });
+
+    render(
+      <AppProvider>
+        <MessagesWorkspace />
+      </AppProvider>,
+    );
+
+    const timeline = await screen.findByTestId("room-messages-timeline");
+    await within(timeline).findByText("TransientRoom msg 56");
+    expect(getRenderedBubbleIds(timeline)).toHaveLength(50);
+
+    // Observer transient failure preserves all 50 cached messages and Load older button
+    const page1Query: ReadQuery = { kind: "roomMessages", id: ROOM_A_ID };
+    act(() => {
+      emitWs({
+        type: "observation",
+        event: {
+          type: "failure",
+          queryKey: queryKey(page1Query),
+          query: page1Query,
+          failure: {
+            code: "unavailable",
+            message: "Temporary observer blip.",
+            retryable: true,
+          },
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-refresh-error")).toHaveTextContent(
+        "Temporary observer blip.",
+      );
+    });
+    expect(getRenderedBubbleIds(timeline)).toHaveLength(50);
+    expect(screen.getByTestId("room-history-load-older")).toBeEnabled();
+
+    // Start loading older page 2, then trigger an HTTP page-1 transient 500 failure while page 2 is in flight
+    fireEvent.click(screen.getByTestId("room-history-load-older"));
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-load-older")).toBeDisabled();
+    });
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => "visible",
+    });
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-refresh-error")).toHaveTextContent(
+        "Transient HTTP refresh failure.",
+      );
+    });
+    expect(getRenderedBubbleIds(timeline)).toHaveLength(50);
+
+    // Resolving the in-flight older page succeeds cleanly despite the transient page-1 failures
+    await act(async () => {
+      deferredPage2.resolve(
+        okResponse({ items: [...msgsA.slice(0, 6)].reverse(), next_cursor: null }),
+      );
+    });
+
+    await within(timeline).findByText("TransientRoom msg 01");
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-exhausted")).toBeInTheDocument();
+    });
+    expect(getRenderedBubbleIds(timeline)).toEqual(msgsA.map((m) => String(m.id)));
+  });
+
+  it("clears an unselected room's cache and fences its pending older-page load when observer permission-denied arrives while viewing another room", async () => {
+    const msgsA = makeRoomMessages(ROOM_A_ID, "HiddenAlpha", 56, 1798000000);
+    const msgsB = makeRoomMessages(ROOM_B_ID, "ActiveBeta", 8, 1798100000);
+    const deferredPage2A = createDeferred<Response>();
+    let roomAMode: "ok" | "transient" = "ok";
+
+    installMockBackend({
+      rooms: [
+        {
+          id: ROOM_A_ID,
+          kind: "group",
+          name: "Alpha Room",
+          member_ids: [FOUNDER_ID, WORKER_ID],
+          unread_count: 0,
+          last_message_at: 1798000056,
+        },
+        {
+          id: ROOM_B_ID,
+          kind: "group",
+          name: "Beta Room",
+          member_ids: [FOUNDER_ID, WORKER_ID],
+          unread_count: 0,
+          last_message_at: 1798100008,
+        },
+      ],
+      onRoomMessagesQuery: (q) => {
+        if (q.id === ROOM_A_ID) {
+          if (roomAMode === "transient") {
+            return errResponse(500, "unavailable", "Alpha room temporarily unavailable.");
+          }
+          if (!q.cursor) {
+            return okResponse({ items: [...msgsA.slice(6)].reverse(), next_cursor: "cursor_hidden_p2" });
+          }
+          return deferredPage2A.promise;
+        }
+        if (q.id === ROOM_B_ID) {
+          return okResponse({ items: [...msgsB].reverse(), next_cursor: null });
+        }
+        return errResponse(400, "invalid", `Unexpected query ${q.id}`);
+      },
+    });
+
+    render(
+      <AppProvider>
+        <MessagesWorkspace />
+      </AppProvider>,
+    );
+
+    const timeline = await screen.findByTestId("room-messages-timeline");
+    await within(timeline).findByText("HiddenAlpha msg 56");
+
+    // Start Room A older load, then switch to Room B
+    fireEvent.click(screen.getByTestId("room-history-load-older"));
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-load-older")).toBeDisabled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Beta Room/i }));
+    await within(timeline).findByText("ActiveBeta msg 08");
+
+    // While viewing Room B, Room A receives observer permission-denied and then its late older page resolves
+    const page1QueryA: ReadQuery = { kind: "roomMessages", id: ROOM_A_ID };
+    act(() => {
+      emitWs({
+        type: "observation",
+        event: {
+          type: "failure",
+          queryKey: queryKey(page1QueryA),
+          query: page1QueryA,
+          failure: {
+            code: "permission-denied",
+            message: "Removed from Alpha Room.",
+            retryable: false,
+          },
+        },
+      });
+    });
+
+    await act(async () => {
+      deferredPage2A.resolve(
+        okResponse({ items: [...msgsA.slice(0, 6)].reverse(), next_cursor: null }),
+      );
+    });
+
+    // Room B stays untouched
+    expect(getRenderedBubbleIds(timeline)).toEqual(msgsB.map((m) => String(m.id)));
+
+    // Switching back to Room A under a transient reload error must show zero stale Room A messages
+    roomAMode = "transient";
+    fireEvent.click(screen.getByRole("button", { name: /Alpha Room/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("room-history-initial-error")).toHaveTextContent(
+        "Alpha room temporarily unavailable.",
+      );
+    });
+    expect(getRenderedBubbleIds(timeline)).toEqual([]);
+    expect(screen.queryByText(/HiddenAlpha msg/)).toBeNull();
+    expect(screen.queryByTestId("room-history-load-older")).toBeNull();
+    expect(screen.queryByTestId("room-history-exhausted")).toBeNull();
+  });
 });

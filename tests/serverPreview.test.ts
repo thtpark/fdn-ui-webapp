@@ -772,6 +772,122 @@ process.stdout.write(JSON.stringify({
     }
   });
 
+  it("validates mode change reason and revision in preview mode without recording proposals for invalid requests", async () => {
+    const beforeAgent = await post<{
+      ok: boolean;
+      response: { data: { mode: string; revision: number } };
+    }>("/api/query", { kind: "agent", id: PREVIEW_IDS.atlas });
+    expect(beforeAgent.status).toBe(200);
+    const initialMode = beforeAgent.data.response.data.mode;
+    const initialRev = beforeAgent.data.response.data.revision;
+
+    const proposalsBefore = await (await fetch(`${baseUrl}/api/proposals`)).json() as {
+      items: Array<{ id: string }>;
+    };
+
+    for (const badBody of [
+      { mode: "manual", reason: "" },
+      { mode: "manual", reason: "   \t\n  " },
+      { mode: "manual", reason: "\u0085" },
+      { mode: "manual", reason: " \t\u0085\u00A0\u2003\u2028\u2029\u3000\n " },
+      { mode: "ai", reason: "" },
+      { mode: "ai", reason: "   " },
+      { mode: "ai", reason: "\u0085" },
+      { mode: "ai", reason: "\u0085 \t\r\n\u00A0\u2003\u3000" },
+      { mode: "manual", reason: "bad\0reason" },
+      { mode: "ai", reason: "x".repeat(8193) },
+    ]) {
+      const res = await post<{ ok: boolean; error: { code: string; message: string } }>("/api/mutate", {
+        mutation: {
+          kind: "mode",
+          target: PREVIEW_IDS.atlas,
+          revision: initialRev,
+          body: badBody,
+        },
+      });
+      expect(res.status).toBe(400);
+      expect(res.data.ok).toBe(false);
+      expect(res.data.error.code).toBe("invalid");
+      expect(res.data.error.message).toBe("mode request reason is empty, too long, or contains a NUL byte");
+    }
+
+    const badMode = await post<{ ok: boolean; error: { code: string; message: string } }>("/api/mutate", {
+      mutation: {
+        kind: "mode",
+        target: PREVIEW_IDS.atlas,
+        revision: initialRev,
+        body: { mode: "paused", reason: "Valid reason" },
+      },
+    });
+    expect(badMode.status).toBe(400);
+    expect(badMode.data.ok).toBe(false);
+    expect(badMode.data.error.code).toBe("invalid");
+    expect(badMode.data.error.message).toBe("mode must be ai or manual");
+
+    const proposalsAfterInvalid = await (await fetch(`${baseUrl}/api/proposals`)).json() as {
+      items: Array<{ id: string }>;
+    };
+    expect(proposalsAfterInvalid.items.length).toBe(proposalsBefore.items.length);
+
+    const unchanged = await post<{
+      ok: boolean;
+      response: { data: { mode: string; revision: number } };
+    }>("/api/query", { kind: "agent", id: PREVIEW_IDS.atlas });
+    expect(unchanged.data.response.data.mode).toBe(initialMode);
+    expect(unchanged.data.response.data.revision).toBe(initialRev);
+
+    // Pause with valid reason succeeds and advances revision
+    const paused = await post<{
+      ok: boolean;
+      response: { data: { mode: string; revision: number; mode_reason: string } };
+    }>("/api/mutate", {
+      mutation: {
+        kind: "mode",
+        target: PREVIEW_IDS.atlas,
+        revision: initialRev,
+        body: { mode: "manual", reason: "Pause Atlas for maintenance" },
+      },
+    });
+    expect(paused.status).toBe(200);
+    expect(paused.data.ok).toBe(true);
+    expect(paused.data.response.data.mode).toBe("manual");
+    expect(paused.data.response.data.mode_reason).toBe("Pause Atlas for maintenance");
+    expect(paused.data.response.data.revision).toBe(initialRev + 1);
+
+    try {
+      // Stale revision fails with conflict without changing mode
+      const stale = await post<{ ok: boolean; error: { code: string; message: string } }>("/api/mutate", {
+        mutation: {
+          kind: "mode",
+          target: PREVIEW_IDS.atlas,
+          revision: initialRev,
+          body: { mode: "ai", reason: "Stale resume attempt" },
+        },
+      });
+      expect(stale.status).toBe(400);
+      expect(stale.data.ok).toBe(false);
+      expect(stale.data.error.code).toBe("conflict");
+    } finally {
+      // Resume with valid reason restores initial mode
+      const resumed = await post<{
+        ok: boolean;
+        response: { data: { mode: string; revision: number; mode_reason: string } };
+      }>("/api/mutate", {
+        mutation: {
+          kind: "mode",
+          target: PREVIEW_IDS.atlas,
+          revision: initialRev + 1,
+          body: { mode: initialMode, reason: "Resume Atlas after maintenance" },
+        },
+      });
+      expect(resumed.status).toBe(200);
+      expect(resumed.data.ok).toBe(true);
+      expect(resumed.data.response.data.mode).toBe(initialMode);
+      expect(resumed.data.response.data.mode_reason).toBe("Resume Atlas after maintenance");
+      expect(resumed.data.response.data.revision).toBe(initialRev + 2);
+    }
+  });
+
   it("resolves publicationVersion, project_adhoc, and scoped notes in preview mode", async () => {
     const pubVer = await post<{
       ok: boolean;

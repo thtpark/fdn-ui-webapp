@@ -1120,7 +1120,11 @@ describe("Unified actor authorization for web commands and protected terminal la
     };
 
     const modeWritePromise = hGate.post<{ ok: boolean }>("/api/mutate", {
-      mutation: { kind: "mode", target: FOUNDER_ID, body: { mode: "ai" } },
+      mutation: {
+        kind: "mode",
+        target: FOUNDER_ID,
+        body: { mode: "ai", reason: "Resume AI mode during gate check" },
+      },
     });
     await firstWriteStarted;
 
@@ -1390,7 +1394,10 @@ describe("Unified actor authorization for web commands and protected terminal la
     }>("/api/mutate", {
       mutation: {
         kind: "cliCommand",
-        body: { arguments: ["agent", "mode", FOUNDER_ID], input: { mode: "manual" } },
+        body: {
+          arguments: ["agent", "mode", FOUNDER_ID],
+          input: { mode: "manual", reason: "Pause self to manual mode" },
+        },
       },
     });
     expect(aiPauseToManual.status).toBe(200);
@@ -1723,5 +1730,182 @@ describe("Unified actor authorization for web commands and protected terminal la
     expect(discRes.status).toBe(400);
     expect(discRes.data.error.code).toBe("prerequisite");
     expect(disconnected.terminalManager.launches).toHaveLength(0);
+  });
+
+  it("rejects empty, whitespace, overlong, NUL, and invalid-mode requests before CLI dispatch or proposal creation", async () => {
+    const founder = await createHarness(MANUAL_FOUNDER);
+
+    const invalidCases: Array<{ label: string; mutation: Mutation; expectedMessage: RegExp }> = [
+      {
+        label: "typed pause missing reason",
+        mutation: { kind: "mode", target: WORKER_ID, body: { mode: "manual" } },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "typed pause empty reason",
+        mutation: { kind: "mode", target: WORKER_ID, body: { mode: "manual", reason: "" } },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "typed pause whitespace reason",
+        mutation: { kind: "mode", target: WORKER_ID, body: { mode: "manual", reason: "  \t\n  " } },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "typed pause U+0085-only reason",
+        mutation: { kind: "mode", target: WORKER_ID, body: { mode: "manual", reason: "\u0085" } },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "typed pause mixed server whitespace reason",
+        mutation: {
+          kind: "mode",
+          target: WORKER_ID,
+          body: { mode: "manual", reason: " \t\u0085\u00A0\u2003\u2028\u2029\u3000\n " },
+        },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "typed resume empty reason",
+        mutation: { kind: "mode", target: WORKER_ID, body: { mode: "ai", reason: "" } },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "typed resume whitespace reason",
+        mutation: { kind: "mode", target: WORKER_ID, body: { mode: "ai", reason: "   " } },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "typed resume U+0085-only reason",
+        mutation: { kind: "mode", target: WORKER_ID, body: { mode: "ai", reason: "\u0085" } },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "typed resume mixed server whitespace reason",
+        mutation: {
+          kind: "mode",
+          target: WORKER_ID,
+          body: { mode: "ai", reason: "\u0085 \t\r\n\u00A0\u2003\u3000" },
+        },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "typed NUL byte reason",
+        mutation: { kind: "mode", target: WORKER_ID, body: { mode: "manual", reason: "bad\0reason" } },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "typed >8192 byte reason",
+        mutation: { kind: "mode", target: WORKER_ID, body: { mode: "ai", reason: "a".repeat(8193) } },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "typed invalid mode value",
+        mutation: { kind: "mode", target: WORKER_ID, body: { mode: "paused", reason: "Valid reason" } },
+        expectedMessage: /mode must be ai or manual/i,
+      },
+      {
+        label: "cliCommand pause blank reason",
+        mutation: {
+          kind: "cliCommand",
+          body: { arguments: ["agent", "mode", WORKER_ID], input: { mode: "manual", reason: "   " } },
+        },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "cliCommand pause U+0085-only reason",
+        mutation: {
+          kind: "cliCommand",
+          body: { arguments: ["agent", "mode", WORKER_ID], input: { mode: "manual", reason: "\u0085" } },
+        },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "cliCommand pause mixed server whitespace reason",
+        mutation: {
+          kind: "cliCommand",
+          body: {
+            arguments: ["agent", "mode", WORKER_ID],
+            input: { mode: "manual", reason: " \t\u0085\u00A0\u3000\n " },
+          },
+        },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "cliCommand resume blank reason",
+        mutation: {
+          kind: "cliCommand",
+          body: { arguments: ["agent", "mode", WORKER_ID], input: { mode: "ai", reason: "" } },
+        },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "cliCommand resume U+0085-only reason",
+        mutation: {
+          kind: "cliCommand",
+          body: { arguments: ["agent", "mode", WORKER_ID], input: { mode: "ai", reason: "\u0085" } },
+        },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "cliCommand resume mixed server whitespace reason",
+        mutation: {
+          kind: "cliCommand",
+          body: {
+            arguments: ["agent", "mode", WORKER_ID],
+            input: { mode: "ai", reason: "\u0085\u2003 \t\n" },
+          },
+        },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+    ];
+
+    for (const tc of invalidCases) {
+      const res = await founder.post<{ ok: boolean; error: { code: string; message: string } }>(
+        "/api/mutate",
+        { mutation: tc.mutation },
+      );
+      expect(res.status, tc.label).toBe(400);
+      expect(res.data.ok, tc.label).toBe(false);
+      expect(res.data.error.code, tc.label).toBe("invalid");
+      expect(res.data.error.message, tc.label).toMatch(tc.expectedMessage);
+    }
+
+    expect(founder.stubCli.mutations).toHaveLength(0);
+    expect(await founder.listProposals()).toHaveLength(0);
+    expect(listProposalFilesOnDisk(founder.storeRoot)).toHaveLength(0);
+
+    // Valid pause and resume dispatch once each
+    const pauseRes = await founder.post<{ ok: boolean }>("/api/mutate", {
+      mutation: {
+        kind: "mode",
+        target: WORKER_ID,
+        revision: 3,
+        body: { mode: "manual", reason: "Pause worker for release verification" },
+      },
+    });
+    expect(pauseRes.status).toBe(200);
+    expect(pauseRes.data.ok).toBe(true);
+
+    const resumeRes = await founder.post<{ ok: boolean }>("/api/mutate", {
+      mutation: {
+        kind: "mode",
+        target: WORKER_ID,
+        revision: 4,
+        body: { mode: "ai", reason: "Resume worker after verification" },
+      },
+    });
+    expect(resumeRes.status).toBe(200);
+    expect(resumeRes.data.ok).toBe(true);
+
+    expect(founder.stubCli.mutations).toHaveLength(2);
+    expect(founder.stubCli.mutations[0].mutation.body).toEqual({
+      mode: "manual",
+      reason: "Pause worker for release verification",
+    });
+    expect(founder.stubCli.mutations[1].mutation.body).toEqual({
+      mode: "ai",
+      reason: "Resume worker after verification",
+    });
   });
 });

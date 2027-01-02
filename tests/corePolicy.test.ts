@@ -7,6 +7,8 @@ import {
   isPagedQuery,
   queryKey,
   requiresProtectedTerminal,
+  trimServerWhitespace,
+  validateModeChangeReason,
   validateNoteChangeReason,
   validateTaskVerifyBody,
 } from "../shared/commands";
@@ -132,6 +134,45 @@ describe("CLI commands, policies, and entity references", () => {
     expect(validateNoteChangeReason("a".repeat(8193))).not.toBeNull();
     expect(validateNoteChangeReason("Document release steps")).toBeNull();
     expect(validateNoteChangeReason("a".repeat(8192))).toBeNull();
+
+    expect(
+      buildMutationArguments({
+        kind: "mode",
+        target: "agent_22222222222222222222222222222222",
+        revision: 4,
+        body: { mode: "manual", reason: "Pause worker for maintenance" },
+      }),
+    ).toEqual({
+      args: ["agent", "mode", "agent_22222222222222222222222222222222", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(validateModeChangeReason("")).not.toBeNull();
+    expect(validateModeChangeReason("   \t\n  ")).not.toBeNull();
+    expect(validateModeChangeReason("\u0085")).not.toBeNull();
+    expect(validateModeChangeReason("\u0085\u0085")).not.toBeNull();
+    expect(
+      validateModeChangeReason(" \t\n\v\f\r\u0085\u00A0\u1680\u2000\u200A\u2028\u2029\u202F\u205F\u3000 "),
+    ).not.toBeNull();
+    const goIsSpaceCodePoints = [
+      0x0009, 0x000a, 0x000b, 0x000c, 0x000d, 0x0020, 0x0085, 0x00a0, 0x1680,
+      0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008,
+      0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000,
+    ];
+    for (const cp of goIsSpaceCodePoints) {
+      const ch = String.fromCodePoint(cp);
+      expect(trimServerWhitespace(ch), `U+${cp.toString(16).toUpperCase()}`).toBe("");
+      expect(validateModeChangeReason(ch), `U+${cp.toString(16).toUpperCase()}`).not.toBeNull();
+    }
+    expect(trimServerWhitespace("\u0085  Pause worker  \u3000\u0085")).toBe("Pause worker");
+    expect(trimServerWhitespace("\uFEFF")).toBe("\uFEFF");
+    expect(validateModeChangeReason("\u0085  Pause worker  \u0085")).toBeNull();
+    expect(validateModeChangeReason("has\0nul")).not.toBeNull();
+    expect(validateModeChangeReason("a".repeat(8193))).not.toBeNull();
+    expect(validateModeChangeReason(" " + "a".repeat(8192))).not.toBeNull();
+    expect(validateModeChangeReason("é".repeat(4097))).not.toBeNull();
+    expect(validateModeChangeReason("Pause worker for maintenance")).toBeNull();
+    expect(validateModeChangeReason("a".repeat(8192))).toBeNull();
+    expect(validateModeChangeReason("é".repeat(4096))).toBeNull();
 
     expect(
       buildMutationArguments({

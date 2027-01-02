@@ -29,6 +29,7 @@ import {
 } from "../shared/types.js";
 import {
   buildMutationArguments,
+  validateModeChangeReason,
   validateNoteChangeReason,
   validateOperationId,
 } from "../shared/commands.js";
@@ -943,6 +944,34 @@ export class FoundationLocalServer {
             error: {
               code: "invalid",
               message: "notes change reason is empty, too long, or contains a NUL byte",
+              retryable: false,
+            },
+            snapshot: this.getConnectionSnapshot(),
+          };
+        }
+      }
+      if (dispatchMutation.kind === "mode" && !existing) {
+        const rawMode = asString(dispatchMutation.body?.mode) ?? "";
+        if (rawMode !== "ai" && rawMode !== "manual") {
+          return {
+            outcome: "denied",
+            status: 400,
+            error: {
+              code: "invalid",
+              message: "mode must be ai or manual",
+              retryable: false,
+            },
+            snapshot: this.getConnectionSnapshot(),
+          };
+        }
+        const rawReason = asString(dispatchMutation.body?.reason) ?? "";
+        if (validateModeChangeReason(rawReason)) {
+          return {
+            outcome: "denied",
+            status: 400,
+            error: {
+              code: "invalid",
+              message: "mode request reason is empty, too long, or contains a NUL byte",
               retryable: false,
             },
             snapshot: this.getConnectionSnapshot(),

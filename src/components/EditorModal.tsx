@@ -10,6 +10,8 @@ import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from 
 import {
   buildTaskVerifyPayload,
   type TaskVerifyDecision,
+  trimServerWhitespace,
+  validateModeChangeReason,
   validateNoteChangeReason,
 } from "@shared/commands";
 import { getManualWriteEligibility } from "@shared/writePolicy";
@@ -121,7 +123,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
   const [model, setModel] = useState(
     asString(init.model) ?? asString(init.preferred_model) ?? "",
   );
-  const [mode, setMode] = useState(asString(init.mode) ?? "manual");
+  const [mode, setMode] = useState(asString(init.mode) === "ai" ? "ai" : "manual");
   const [pubKind, setPubKind] = useState(asString(init.kind) ?? "diary");
   const [scope, setScope] = useState(asString(init.scope) ?? "company");
   const [verifyDecision, setVerifyDecision] = useState<TaskVerifyDecision>(
@@ -160,6 +162,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       if (asString(d.body) !== undefined) setBody(asString(d.body) ?? "");
       if (asString(d.criteria) !== undefined) setCriteria(asString(d.criteria) ?? "");
       if (asString(d.reason) !== undefined) setReason(asString(d.reason) ?? "");
+      if (request.kind === "agentMode" && (d.mode === "manual" || d.mode === "ai")) {
+        setMode(d.mode);
+      }
       if (d.verifyDecision === "accept" || d.verifyDecision === "rework") {
         setVerifyDecision(d.verifyDecision);
       }
@@ -217,7 +222,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         draftKey,
         request.kind === "taskVerify"
           ? { reason, verifyDecision }
-          : { title, body, criteria, reason },
+          : request.kind === "agentMode"
+            ? { mode, reason }
+            : { title, body, criteria, reason },
       );
       if (!res?.ok) {
         return { ok: false, detail: "local draft storage did not confirm the save" };
@@ -315,9 +322,15 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
     "usageReset",
   ].includes(request.kind);
 
-  const needsReason = ["noteEdit", "usageReset", "signInRequest", "taskStop", "taskArchive", "taskVerify"].includes(
-    request.kind,
-  );
+  const needsReason = [
+    "noteEdit",
+    "agentMode",
+    "usageReset",
+    "signInRequest",
+    "taskStop",
+    "taskArchive",
+    "taskVerify",
+  ].includes(request.kind);
 
   const writeEligibility = getManualWriteEligibility(snapshot, {
     actionLabel: "Publishing",
@@ -566,9 +579,13 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             kind: "mode",
             target: t,
             revision: request.revision,
-            body: { mode, reason },
+            body: { mode, reason: trimServerWhitespace(reason) },
           },
-          refresh: [{ kind: "agents" }, { kind: "status" }],
+          refresh: [
+            { kind: "agents" },
+            ...(t ? [{ kind: "agent" as const, id: t }] : []),
+            { kind: "status" },
+          ],
         };
       case "agentPreferences":
         return {
@@ -688,9 +705,11 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
       const reasonErr =
         request.kind === "noteEdit"
           ? validateNoteChangeReason(reason.trim())
-          : !reason.trim()
-            ? "A clear non-secret reason is required."
-            : null;
+          : request.kind === "agentMode"
+            ? validateModeChangeReason(trimServerWhitespace(reason))
+            : !reason.trim()
+              ? "A clear non-secret reason is required."
+              : null;
       if (reasonErr) {
         setConfirmClearNote(false);
         setError(reasonErr);
@@ -945,8 +964,9 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
 
           {request.kind === "agentMode" && (
             <div className="field-group">
-              <label className="field-label">Automation mode</label>
+              <label className="field-label" htmlFor="editor-mode">Automation mode</label>
               <select
+                id="editor-mode"
                 className="select"
                 value={mode}
                 onChange={(e) => {
@@ -1169,7 +1189,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             </label>
           )}
 
-          {(needsReason || ["agentMode", "publicationEdit"].includes(request.kind)) && (
+          {(needsReason || request.kind === "publicationEdit") && (
             <div className="field-group">
               <label
                 className="field-label"

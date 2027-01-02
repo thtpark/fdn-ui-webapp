@@ -1,6 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
   AtSign,
   Bot,
   CheckCheck,
@@ -19,8 +18,10 @@ import {
 } from "lucide-react";
 import type { JSONObject } from "@shared/types";
 import { asArray, asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
+import { groupAlertMessages } from "@shared/alertGrouping";
 import { getManualWriteEligibility } from "@shared/writePolicy";
-import { useApp } from "../state/AppContext";
+import { snapshotBindingKey, useApp } from "../state/AppContext";
+import { AlertGroupList } from "../components/AlertGroupList";
 import { ErrorNotice, formatRelative, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
 import { ChatWorkspace } from "./ChatWorkspace";
@@ -52,6 +53,7 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
     openAnnouncement,
     openHumanHelp,
     resolveEntityLabel,
+    reconnectVersion,
   } = useApp();
 
   const [showingAssistant, setShowingAssistant] = useState(initialAssistant);
@@ -64,6 +66,12 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   const [showNewRoomModal, setShowNewRoomModal] = useState(false);
   const [showMembersModal, setShowMembersModal] = useState(false);
   const [showAlerts, setShowAlerts] = useState(true);
+  const [selectedAlertGroupId, setSelectedAlertGroupId] = useState<string | null>(null);
+  const [expandedAlertGroupIds, setExpandedAlertGroupIds] = useState<Set<string>>(() => new Set());
+  const [extraInboxPages, setExtraInboxPages] = useState<JSONObject[][]>([]);
+  const [extraNextCursor, setExtraNextCursor] = useState<string | null | undefined>(undefined);
+  const [loadingMoreAlerts, setLoadingMoreAlerts] = useState(false);
+  const alertBindingKeyRef = useRef<string | null>(snapshotBindingKey(snapshot));
 
   // New conversation modal fields
   const [newRoomKind, setNewRoomKind] = useState<"direct" | "group" | "project">("direct");
@@ -109,13 +117,65 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
   useEffect(() => {
     void loadResource({ kind: "rooms" });
     void loadResource({ kind: "inbox", limit: 50 });
-  }, [loadResource]);
+  }, [loadResource, reconnectVersion]);
 
-  const inboxItems = extractItems(getResource({ kind: "inbox", limit: 50 }).value);
-  const handoffAlerts = useMemo(
-    () => inboxItems.filter((m) => asObject(m.help_scope) !== undefined),
-    [inboxItems],
+  const currentBindingKey = snapshotBindingKey(snapshot);
+  useEffect(() => {
+    if (alertBindingKeyRef.current !== currentBindingKey) {
+      alertBindingKeyRef.current = currentBindingKey;
+      setExtraInboxPages([]);
+      setExtraNextCursor(undefined);
+      setSelectedAlertGroupId(null);
+      setExpandedAlertGroupIds(new Set());
+    }
+  }, [currentBindingKey]);
+
+  const inboxPage1State = getResource({ kind: "inbox", limit: 50 });
+  const inboxPage1Items = useMemo(
+    () => extractItems(inboxPage1State.value),
+    [inboxPage1State.value],
   );
+  const page1NextCursor = asString(asObject(inboxPage1State.value)?.next_cursor) ?? null;
+  const activeAlertNextCursor =
+    extraNextCursor !== undefined ? extraNextCursor : page1NextCursor;
+
+  const alertSummary = useMemo(
+    () =>
+      groupAlertMessages([inboxPage1Items, ...extraInboxPages], {
+        viewerId: snapshot.actor?.id,
+      }),
+    [inboxPage1Items, extraInboxPages, snapshot.actor?.id],
+  );
+
+  const handleSelectAndToggleAlertGroup = useCallback((groupId: string) => {
+    // Passive viewing: selecting or expanding an alert group never marks read or mutates disposition.
+    setSelectedAlertGroupId(groupId);
+    setExpandedAlertGroupIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupId)) {
+        next.delete(groupId);
+      } else {
+        next.add(groupId);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleLoadMoreAlerts = useCallback(async () => {
+    if (!activeAlertNextCursor || loadingMoreAlerts) return;
+    setLoadingMoreAlerts(true);
+    try {
+      const res = await loadResource({ kind: "inbox", limit: 50, cursor: activeAlertNextCursor });
+      const items = extractItems(res.value);
+      const nextCursor = asString(asObject(res.value)?.next_cursor) ?? null;
+      if (items.length > 0) {
+        setExtraInboxPages((prev) => [...prev, items]);
+      }
+      setExtraNextCursor(nextCursor);
+    } finally {
+      setLoadingMoreAlerts(false);
+    }
+  }, [activeAlertNextCursor, loadingMoreAlerts, loadResource]);
 
   const roomMembersOf = (room: JSONObject | undefined): string[] =>
     (asArray(room?.member_ids) ?? asArray(room?.members) ?? [])
@@ -427,53 +487,30 @@ export const MessagesWorkspace: React.FC<{ initialAssistant?: boolean }> = ({
             </button>
           )}
 
-          {/* Protected Agent Alerts & Handoffs */}
-          {handoffAlerts.length > 0 && (
-            <div style={{ marginBottom: 8 }}>
-              <button
-                type="button"
-                className="list-row"
-                style={{ background: "var(--orange-soft)", color: "var(--orange)" }}
-                onClick={() => setShowAlerts((s) => !s)}
-              >
-                <span className="row" style={{ fontWeight: 600, fontSize: 12.5 }}>
-                  <AlertTriangle size={14} /> Agent alerts &amp; handoffs ({handoffAlerts.length})
-                </span>
-              </button>
-              {showAlerts &&
-                handoffAlerts.map((alert) => {
-                  const senderId = asString(alert.sender_id) ?? asString(alert.from) ?? "";
-                  const senderName = resolveEntityLabel(senderId);
-                  return (
-                    <div
-                      key={asString(alert.id)}
-                      className="card"
-                      style={{ padding: 10, marginTop: 4, borderColor: "var(--orange)" }}
-                    >
-                      <div className="small">
-                        <strong>{senderName}:</strong> {asString(alert.body)}
-                      </div>
-                      <div className="row" style={{ marginTop: 6 }}>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() =>
-                            openHumanHelp({
-                              agentId: senderId,
-                              agentName: senderName,
-                              helpMessageId: asString(alert.id),
-                              provider: asString(asObject(alert.help_scope)?.provider),
-                            })
-                          }
-                        >
-                          <LifeBuoy size={12} /> Help {senderName}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-            </div>
-          )}
+          {/* Grouped Agent Alerts & Protected Handoffs */}
+          <AlertGroupList
+            summary={alertSummary}
+            showAlerts={showAlerts}
+            onToggleSection={() => setShowAlerts((s) => !s)}
+            selectedGroupId={selectedAlertGroupId}
+            expandedGroupIds={expandedAlertGroupIds}
+            onSelectAndToggleGroup={handleSelectAndToggleAlertGroup}
+            resolveEntityLabel={resolveEntityLabel}
+            onOpenHumanHelp={(action, agentName) =>
+              openHumanHelp({
+                agentId: action.agentId,
+                agentName,
+                helpMessageId: action.messageId,
+                provider: action.provider,
+              })
+            }
+            onInspectAgent={(agentId) => navigate("agents", { agentId })}
+            onOpenTask={(taskId) => navigate("tasks", { taskId, taskTab: "list" })}
+            onOpenProject={(projectId) => navigate("projects", { projectId })}
+            hasMore={Boolean(activeAlertNextCursor)}
+            loadingMore={loadingMoreAlerts}
+            onLoadMore={() => void handleLoadMoreAlerts()}
+          />
 
           {/* Room List */}
           {filteredRooms.map((room) => {

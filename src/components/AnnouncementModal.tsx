@@ -1,7 +1,10 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Megaphone, RefreshCw, X } from "lucide-react";
 import type { AnnouncementRequest } from "@shared/types";
 import { asArray, asNumber, asObject, asString } from "@shared/types";
+import { getAnnouncementAuthority } from "@shared/announcementAuthority";
+import { resolveProjectSnapshotFromStates } from "@shared/projectSnapshot";
+import { getManualWriteEligibility } from "@shared/writePolicy";
 import { useApp } from "../state/AppContext";
 import { ErrorNotice, StateBadge } from "./Common";
 
@@ -11,12 +14,45 @@ const UPGRADE_TEMPLATE = `Please prepare for a Foundation software upgrade:
 3. Reply in your private thread once readiness checks are complete.`;
 
 export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ request }) => {
-  const { closeAnnouncement, getResource, loadResource, executeMutation, manualAvailable, writing } =
+  const { closeAnnouncement, getResource, loadResource, executeMutation, projects, snapshot, writing } =
     useApp();
   const [kind, setKind] = useState<"request" | "notice" | "upgrade-request">("request");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const writeEligibility = getManualWriteEligibility(snapshot, {
+    actionLabel: "Sending announcements",
+  });
+
+  const projectsState = getResource({ kind: "projects" });
+  const projectSingleState =
+    request.scope === "project" && request.projectId
+      ? getResource({ kind: "project", id: request.projectId })
+      : undefined;
+  const targetProject =
+    request.scope === "project" && request.projectId
+      ? resolveProjectSnapshotFromStates(request.projectId, projectsState, projectSingleState)
+      : undefined;
+  const projectsLoaded =
+    projectsState.loadedAt !== undefined ||
+    (request.scope === "project" && projectSingleState?.loadedAt !== undefined);
+  const authority = getAnnouncementAuthority(snapshot.actor, projects, {
+    scope: request.scope,
+    project: targetProject,
+    projectId: request.projectId,
+    projectsLoaded,
+  });
+  const authorityBlocked = snapshot.connected && authority.known && !authority.authorized;
 
   const audienceQuery = {
     kind: "announcementAudience" as const,
@@ -24,12 +60,28 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
     project: request.projectId,
   };
   const audienceState = getResource(audienceQuery);
+  const audienceFailure = snapshot.connected ? audienceState.failure : undefined;
+  const authorityReason =
+    authorityBlocked && snapshot.actor?.active ? authority.reason : undefined;
+  const primaryAudienceError = audienceFailure ?? authorityReason;
 
   useEffect(() => {
-    void loadResource(audienceQuery);
-  }, [request.scope, request.projectId]);
+    if (!snapshot.connected) {
+      return;
+    }
+    void loadResource(audienceQuery).then((res) => {
+      if (!mountedRef.current || !res.failure) return;
+      void loadResource({ kind: "projects" });
+      if (request.scope === "project" && request.projectId) {
+        void loadResource({ kind: "project", id: request.projectId });
+      }
+    });
+  }, [request.id, request.scope, request.projectId, snapshot.connected, snapshot.actor?.id]);
 
-  const audienceObj = asObject(audienceState.value);
+  const audienceObj =
+    !authorityBlocked && !audienceFailure && !audienceState.loading
+      ? asObject(audienceState.value)
+      : undefined;
   const recipients = (asArray(audienceObj?.recipients) ?? [])
     .map((r) => {
       const ro = asObject(r);
@@ -41,6 +93,29 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
     })
     .filter((r) => r.id);
   const epoch = asNumber(audienceObj?.project_epoch) ?? asNumber(audienceObj?.epoch) ?? 0;
+  const canSend =
+    writeEligibility.eligible &&
+    !authorityBlocked &&
+    !audienceFailure &&
+    !audienceState.loading &&
+    !writing &&
+    recipients.length > 0;
+
+  const normalizeNotice = (text: string | undefined) =>
+    text?.trim().toLowerCase().replace(/\.$/, "") ?? "";
+  const showAudienceError =
+    Boolean(primaryAudienceError) &&
+    normalizeNotice(primaryAudienceError) !== normalizeNotice(writeEligibility.reason) &&
+    normalizeNotice(primaryAudienceError) !== normalizeNotice(error ?? undefined);
+
+  const handleRefreshAudience = () => {
+    setError(null);
+    void loadResource({ kind: "projects" });
+    if (request.scope === "project" && request.projectId) {
+      void loadResource({ kind: "project", id: request.projectId });
+    }
+    void loadResource(audienceQuery);
+  };
 
   const handleKindChange = (next: "request" | "notice" | "upgrade-request") => {
     setKind(next);
@@ -51,29 +126,46 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
   };
 
   const handleSend = async () => {
+    if (!canSend || submittingRef.current) {
+      return;
+    }
     setError(null);
     if (!title.trim() || !body.trim()) {
       setError("Title and message body are required.");
       return;
     }
-    const res = await executeMutation(
-      {
-        kind: "announcementSend",
-        body: {
-          scope: asString(audienceObj?.scope) ?? request.scope,
-          project_id: asString(audienceObj?.project_id) ?? request.projectId ?? "",
-          project_epoch: epoch,
-          kind,
-          title: title.trim(),
-          body: body.trim(),
-          recipient_ids: recipients.map((r) => r.id),
-          attachment_ids: [],
+    submittingRef.current = true;
+    try {
+      const res = await executeMutation(
+        {
+          kind: "announcementSend",
+          body: {
+            scope: asString(audienceObj?.scope) ?? request.scope,
+            project_id: asString(audienceObj?.project_id) ?? request.projectId ?? "",
+            project_epoch: epoch,
+            kind,
+            title: title.trim(),
+            body: body.trim(),
+            recipient_ids: recipients.map((r) => r.id),
+            attachment_ids: [],
+          },
         },
-      },
-      { refreshQueries: [{ kind: "inbox" }] },
-    );
-    if (res.ok) closeAnnouncement();
-    else setError(res.error ?? "Failed to send announcement.");
+        { refreshQueries: [{ kind: "inbox" }] },
+      );
+      if (!mountedRef.current) return;
+      if (res.ok) closeAnnouncement();
+      else if (!res.ignoredBusy) {
+        setError(res.error ?? "Failed to send announcement.");
+        if (res.code === "permission-denied") {
+          void loadResource({ kind: "projects" });
+          if (request.scope === "project" && request.projectId) {
+            void loadResource({ kind: "project", id: request.projectId });
+          }
+        }
+      }
+    } finally {
+      submittingRef.current = false;
+    }
   };
 
   return (
@@ -94,10 +186,13 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
         </div>
 
         <div className="modal-body">
-          {!manualAvailable && (
-            <ErrorNotice message="Sending announcements requires connected Manual mode." />
+          {!writeEligibility.eligible && writeEligibility.reason && (
+            <ErrorNotice message={writeEligibility.reason} />
           )}
-          {error && <ErrorNotice message={error} />}
+          {showAudienceError && primaryAudienceError && (
+            <ErrorNotice message={primaryAudienceError} />
+          )}
+          {error && error !== writeEligibility.reason && <ErrorNotice message={error} />}
 
           <div className="card" style={{ padding: 12 }}>
             <div className="row-between">
@@ -105,13 +200,18 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => void loadResource(audienceQuery)}
+                disabled={!snapshot.connected || writing}
+                onClick={handleRefreshAudience}
               >
                 <RefreshCw size={12} /> Refresh audience
               </button>
             </div>
             <div className="row wrap" style={{ marginTop: 8 }}>
-              {recipients.length === 0 ? (
+              {audienceState.loading ? (
+                <span className="small muted">Loading audience preview...</span>
+              ) : authorityBlocked || audienceFailure ? (
+                <span className="small muted">Audience preview unavailable.</span>
+              ) : recipients.length === 0 ? (
                 <span className="small muted">No active recipients resolved.</span>
               ) : (
                 recipients.map((r) => <StateBadge key={r.id} text={r.name} />)
@@ -182,7 +282,8 @@ export const AnnouncementModal: React.FC<{ request: AnnouncementRequest }> = ({ 
           <button
             type="button"
             className="btn btn-primary"
-            disabled={!manualAvailable || writing || recipients.length === 0}
+            disabled={!canSend}
+            aria-busy={writing || undefined}
             onClick={() => void handleSend()}
           >
             {writing ? "Sending..." : `Send to ${recipients.length} recipient(s)`}

@@ -13,10 +13,11 @@ import {
 import type { ChatProviderId } from "@shared/types";
 import { asBool, asNumber, asObject, asString, extractItems } from "@shared/types";
 import type { WorkspaceSection } from "@shared/navigation";
-import { useApp } from "../state/AppContext";
+import { snapshotBindingKey, useApp } from "../state/AppContext";
 import { EntityTimestamp, JSONInspector, ResourceContent, StateBadge } from "../components/Common";
 import { MarkdownContent } from "../components/MarkdownContent";
 import { AgentDiagnosticsView } from "./AgentDiagnosticsView";
+import { VersionHistory } from "../components/VersionHistory";
 
 export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ section }) => {
   const {
@@ -25,7 +26,8 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
     proposals,
     refreshProposals,
     executeMutation,
-    manualAvailable,
+    canWrite,
+    writing,
     openEditor,
     chatProviders,
     refreshChatProviders,
@@ -35,6 +37,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
   } = useApp();
 
   const [selectedGuideId, setSelectedGuideId] = useState("");
+  const bindingKey = snapshotBindingKey(snapshot);
 
   const guidesList = extractItems(getResource({ kind: "guides" }).value);
   const resolvedGuideId =
@@ -51,26 +54,36 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
 
   useEffect(() => {
     if (section === "activity") {
-      void loadResource({ kind: "events" });
-      void loadResource({ kind: "mentions" });
+      if (snapshot.connected) {
+        void loadResource({ kind: "events" });
+        void loadResource({ kind: "mentions" });
+      }
     } else if (section === "workspaces") {
-      void loadResource({ kind: "workspaces" });
-      void loadResource({ kind: "inventory" });
+      if (snapshot.connected) {
+        void loadResource({ kind: "workspaces" });
+        void loadResource({ kind: "inventory" });
+      }
     } else if (section === "providers") {
-      void loadResource({ kind: "preferences" });
-      void refreshChatProviders();
+      if (snapshot.connected) {
+        void loadResource({ kind: "preferences" });
+        void refreshChatProviders();
+      }
     } else if (section === "devices") {
-      void loadResource({ kind: "devices" });
+      if (snapshot.connected) {
+        void loadResource({ kind: "devices" });
+      }
     } else if (section === "diagnostics") {
       void loadResource({ kind: "doctor" });
-      void loadResource({ kind: "work" });
-      void loadResource({ kind: "configuration" });
-      void loadResource({ kind: "retention" });
-      void refreshProposals();
+      if (snapshot.connected) {
+        void loadResource({ kind: "work" });
+        void loadResource({ kind: "configuration" });
+        void loadResource({ kind: "retention" });
+        void refreshProposals();
+      }
     } else if (section === "help") {
       void loadResource({ kind: "guides" });
     }
-  }, [section]);
+  }, [section, snapshot.connected, bindingKey, loadResource, refreshProposals, refreshChatProviders]);
 
   useEffect(() => {
     if (section === "help" && resolvedGuideId) {
@@ -187,7 +200,15 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
               <div key={p.id} className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div className="row-between">
                   <strong>{p.name}</strong>
-                  <StateBadge text={p.ready ? "Ready" : "Not ready"} />
+                  <StateBadge
+                    text={
+                      p.ready && p.chatSupported !== false
+                        ? "Ready"
+                        : p.authenticated && p.chatSupported === false
+                          ? "Chat unsupported"
+                          : "Not ready"
+                    }
+                  />
                 </div>
                 <div className="small muted">{p.statusText}</div>
                 {p.models.length > 0 && (
@@ -233,7 +254,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
                       )}
                     </>
                   )}
-                  {p.ready && (
+                  {p.ready && p.chatSupported !== false && (
                     <button
                       type="button"
                       className="btn btn-sm btn-ghost"
@@ -276,7 +297,10 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
             </button>
           </div>
 
-          {snapshot.connected && <AgentDiagnosticsView />}
+          {snapshot.connected && (
+            <VersionHistory key={`history-${bindingKey ?? "connected"}`} loadResource={loadResource} />
+          )}
+          {snapshot.connected && <AgentDiagnosticsView key={bindingKey ?? "connected"} />}
 
           {/* Retained Private Proposals & Exact Reconciliation */}
           <div className="card">
@@ -308,7 +332,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
                           <button
                             type="button"
                             className="btn btn-sm"
-                            disabled={!manualAvailable}
+                            disabled={!canWrite}
                             onClick={() =>
                               void executeMutation(prop.mutation, { operationId: prop.id })
                             }
@@ -380,6 +404,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
+                disabled={writing}
                 onClick={() => openEditor({ kind: "workspaceBind" })}
               >
                 <Plus size={13} /> Bind workspace
@@ -411,6 +436,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
                         <button
                           type="button"
                           className="btn btn-sm"
+                          disabled={!canWrite}
                           onClick={() =>
                             void executeMutation(
                               { kind: enabled ? "workspaceDisable" : "workspaceEnable", target: id },
@@ -532,7 +558,7 @@ export const InformationWorkspace: React.FC<{ section: WorkspaceSection }> = ({ 
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={!manualAvailable}
+                  disabled={!canWrite}
                   onClick={() =>
                     void executeMutation(
                       { kind: "mentionAcknowledge", target: mid },

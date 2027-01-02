@@ -1,7 +1,7 @@
 {
   "name": "fdn-ui-webapp",
   "productName": "Foundation",
-  "version": "0.4.32",
+  "version": "0.4.35",
   "description": "Foundation Desktop & Localhost Web App (React + TypeScript + Vite + Electron for Linux/Ubuntu)",
   "author": "Foundation <foundation@localhost>",
   "private": true,

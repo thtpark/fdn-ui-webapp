@@ -5,13 +5,39 @@ import type {
   CLIResponse,
   ConnectionSettings,
   ConnectionSnapshot,
+  DiagnosticsSnapshotRecord,
   JSONValue,
   Mutation,
   ObservationEvent,
   ProposalRecord,
   ReadQuery,
 } from "@shared/types";
+import { formatErrorMessage } from "@shared/types";
 import type { SavedTaskFilter } from "@shared/navigation";
+
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly code: string;
+  public readonly retryable: boolean;
+  public readonly snapshot?: ConnectionSnapshot;
+
+  constructor(
+    message: string,
+    opts: {
+      status?: number;
+      code?: string;
+      retryable?: boolean;
+      snapshot?: ConnectionSnapshot;
+    } = {},
+  ) {
+    super(message);
+    this.name = "ApiError";
+    this.status = opts.status ?? 500;
+    this.code = opts.code ?? "internal";
+    this.retryable = opts.retryable ?? false;
+    this.snapshot = opts.snapshot;
+  }
+}
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -21,10 +47,64 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  const data = (await res.json()) as T & { ok?: boolean; error?: { code: string; message: string } };
+  const fallbackCode =
+    res.status === 403
+      ? "permission-denied"
+      : res.status === 404
+        ? "not-found"
+        : res.status === 409
+          ? "conflict"
+          : res.status === 400
+            ? "invalid"
+            : "internal";
+  let data: (T & { ok?: boolean; error?: unknown; snapshot?: ConnectionSnapshot }) | undefined;
+  let rawText = "";
+  if (typeof res.text === "function") {
+    try {
+      rawText = (await res.text()).trim();
+      if (rawText) {
+        data = JSON.parse(rawText) as T & {
+          ok?: boolean;
+          error?: unknown;
+          snapshot?: ConnectionSnapshot;
+        };
+      }
+    } catch {
+      // Non-JSON body; handled below via rawText
+    }
+  } else if (typeof res.json === "function") {
+    try {
+      data = (await res.json()) as T & {
+        ok?: boolean;
+        error?: unknown;
+        snapshot?: ConnectionSnapshot;
+      };
+    } catch {
+      // Unreadable JSON body
+    }
+  }
   if (!res.ok) {
-    const msg = data?.error?.message ?? `HTTP ${res.status}`;
-    throw new Error(msg);
+    const fallback = rawText || `HTTP ${res.status}`;
+    const msg = formatErrorMessage(data?.error ?? data, fallback);
+    const errObj =
+      data?.error && typeof data.error === "object"
+        ? (data.error as { code?: unknown; retryable?: unknown })
+        : undefined;
+    const errCode = typeof errObj?.code === "string" ? errObj.code : undefined;
+    const errRetryable =
+      typeof errObj?.retryable === "boolean" ? errObj.retryable : res.status >= 500;
+    throw new ApiError(msg, {
+      status: res.status,
+      code: errCode ?? fallbackCode,
+      retryable: errRetryable,
+      snapshot: data?.snapshot,
+    });
+  }
+  if (data === undefined) {
+    throw new ApiError(`Invalid JSON response (HTTP ${res.status}).`, {
+      status: res.status,
+      retryable: false,
+    });
   }
   return data;
 }
@@ -92,7 +172,7 @@ export const api = {
 
   listDiagnosticsCache(): Promise<{
     ok: boolean;
-    items: Array<{ agent_id: string; saved_at: number; snapshot: JSONValue }>;
+    items: DiagnosticsSnapshotRecord[];
   }> {
     return apiFetch("/api/diagnostics-cache");
   },
@@ -189,6 +269,7 @@ export const api = {
 export type ServerWsMessage =
   | { type: "connection_snapshot"; snapshot: ConnectionSnapshot }
   | { type: "observation"; event: ObservationEvent }
+  | { type: "proposals_updated" }
   | { type: "chat_update"; conversation: ChatConversation }
   | { type: "chat_ui_effect"; effect: { type: string; payload: Record<string, unknown> } };
 

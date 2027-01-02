@@ -246,6 +246,7 @@ describe("TaskWorkspace edited comment revision label", () => {
         task_id: TASK_ID,
         kind: "comment",
         author_id: DELEGATE_ID,
+        parent_id: COMMENT_REV1_ID,
         body: "Edited twice rev 3 comment",
         created_at: 1797600300,
         updated_at: 1797600340,
@@ -350,13 +351,21 @@ describe("TaskWorkspace edited comment revision label", () => {
         expect(unlabeledCard.textContent).not.toContain("(edited)");
       }
 
-      // Unrelated activity and worklogs must also not expose comment Edit buttons
+      // Unrelated activity and worklogs must not expose comment Edit or Reply buttons
+      expect(within(worklogRev1Card).queryByRole("button", { name: "Edit" })).toBeNull();
+      expect(within(worklogRev1Card).queryByRole("button", { name: "Reply" })).toBeNull();
       expect(within(worklogRev2Card).queryByRole("button", { name: "Edit" })).toBeNull();
+      expect(within(worklogRev2Card).queryByRole("button", { name: "Reply" })).toBeNull();
       expect(within(unrelatedCard).queryByRole("button", { name: "Edit" })).toBeNull();
+      expect(within(unrelatedCard).queryByRole("button", { name: "Reply" })).toBeNull();
+      expect(within(rev1Card).getByRole("button", { name: "Reply" })).toBeInTheDocument();
+      expect(within(rev2Card).getByRole("button", { name: "Reply" })).toBeInTheDocument();
 
-      // Run card stays unlabeled
+      // Run card stays unlabeled and omits Edit/Reply
       const runSummary = screen.getByText("Run item with revision 2 must stay unlabeled");
       expect(runSummary.parentElement?.textContent).not.toContain("(edited)");
+      expect(within(runSummary.parentElement as HTMLElement).queryByRole("button", { name: "Edit" })).toBeNull();
+      expect(within(runSummary.parentElement as HTMLElement).queryByRole("button", { name: "Reply" })).toBeNull();
 
       // Revisions 2 (same-second) and 3 show edited labels with exact server revisions
       const rev2Badge = rev2Card.querySelector("[data-edited-comment]") as HTMLElement;
@@ -370,6 +379,7 @@ describe("TaskWorkspace edited comment revision label", () => {
       expect(rev3Badge.getAttribute("data-comment-revision")).toBe("3");
       expect(rev3Badge.textContent).toContain("(edited)");
       expect(rev3Badge.textContent).toContain("Rev 3");
+      expect(rev3Card.querySelector(`[data-parent-id="${COMMENT_REV1_ID}"]`)).not.toBeNull();
     };
 
     const firstRender = render(<App />);

@@ -3,7 +3,7 @@ import type { JSONObject } from "./types.js";
 import { asNumber, asString } from "./types.js";
 
 export function getEditedCommentRevision(entry: JSONObject): number | undefined {
-  if (asString(entry.kind) !== "comment") return undefined;
+  if (asString(entry.kind)?.trim() !== "comment") return undefined;
   const revision = asNumber(entry.revision);
   if (revision === undefined || !Number.isInteger(revision) || revision <= 1) {
     return undefined;
@@ -26,8 +26,95 @@ export interface DiscussionParentContext {
   excerpt?: string;
 }
 
+export interface CommentReplyTargetResult {
+  hasParent: boolean;
+  valid: boolean;
+  parentId?: string;
+  error?: string;
+}
+
+export const INVALID_REPLY_PARENT_ERROR =
+  "Threaded replies can only target a comment in this task.";
+
+const NON_COMMENT_PARENT_PREFIXES = new Set([
+  "agent",
+  "project",
+  "task",
+  "msg",
+  "message",
+  "room",
+  "rmsg",
+  "worklog",
+  "run",
+  "session",
+  "grant",
+  "assistance",
+  "device",
+  "file",
+  "pub",
+  "publication",
+  "pubver",
+  "note",
+]);
+
+export function isValidCommentReplyParentId(rawId: string | undefined): boolean {
+  const id = rawId?.trim();
+  if (!id || id.includes("\0") || id.includes("/") || id.includes("..")) {
+    return false;
+  }
+  const parsed = parseEntityId(id);
+  if (parsed) {
+    return parsed.kind === "comment" || parsed.kind === "entry";
+  }
+  if (id === "project_foundation" || id.startsWith("note:")) {
+    return false;
+  }
+  const underscore = id.indexOf("_");
+  if (underscore > 0) {
+    const prefix = id.slice(0, underscore).toLowerCase();
+    if (NON_COMMENT_PARENT_PREFIXES.has(prefix)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function getReplyableCommentId(entry: JSONObject): string | undefined {
+  if (asString(entry.kind)?.trim() !== "comment") return undefined;
+  const id = asString(entry.id)?.trim();
+  if (!id || !isValidCommentReplyParentId(id)) return undefined;
+  return id;
+}
+
+export function canReplyToDiscussionEntry(entry: JSONObject): boolean {
+  return getReplyableCommentId(entry) !== undefined;
+}
+
+export function inspectCommentReplyTarget(
+  initial: JSONObject | undefined,
+): CommentReplyTargetResult {
+  if (!initial) {
+    return { hasParent: false, valid: true };
+  }
+  const rawParentId = asString(initial.parent_id)?.trim();
+  const rawReplyToId = asString(initial.reply_to_id)?.trim();
+  const rawParentKind = asString(initial.parent_kind)?.trim();
+
+  if (!rawParentId && !rawReplyToId && !rawParentKind) {
+    return { hasParent: false, valid: true };
+  }
+  if (rawParentKind && rawParentKind !== "comment") {
+    return { hasParent: true, valid: false, error: INVALID_REPLY_PARENT_ERROR };
+  }
+  const candidate = rawParentId || rawReplyToId;
+  if (!candidate || !isValidCommentReplyParentId(candidate)) {
+    return { hasParent: true, valid: false, error: INVALID_REPLY_PARENT_ERROR };
+  }
+  return { hasParent: true, valid: true, parentId: candidate };
+}
+
 export function getDiscussionParentId(entry: JSONObject): string | undefined {
-  if (asString(entry.kind) === "worklog") return undefined;
+  if (asString(entry.kind)?.trim() !== "comment") return undefined;
   const parentId = asString(entry.parent_id)?.trim();
   if (!parentId) return undefined;
   const entryId = asString(entry.id)?.trim();
@@ -89,7 +176,7 @@ export function resolveDiscussionParent(
   const inTimeline = inLoadedPage && (visibleIds ? visibleIds.has(parentId) : true);
   const parsed = parseEntityId(parentId);
   const reference: EntityReference | null =
-    parsed && (parsed.kind === "comment" || parsed.kind === "entry" || parsed.kind === "worklog")
+    parsed && (parsed.kind === "comment" || parsed.kind === "entry")
       ? parsed
       : null;
 

@@ -9,7 +9,7 @@ import type {
   ObservationEvent,
   ReadQuery,
 } from "../shared/types.js";
-import { asBool, asNumber, asObject, asString } from "../shared/types.js";
+import { asBool, asNumber, asObject, asString, formatErrorMessage } from "../shared/types.js";
 import {
   buildGlobalArgs,
   buildMutationArguments,
@@ -19,7 +19,50 @@ import {
   requiresProtectedTerminal,
   validateSettings,
 } from "../shared/commands.js";
+import { resolveCliCommand } from "../shared/commandPolicy.js";
 import { PreviewCLIEngine } from "../shared/previewData.js";
+
+function canonicalizeMutationForDispatch(
+  mutation: Mutation,
+): { mutation: Mutation; args: string[]; usesStdin: boolean } {
+  if (requiresProtectedTerminal(mutation)) {
+    throw {
+      code: "invalid",
+      message: "This action requires the app's explicit protected human terminal, never captured JSON.",
+      retryable: false,
+    } satisfies CLIFailure;
+  }
+  let canonical = mutation;
+  if (mutation.kind === "cliCommand") {
+    const resolved = resolveCliCommand(mutation);
+    if (resolved.status === "protected_terminal") {
+      throw {
+        code: "invalid",
+        message: resolved.reason,
+        retryable: false,
+      } satisfies CLIFailure;
+    }
+    if (resolved.status === "denied") {
+      throw {
+        code: resolved.code,
+        message: resolved.reason,
+        retryable: false,
+      } satisfies CLIFailure;
+    }
+    canonical = resolved.mutation;
+  }
+  try {
+    const built = buildMutationArguments(canonical);
+    return { mutation: canonical, ...built };
+  } catch (err) {
+    const candidate = err as Partial<CLIFailure>;
+    throw {
+      code: typeof candidate?.code === "string" && candidate.code ? candidate.code : "invalid",
+      message: formatErrorMessage(err, "Invalid mutation arguments."),
+      retryable: false,
+    } satisfies CLIFailure;
+  }
+}
 
 export interface AgentCLIAdapter {
   query(q: ReadQuery): Promise<CLIResponse>;
@@ -286,7 +329,15 @@ class ObserverSession {
   }
 
   public async subscribe(queries: ReadQuery[]): Promise<void> {
-    const filtered = queries.filter((q) => isSubscribableQuery(q.kind));
+    const filtered = queries.filter((q) => {
+      if (!q || typeof q !== "object" || !isSubscribableQuery(q.kind)) return false;
+      try {
+        buildReadArguments(q);
+        return true;
+      } catch {
+        return false;
+      }
+    });
     const map = new Map<string, ReadQuery>();
     for (const q of filtered) {
       map.set(queryKey(q), q);
@@ -376,11 +427,23 @@ export class LocalCLIAdapter implements AgentCLIAdapter {
         } satisfies CLIFailure);
       }, timeoutMs);
 
-      child.stdout.on("data", (d: Buffer) => {
-        stdout += d.toString("utf8");
+      // Decode across chunk boundaries. A history page has a 256 KiB
+      // payload budget, plus envelope, escaping and diagnostic overhead.
+      let bytes = 0;
+      const collect = (chunk: string) => {
+        if (commandArgs[0] !== "history") return true;
+        bytes += Buffer.byteLength(chunk);
+        if (bytes <= 1024 * 1024) return true;
+        child.kill("SIGTERM");
+        reject({ code: "incompatible", message: "History page exceeds the output limit.",
+          retryable: false } satisfies CLIFailure);
+        return false;
+      };
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+        if (collect(chunk)) stdout += chunk;
       });
-      child.stderr.on("data", (d: Buffer) => {
-        stderr += d.toString("utf8");
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+        if (collect(chunk)) stderr += chunk;
       });
       child.on("error", (err) => {
         clearTimeout(timer);
@@ -416,7 +479,10 @@ export class LocalCLIAdapter implements AgentCLIAdapter {
   }
 
   public async query(q: ReadQuery): Promise<CLIResponse> {
-    const direct = ["additionStatus", "assistanceStatus", "sharingStatus", "provider"].includes(q.kind);
+    const direct = [
+      "additionStatus", "assistanceStatus", "sharingStatus", "provider",
+      "foundationHistory", "serverHistory",
+    ].includes(q.kind);
     const offline = ["version", "help", "guides", "guide"].includes(q.kind);
     if (!direct && (!offline || this.observer.started)) {
       try {
@@ -438,20 +504,19 @@ export class LocalCLIAdapter implements AgentCLIAdapter {
   }
 
   public mutate(m: Mutation, operationId: string): Promise<CLIResponse> {
-    if (requiresProtectedTerminal(m)) {
-      return Promise.reject({
-        code: "invalid",
-        message: "This action requires the app's explicit protected human terminal, never captured JSON.",
-        retryable: false,
-      } satisfies CLIFailure);
+    let prepared: { mutation: Mutation; args: string[]; usesStdin: boolean };
+    try {
+      prepared = canonicalizeMutationForDispatch(m);
+    } catch (err) {
+      return Promise.reject(err);
     }
-    const { args, usesStdin } = buildMutationArguments(m);
-    const stdinBody = m.kind === "cliCommand" ? m.body?.input ?? {} : m.body ?? {};
+    const { mutation: canonical, args, usesStdin } = prepared;
+    const stdinBody = canonical.body ?? {};
     const run = async (): Promise<CLIResponse> => {
       const response = await this.spawnOnce(args, {
         stdin: usesStdin ? JSON.stringify(stdinBody) : undefined,
         operationId,
-        revision: m.revision,
+        revision: canonical.revision,
       });
       if (response.operation_id && response.operation_id !== operationId) {
         throw {
@@ -484,11 +549,13 @@ export class PreviewCLIAdapter implements AgentCLIAdapter {
   public readonly engine = new PreviewCLIEngine();
 
   public async query(q: ReadQuery): Promise<CLIResponse> {
+    buildReadArguments(q);
     return this.engine.query(q);
   }
 
   public async mutate(m: Mutation, operationId: string): Promise<CLIResponse> {
-    return this.engine.mutate(m, operationId);
+    const prepared = canonicalizeMutationForDispatch(m);
+    return this.engine.mutate(prepared.mutation, operationId);
   }
 
   public async setSubscriptions(queries: ReadQuery[]): Promise<void> {

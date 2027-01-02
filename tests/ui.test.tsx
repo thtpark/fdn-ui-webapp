@@ -2990,4 +2990,348 @@ describe("Foundation React UI", () => {
       (within(reopenedPanel).getByLabelText(/Non-secret reason/i) as HTMLInputElement).value,
     ).toBe(draftReason);
   });
+
+  it("requires a non-empty reason for both pause and resume mode changes, blocks invalid submits with zero dispatch, and submits valid reasons once", async () => {
+    const backend = createMockBackend();
+    vi.stubGlobal("fetch", backend.fetchMock);
+    vi.stubGlobal("WebSocket", class {
+      close() {}
+    });
+
+    const initialAtlas = backend.engine.query({ kind: "agent", id: PREVIEW_IDS.atlas }).data as {
+      mode: string;
+      revision: number;
+    };
+    const initialAtlasRevision = initialAtlas.revision;
+    expect(initialAtlas.mode).toBe("ai");
+
+    render(<App />);
+    fireEvent.click(await screen.findByTestId("sidebar-agents"));
+    fireEvent.click(await screen.findByText("Atlas"));
+
+    // 1. Pause Atlas (ai -> manual)
+    fireEvent.click(await screen.findByRole("button", { name: "Mode..." }));
+    const pausePanel = (await screen.findByText(/Change automation mode · Atlas/i)).closest(
+      ".modal-panel",
+    ) as HTMLElement;
+
+    const pauseModeSelect = within(pausePanel).getByLabelText("Automation mode") as HTMLSelectElement;
+    const pauseReasonInput = within(pausePanel).getByLabelText(
+      "Non-secret reason (required)",
+    ) as HTMLInputElement;
+    expect(pauseReasonInput).toBeRequired();
+    expect(within(pausePanel).queryByLabelText(/optional/i)).not.toBeInTheDocument();
+
+    fireEvent.change(pauseModeSelect, { target: { value: "manual" } });
+    const pauseAck = within(pausePanel).getByRole("checkbox") as HTMLInputElement;
+    fireEvent.click(pauseAck);
+    const pausePublishBtn = within(pausePanel).getByRole("button", { name: "Publish" });
+
+    // Empty reason blocked with zero dispatch
+    fireEvent.click(pausePublishBtn);
+    expect(await within(pausePanel).findByRole("alert")).toHaveTextContent(
+      "A clear non-secret reason is required.",
+    );
+    expect(backend.mutateCalls).toHaveLength(0);
+    expect(pauseModeSelect.value).toBe("manual");
+    expect(pauseAck.checked).toBe(true);
+
+    // Whitespace-only reason blocked, input retained, zero dispatch
+    fireEvent.change(pauseReasonInput, { target: { value: "   \t  " } });
+    fireEvent.click(pausePublishBtn);
+    expect(await within(pausePanel).findByRole("alert")).toHaveTextContent(
+      "A clear non-secret reason is required.",
+    );
+    expect(backend.mutateCalls).toHaveLength(0);
+    expect(pauseReasonInput.value).toBe("   \t  ");
+    expect(pauseModeSelect.value).toBe("manual");
+    expect(pauseAck.checked).toBe(true);
+
+    // NUL-byte reason blocked, input retained, zero dispatch
+    fireEvent.change(pauseReasonInput, { target: { value: "pause\0bad" } });
+    fireEvent.click(pausePublishBtn);
+    expect(await within(pausePanel).findByRole("alert")).toHaveTextContent(
+      "Mode change reason must be 8192 bytes or fewer and cannot contain NUL bytes.",
+    );
+    expect(backend.mutateCalls).toHaveLength(0);
+    expect(pauseReasonInput.value).toBe("pause\0bad");
+
+    // >8192-byte reason blocked, input retained, zero dispatch
+    const tooLongReason = "a".repeat(8193);
+    fireEvent.change(pauseReasonInput, { target: { value: tooLongReason } });
+    fireEvent.click(pausePublishBtn);
+    expect(await within(pausePanel).findByRole("alert")).toHaveTextContent(
+      "Mode change reason must be 8192 bytes or fewer and cannot contain NUL bytes.",
+    );
+    expect(backend.mutateCalls).toHaveLength(0);
+    expect(pauseReasonInput.value).toBe(tooLongReason);
+
+    // Valid pause reason submits once with trimmed reason
+    fireEvent.change(pauseReasonInput, { target: { value: "  Pause Atlas for release checks  " } });
+    fireEvent.click(pausePublishBtn);
+
+    await waitFor(() =>
+      expect(screen.queryByText(/Change automation mode · Atlas/i)).not.toBeInTheDocument(),
+    );
+    expect(backend.mutateCalls).toHaveLength(1);
+    expect(backend.mutateCalls[0].operationId).toMatch(/^ui_/);
+    expect(backend.mutateCalls[0].mutation).toEqual({
+      kind: "mode",
+      target: PREVIEW_IDS.atlas,
+      revision: initialAtlasRevision,
+      body: { mode: "manual", reason: "Pause Atlas for release checks" },
+    });
+    const afterPause = backend.engine.query({ kind: "agent", id: PREVIEW_IDS.atlas }).data as {
+      mode: string;
+      revision: number;
+      mode_reason: string;
+    };
+    expect(afterPause.mode).toBe("manual");
+    expect(afterPause.mode_reason).toBe("Pause Atlas for release checks");
+    expect(afterPause.revision).toBe(initialAtlasRevision + 1);
+
+    // 2. Resume Atlas (manual -> ai)
+    fireEvent.click(await screen.findByRole("button", { name: "Mode..." }));
+    const resumePanel = (await screen.findByText(/Change automation mode · Atlas/i)).closest(
+      ".modal-panel",
+    ) as HTMLElement;
+
+    const resumeModeSelect = within(resumePanel).getByLabelText("Automation mode") as HTMLSelectElement;
+    const resumeReasonInput = within(resumePanel).getByLabelText(
+      "Non-secret reason (required)",
+    ) as HTMLInputElement;
+    expect(resumeReasonInput).toBeRequired();
+
+    fireEvent.change(resumeModeSelect, { target: { value: "ai" } });
+    const resumeAck = within(resumePanel).getByRole("checkbox") as HTMLInputElement;
+    fireEvent.click(resumeAck);
+    const resumePublishBtn = within(resumePanel).getByRole("button", { name: "Publish" });
+
+    // Empty and whitespace resume reasons blocked with zero dispatch
+    fireEvent.click(resumePublishBtn);
+    expect(await within(resumePanel).findByRole("alert")).toHaveTextContent(
+      "A clear non-secret reason is required.",
+    );
+    expect(backend.mutateCalls).toHaveLength(1);
+
+    fireEvent.change(resumeReasonInput, { target: { value: "  \t  " } });
+    fireEvent.click(resumePublishBtn);
+    expect(await within(resumePanel).findByRole("alert")).toHaveTextContent(
+      "A clear non-secret reason is required.",
+    );
+    expect(backend.mutateCalls).toHaveLength(1);
+    expect(resumeReasonInput.value).toBe("  \t  ");
+    expect(resumeModeSelect.value).toBe("ai");
+    expect(resumeAck.checked).toBe(true);
+
+    // Valid resume reason submits once with trimmed reason
+    fireEvent.change(resumeReasonInput, { target: { value: "  Resume Atlas after checks  " } });
+    fireEvent.click(resumePublishBtn);
+
+    await waitFor(() =>
+      expect(screen.queryByText(/Change automation mode · Atlas/i)).not.toBeInTheDocument(),
+    );
+    expect(backend.mutateCalls).toHaveLength(2);
+    expect(backend.mutateCalls[1].mutation).toEqual({
+      kind: "mode",
+      target: PREVIEW_IDS.atlas,
+      revision: initialAtlasRevision + 1,
+      body: { mode: "ai", reason: "Resume Atlas after checks" },
+    });
+    const afterResume = backend.engine.query({ kind: "agent", id: PREVIEW_IDS.atlas }).data as {
+      mode: string;
+      revision: number;
+      mode_reason: string;
+    };
+    expect(afterResume.mode).toBe("ai");
+    expect(afterResume.mode_reason).toBe("Resume Atlas after checks");
+    expect(afterResume.revision).toBe(initialAtlasRevision + 2);
+  });
+
+  it("deduplicates double-submit on mode change, retains input on server rejection, and preserves optional fields in unrelated editors", async () => {
+    const manualSnapshot = makeSnapshot();
+    const firstSubmit = createDeferred<MockResponse>();
+    const secondSubmit = createDeferred<MockResponse>();
+    let callIndex = 0;
+    const { mutateRequests } = setupMockApi({
+      snapshot: manualSnapshot,
+      onMutate: () => {
+        callIndex += 1;
+        return callIndex === 1 ? firstSubmit.promise : secondSubmit.promise;
+      },
+    });
+
+    const { unmount } = render(
+      <AppProvider>
+        <EditorModal
+          request={{
+            id: "ed_mode_reject",
+            kind: "agentMode",
+            target: "agent_22222222222222222222222222222222",
+            revision: 3,
+            initial: { mode: "ai" },
+            contextTitle: "Atlas",
+          }}
+        />
+      </AppProvider>,
+    );
+
+    const panel = (await screen.findByText(/Change automation mode · Atlas/i)).closest(
+      ".modal-panel",
+    ) as HTMLElement;
+    const modeSelect = within(panel).getByLabelText("Automation mode") as HTMLSelectElement;
+    const reasonInput = within(panel).getByLabelText(
+      "Non-secret reason (required)",
+    ) as HTMLInputElement;
+    const ackBox = within(panel).getByRole("checkbox") as HTMLInputElement;
+    const publishBtn = within(panel).getByRole("button", { name: "Publish" });
+
+    fireEvent.change(modeSelect, { target: { value: "manual" } });
+    fireEvent.change(reasonInput, { target: { value: "  Pause Atlas during deploy  " } });
+    fireEvent.click(ackBox);
+    await waitFor(() => expect(publishBtn).toBeEnabled());
+
+    // Rapid double-click dispatches exactly once
+    fireEvent.click(publishBtn);
+    fireEvent.click(publishBtn);
+    await waitFor(() => expect(mutateRequests).toHaveLength(1));
+    expect(mutateRequests[0].mutation).toEqual({
+      kind: "mode",
+      target: "agent_22222222222222222222222222222222",
+      revision: 3,
+      body: { mode: "manual", reason: "Pause Atlas during deploy" },
+    });
+
+    // Server rejection retains mode, reason, and acknowledgement checkbox in the open modal
+    await act(async () => {
+      firstSubmit.resolve(
+        jsonResponse(
+          {
+            ok: false,
+            error: {
+              code: "conflict",
+              message: "revision changed; read current state before deciding again",
+              retryable: false,
+            },
+            snapshot: manualSnapshot,
+          },
+          400,
+        ),
+      );
+    });
+
+    expect(await within(panel).findByRole("alert")).toHaveTextContent(
+      /revision changed; read current state before deciding again/i,
+    );
+    expect(modeSelect.value).toBe("manual");
+    expect(reasonInput.value).toBe("  Pause Atlas during deploy  ");
+    expect(ackBox.checked).toBe(true);
+
+    // Retry after switching to resume (ai) with valid reason succeeds once
+    fireEvent.change(modeSelect, { target: { value: "ai" } });
+    fireEvent.change(reasonInput, { target: { value: "  Resume Atlas after deploy  " } });
+    fireEvent.click(publishBtn);
+    await waitFor(() => expect(mutateRequests).toHaveLength(2));
+    expect(mutateRequests[1].mutation).toEqual({
+      kind: "mode",
+      target: "agent_22222222222222222222222222222222",
+      revision: 3,
+      body: { mode: "ai", reason: "Resume Atlas after deploy" },
+    });
+    await act(async () => {
+      secondSubmit.resolve(
+        jsonResponse({
+          ok: true,
+          proposal: { id: mutateRequests[1].operationId ?? "ui_mode_ok", state: "accepted", result: {} },
+          snapshot: manualSnapshot,
+        }),
+      );
+    });
+    unmount();
+
+    // Unrelated editor: publicationEdit retains optional reason field and submits cleanly when blank
+    const { mutateRequests: pubMutates } = setupMockApi({
+      snapshot: manualSnapshot,
+      onMutate: async (payload) =>
+        jsonResponse({
+          ok: true,
+          proposal: { id: payload.operationId ?? "ui_pub_ok", state: "accepted", result: {} },
+          snapshot: manualSnapshot,
+        }),
+    });
+
+    const { unmount: unmountPub } = render(
+      <AppProvider>
+        <EditorModal
+          request={{
+            id: "ed_pub_optional",
+            kind: "publicationEdit",
+            target: "pub_11111111111111111111111111111111",
+            revision: 2,
+            initial: { title: "Field Diary", body: "Updated notes." },
+          }}
+        />
+      </AppProvider>,
+    );
+
+    const pubPanel = (await screen.findByText(/Edit publication/i)).closest(
+      ".modal-panel",
+    ) as HTMLElement;
+    const pubReasonInput = within(pubPanel).getByLabelText(
+      "Non-secret reason (optional)",
+    ) as HTMLInputElement;
+    expect(pubReasonInput).not.toBeRequired();
+
+    const pubPublishBtn = within(pubPanel).getByRole("button", { name: "Publish" });
+    await waitFor(() => expect(pubPublishBtn).toBeEnabled());
+    fireEvent.click(pubPublishBtn);
+    await waitFor(() => expect(pubMutates).toHaveLength(1));
+    expect(within(pubPanel).queryByRole("alert")).not.toBeInTheDocument();
+    expect(pubMutates[0].mutation).toEqual({
+      kind: "publicationChange",
+      target: "pub_11111111111111111111111111111111",
+      revision: 2,
+      body: { title: "Field Diary", body: "Updated notes.", archived: false, reason: "" },
+    });
+    unmountPub();
+
+    // Unrelated editor: agentPreferences preserves optional model choice ("Provider session default")
+    const { mutateRequests: prefMutates } = setupMockApi({
+      snapshot: manualSnapshot,
+      onMutate: async (payload) =>
+        jsonResponse({
+          ok: true,
+          proposal: { id: payload.operationId ?? "ui_pref_ok", state: "accepted", result: {} },
+          snapshot: manualSnapshot,
+        }),
+    });
+
+    render(
+      <AppProvider>
+        <EditorModal
+          request={{
+            id: "ed_pref_optional",
+            kind: "agentPreferences",
+            target: "agent_22222222222222222222222222222222",
+            revision: 2,
+            initial: { provider: "copilot", model: "" },
+          }}
+        />
+      </AppProvider>,
+    );
+
+    const prefPanel = (await screen.findByText(/Agent provider & model defaults/i)).closest(
+      ".modal-panel",
+    ) as HTMLElement;
+    const prefPublishBtn = within(prefPanel).getByRole("button", { name: "Publish" });
+    await waitFor(() => expect(prefPublishBtn).toBeEnabled());
+    fireEvent.click(prefPublishBtn);
+    await waitFor(() => expect(prefMutates).toHaveLength(1));
+    expect(prefMutates[0].mutation).toEqual({
+      kind: "agentPreferences",
+      target: "agent_22222222222222222222222222222222",
+      revision: 2,
+      body: { provider: "copilot", model: "" },
+    });
+  });
 });

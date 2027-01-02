@@ -7,6 +7,7 @@ import {
   isPagedQuery,
   queryKey,
   requiresProtectedTerminal,
+  validateModeChangeReason,
   validateNoteChangeReason,
   validateTaskVerifyBody,
 } from "../shared/commands";
@@ -132,6 +133,26 @@ describe("CLI commands, policies, and entity references", () => {
     expect(validateNoteChangeReason("a".repeat(8193))).not.toBeNull();
     expect(validateNoteChangeReason("Document release steps")).toBeNull();
     expect(validateNoteChangeReason("a".repeat(8192))).toBeNull();
+
+    expect(
+      buildMutationArguments({
+        kind: "mode",
+        target: "agent_22222222222222222222222222222222",
+        revision: 4,
+        body: { mode: "manual", reason: "Pause worker for maintenance" },
+      }),
+    ).toEqual({
+      args: ["agent", "mode", "agent_22222222222222222222222222222222", "--input", "-"],
+      usesStdin: true,
+    });
+    expect(validateModeChangeReason("")).not.toBeNull();
+    expect(validateModeChangeReason("   \t\n  ")).not.toBeNull();
+    expect(validateModeChangeReason("has\0nul")).not.toBeNull();
+    expect(validateModeChangeReason("a".repeat(8193))).not.toBeNull();
+    expect(validateModeChangeReason("é".repeat(4097))).not.toBeNull();
+    expect(validateModeChangeReason("Pause worker for maintenance")).toBeNull();
+    expect(validateModeChangeReason("a".repeat(8192))).toBeNull();
+    expect(validateModeChangeReason("é".repeat(4096))).toBeNull();
 
     expect(
       buildMutationArguments({

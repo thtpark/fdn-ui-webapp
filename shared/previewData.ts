@@ -12,6 +12,7 @@ import {
   MAX_NOTE_CONTENT_BYTES,
   queryKey,
   utf8ByteLength,
+  validateModeChangeReason,
   validateNoteChangeReason,
   validateTaskVerifyBody,
 } from "./commands.js";
@@ -2737,8 +2738,36 @@ function encodeUtf8Base64(text: string): string {
       case "mode": {
         const agent = this.agents.find((a) => a.id === mutation.target);
         if (!agent) throw { code: "not-found", message: "Agent not found.", retryable: false };
-        agent.mode = asString(body.mode) === "ai" ? "ai" : "manual";
-        agent.revision = (asNumber(agent.revision) ?? 1) + 1;
+        const expectedRev = mutation.revision ?? asNumber(body.expected_revision);
+        const currentRev = asNumber(agent.revision) ?? 1;
+        if (expectedRev !== undefined && expectedRev !== currentRev) {
+          throw {
+            code: "conflict",
+            message: "revision changed; read current state before deciding again",
+            retryable: false,
+          };
+        }
+        const nextMode = asString(body.mode) ?? "";
+        if (nextMode !== "ai" && nextMode !== "manual") {
+          throw {
+            code: "invalid",
+            message: "mode must be ai or manual",
+            retryable: false,
+          };
+        }
+        const reason = asString(body.reason) ?? "";
+        if (validateModeChangeReason(reason)) {
+          throw {
+            code: "invalid",
+            message: "mode request reason is empty, too long, or contains a NUL byte",
+            retryable: false,
+          };
+        }
+        agent.mode = nextMode;
+        agent.mode_reason = reason;
+        agent.mode_requested_by = PREVIEW_IDS.mira;
+        agent.mode_changed_at = now;
+        agent.revision = currentRev + 1;
         result = agent;
         break;
       }

@@ -75,19 +75,20 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(rooms.data.response.data.items.length).toBe(4);
   });
 
-  it("exposes fdn-compatible numeric importance, opaque workspace_ref, and ordered result.evidence arrays", async () => {
-    const onboarding = await post<{
-      ok: boolean;
-      response: {
-        data: {
-          importance: unknown;
-          workspace_ref?: unknown;
-          workspace?: unknown;
-          result?: { summary?: string; evidence?: unknown };
-        };
-      };
-    }>("/api/query", { kind: "task", id: PREVIEW_IDS.taskOnboarding });
-
+  it("exposes fdn-compatible numeric importance, opaque workspace_ref, ordered result.evidence, publication_pins, and input_files", async () => {
+    type PreviewTaskData = {
+      importance: unknown;
+      workspace_ref?: unknown;
+      workspace?: unknown;
+      result?: { summary?: string; evidence?: unknown };
+      pinned_publications?: unknown;
+      publication_pins?: Array<Record<string, unknown>>;
+      input_files?: Array<Record<string, unknown>>;
+    };
+    const onboarding = await post<{ ok: boolean; response: { data: PreviewTaskData } }>(
+      "/api/query",
+      { kind: "task", id: PREVIEW_IDS.taskOnboarding },
+    );
     expect(onboarding.status).toBe(200);
     const task = onboarding.data.response.data;
     expect(task.importance).toBe(3);
@@ -95,6 +96,47 @@ describe("PreviewCLI & Localhost REST API", () => {
     expect(task.workspace).toBeUndefined();
     expect(Array.isArray(task.result?.evidence)).toBe(true);
     expect((task.result?.evidence as string[]).length).toBe(2);
+    expect(task.pinned_publications).toBeUndefined();
+    expect(task.publication_pins).toEqual([
+      expect.objectContaining({
+        publication_id: PREVIEW_IDS.pub1,
+        version_id: PREVIEW_IDS.pubVer1,
+        kind: "diary",
+        scope: "project",
+        target_id: PREVIEW_IDS.project,
+        title: "Fieldwork Onboarding Diary",
+        revision: 2,
+      }),
+    ]);
+    expect(task.input_files).toEqual([
+      expect.objectContaining({
+        id: PREVIEW_IDS.fileSpec,
+        name: "linux-electron-architecture.md",
+        media_type: "text/markdown",
+        size: 9420,
+      }),
+    ]);
+
+    const checklist = await post<{ ok: boolean; response: { data: PreviewTaskData } }>(
+      "/api/query",
+      { kind: "task", id: PREVIEW_IDS.taskChecklist },
+    );
+    expect(checklist.data.response.data.publication_pins).toHaveLength(1);
+    expect(checklist.data.response.data.input_files).toBeUndefined();
+
+    const brief = await post<{ ok: boolean; response: { data: PreviewTaskData } }>(
+      "/api/query",
+      { kind: "task", id: PREVIEW_IDS.taskBrief },
+    );
+    expect(brief.data.response.data.publication_pins).toBeUndefined();
+    expect(brief.data.response.data.input_files).toHaveLength(1);
+
+    const telemetry = await post<{ ok: boolean; response: { data: PreviewTaskData } }>(
+      "/api/query",
+      { kind: "task", id: PREVIEW_IDS.taskTelemetry },
+    );
+    expect(telemetry.data.response.data.publication_pins).toBeUndefined();
+    expect(telemetry.data.response.data.input_files).toBeUndefined();
   });
 
   it("records durable proposals and enforces operation ID idempotency", async () => {
@@ -782,6 +824,22 @@ process.stdout.write(JSON.stringify({
     expect(pubVer.data.response.data.id).toBe(PREVIEW_IDS.pubVer1);
     expect(pubVer.data.response.data.publication_id).toBe(PREVIEW_IDS.pub1);
     expect(pubVer.data.response.data.publication.title).toBe("Fieldwork Onboarding Diary");
+
+    const olderPubVer = await post<{
+      ok: boolean;
+      response: {
+        data: { id: string; publication_id: string; publication: { title: string; revision: number } };
+      };
+    }>("/api/query", {
+      kind: "publicationVersion",
+      id: "pubver_00000000000000000000000000000001",
+    });
+    expect(olderPubVer.status).toBe(200);
+    expect(olderPubVer.data.ok).toBe(true);
+    expect(olderPubVer.data.response.data.publication.revision).toBe(1);
+    expect(olderPubVer.data.response.data.publication.title).toBe(
+      "Fieldwork Onboarding Diary (Initial)",
+    );
 
     const missingPubVer = await post<{ ok: boolean; error: { code: string } }>("/api/query", {
       kind: "publicationVersion",

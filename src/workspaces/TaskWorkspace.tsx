@@ -21,10 +21,14 @@ import {
   resolveDiscussionParent,
   type DiscussionParentContext,
 } from "@shared/discussion";
+import { parseEntityId } from "@shared/entityReference";
 import { filterAndSortTasks, taskSummaryQuery } from "@shared/navigation";
 import {
   extractSubmittedResult,
   extractTaskDetailMetadata,
+  extractTaskInputFiles,
+  extractTaskPublicationPins,
+  formatShortSha256,
   formatTaskPriority,
   resolveSelectedTask,
   sanitizeTaskForTechnicalDetails,
@@ -34,6 +38,7 @@ import { useApp } from "../state/AppContext";
 import {
   EntityTimestamp,
   ErrorNotice,
+  formatBytes,
   formatRelative,
   JSONInspector,
   StateBadge,
@@ -341,7 +346,8 @@ export const TaskWorkspace: React.FC = () => {
     const metadata = extractTaskDetailMetadata(selectedTask);
     const technicalDetails = sanitizeTaskForTechnicalDetails(selectedTask);
     const safeHistoryItems = sanitizeTaskHistoryForDetails(historyItems);
-    const pinnedPubs = (asArray(selectedTask.pinned_publications) as JSONObject[]) ?? [];
+    const publicationPins = extractTaskPublicationPins(selectedTask);
+    const inputFiles = extractTaskInputFiles(selectedTask);
 
     return (
       <div key={tid} className="split-detail">
@@ -505,17 +511,140 @@ export const TaskWorkspace: React.FC = () => {
                 <MarkdownContent text={asString(selectedTask.acceptance_criteria) || "Not supplied."} />
               </div>
 
-              {pinnedPubs.length > 0 && (
-                <div className="card">
-                  <div className="card-title">Pinned publications</div>
-                  <div className="row wrap">
-                    {pinnedPubs.map((p, idx) => (
-                      <EntityLinkButton
-                        key={idx}
-                        reference={{ kind: "publication", id: asString(p.publication_id) ?? "" }}
-                        label={asString(p.title)}
-                      />
-                    ))}
+              {publicationPins.length > 0 && (
+                <div className="card" data-testid="task-pinned-publications">
+                  <div className="card-title">
+                    <span>Pinned publications</span>
+                    <span className="small muted">({publicationPins.length})</span>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {publicationPins.map((pin) => {
+                      const versionRef = parseEntityId(pin.versionId);
+                      const canOpenVersion = versionRef?.kind === "publicationVersion";
+                      const shortDigest = formatShortSha256(pin.sha256);
+                      const displayTitle = pin.title ?? pin.versionId;
+                      return (
+                        <div
+                          key={pin.versionId}
+                          data-testid="task-publication-pin-row"
+                          data-version-id={pin.versionId}
+                          data-publication-id={pin.publicationId}
+                          style={{
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            border: "1px solid var(--border)",
+                            background: "var(--bg-elevated)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 4,
+                          }}
+                        >
+                          <div className="row wrap">
+                            {canOpenVersion ? (
+                              <EntityLinkButton
+                                reference={{ kind: "publicationVersion", id: pin.versionId }}
+                                label={displayTitle}
+                              />
+                            ) : (
+                              <strong style={{ fontSize: 13.5 }}>{displayTitle}</strong>
+                            )}
+                            {pin.revision !== undefined && (
+                              <span className="badge badge-neutral" data-testid="task-pin-revision">
+                                Rev {pin.revision}
+                              </span>
+                            )}
+                            {pin.kind && <StateBadge text={pin.kind} />}
+                            {pin.scope && <span className="badge badge-neutral">{pin.scope}</span>}
+                          </div>
+                          <div className="row wrap small muted">
+                            <span
+                              className="mono"
+                              data-testid="task-pin-version-id"
+                              style={{ overflowWrap: "anywhere" }}
+                            >
+                              {pin.versionId}
+                            </span>
+                            {shortDigest && (
+                              <span
+                                className="mono"
+                                title={pin.sha256}
+                                data-sha256={pin.sha256}
+                              >
+                                · SHA-256 {shortDigest}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {inputFiles.length > 0 && (
+                <div className="card" data-testid="task-input-files">
+                  <div className="card-title">
+                    <span>Input files</span>
+                    <span className="small muted">({inputFiles.length})</span>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {inputFiles.map((file) => {
+                      const fileRef = parseEntityId(file.id);
+                      const canOpenFile = fileRef?.kind === "file";
+                      const shortDigest = formatShortSha256(file.sha256);
+                      const displayName = file.name ?? file.id;
+                      return (
+                        <div
+                          key={file.id}
+                          data-testid="task-input-file-row"
+                          data-file-id={file.id}
+                          style={{
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            border: "1px solid var(--border)",
+                            background: "var(--bg-elevated)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 4,
+                          }}
+                        >
+                          <div className="row wrap">
+                            {canOpenFile ? (
+                              <EntityLinkButton
+                                reference={{ kind: "file", id: file.id }}
+                                label={displayName}
+                              />
+                            ) : (
+                              <strong style={{ fontSize: 13.5 }}>{displayName}</strong>
+                            )}
+                            {file.mediaType && (
+                              <span className="badge badge-neutral mono">{file.mediaType}</span>
+                            )}
+                            {file.size !== undefined && (
+                              <span className="small muted">{formatBytes(file.size)}</span>
+                            )}
+                          </div>
+                          <div className="row wrap small muted">
+                            <span
+                              className="mono"
+                              data-testid="task-input-file-id"
+                              style={{ overflowWrap: "anywhere" }}
+                            >
+                              {file.id}
+                            </span>
+                            {shortDigest && (
+                              <span
+                                className="mono"
+                                title={file.sha256}
+                                data-sha256={file.sha256}
+                              >
+                                · SHA-256 {shortDigest}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               )}

@@ -245,11 +245,25 @@ export class PreviewCLIEngine {
             "Verified localhost-only Host/Origin checks with zero external network requests.",
           ],
         },
-        pinned_publications: [
+        publication_pins: [
           {
             publication_id: PREVIEW_IDS.pub1,
             version_id: PREVIEW_IDS.pubVer1,
+            kind: "diary",
+            scope: "project",
+            target_id: PREVIEW_IDS.project,
             title: "Fieldwork Onboarding Diary",
+            revision: 2,
+            sha256: "b7c9d2e4f6a80123456789abcdef0123456789abcdef0123456789abcdef0123",
+          },
+        ],
+        input_files: [
+          {
+            id: PREVIEW_IDS.fileSpec,
+            name: "linux-electron-architecture.md",
+            media_type: "text/markdown",
+            size: 9420,
+            sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
           },
         ],
         revision: 5,
@@ -275,6 +289,17 @@ export class PreviewCLIEngine {
           "Document explicit verification criteria for PR reviews and destructive-action confirmations.",
         acceptance_criteria:
           "- Separate reversible vs irreversible commands\n- Include protected human-only flow rules",
+        publication_pins: [
+          {
+            publication_id: PREVIEW_IDS.pub2,
+            version_id: makeHexId("pubver", 2),
+            kind: "skill",
+            scope: "company",
+            title: "Safe Release & Verification Checklist",
+            revision: 1,
+            sha256: "c3d4e5f6a7b80123456789abcdef0123456789abcdef0123456789abcdef0123",
+          },
+        ],
         revision: 3,
         spec_generation: 1,
         result_generation: 0,
@@ -296,6 +321,15 @@ export class PreviewCLIEngine {
         description:
           "Confirm Ubuntu `.deb` and `AppImage` packaging requirements and verify loopback-only enforcement.",
         acceptance_criteria: "- Loopback guard rejects non-localhost Host/Origin\n- Electron Linux targets build cleanly",
+        input_files: [
+          {
+            id: PREVIEW_IDS.fileChart,
+            name: "latency-benchmark-p95.svg",
+            media_type: "image/svg+xml",
+            size: 18420,
+            sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          },
+        ],
         revision: 2,
         spec_generation: 1,
         result_generation: 0,
@@ -635,12 +669,16 @@ function encodeUtf8Base64(text: string): string {
         archived: false,
         revision: 2,
         latest_version_id: PREVIEW_IDS.pubVer1,
+        sha256: "b7c9d2e4f6a80123456789abcdef0123456789abcdef0123456789abcdef0123",
         created_at: now - 86400 * 2,
         updated_at: now - 1500,
         versions: [
           {
             id: PREVIEW_IDS.pubVer1,
             revision: 2,
+            title: "Fieldwork Onboarding Diary",
+            body: "### Summary\n\nWe streamlined the onboarding flow and kept private local storage isolated per identity binding.\n\n- Zero automatic connections on launch\n- Explicit preview banner",
+            sha256: "b7c9d2e4f6a80123456789abcdef0123456789abcdef0123456789abcdef0123",
             author_id: PREVIEW_IDS.atlas,
             created_at: now - 1500,
             summary: "Added localhost-only verification notes.",
@@ -648,6 +686,9 @@ function encodeUtf8Base64(text: string): string {
           {
             id: makeHexId("pubver", 1),
             revision: 1,
+            title: "Fieldwork Onboarding Diary (Initial)",
+            body: "### Summary\n\nInitial onboarding flow notes before localhost verification updates.",
+            sha256: "a1b2c3d4e5f60123456789abcdef0123456789abcdef0123456789abcdef0123",
             author_id: PREVIEW_IDS.mira,
             created_at: now - 86400 * 2,
             summary: "Initial diary entry.",
@@ -667,12 +708,16 @@ function encodeUtf8Base64(text: string): string {
         archived: false,
         revision: 1,
         latest_version_id: makeHexId("pubver", 2),
+        sha256: "c3d4e5f6a7b80123456789abcdef0123456789abcdef0123456789abcdef0123",
         created_at: now - 86400 * 5,
         updated_at: now - 86400 * 5,
         versions: [
           {
             id: makeHexId("pubver", 2),
             revision: 1,
+            title: "Safe Release & Verification Checklist",
+            body: "### Principle\n\nVerify checksums, keep old binaries until the replacement boots cleanly, and never rotate keys automatically.",
+            sha256: "c3d4e5f6a7b80123456789abcdef0123456789abcdef0123456789abcdef0123",
             author_id: PREVIEW_IDS.mira,
             created_at: now - 86400 * 5,
             summary: "Published baseline release skill.",
@@ -1946,6 +1991,9 @@ function encodeUtf8Base64(text: string): string {
               publication_id: asString(pub.id) ?? "",
               publication: {
                 ...pub,
+                title: asString(ver?.title) ?? pub.title,
+                body: asString(ver?.body) ?? pub.body,
+                sha256: asString(ver?.sha256) ?? pub.sha256 ?? "",
                 version_id: q.id ?? "",
                 revision: asNumber(ver?.revision) ?? asNumber(pub.revision) ?? 1,
                 created_at: asNumber(ver?.created_at) ?? asNumber(pub.created_at) ?? null,
@@ -2870,7 +2918,15 @@ function encodeUtf8Base64(text: string): string {
           created_at: now,
           updated_at: now,
           versions: [
-            { id: verId, revision: 1, author_id: PREVIEW_IDS.mira, created_at: now, summary: "Initial version." },
+            {
+              id: verId,
+              revision: 1,
+              title: asString(body.title) || "Untitled Publication",
+              body: asString(body.body) || "",
+              author_id: PREVIEW_IDS.mira,
+              created_at: now,
+              summary: "Initial version.",
+            },
           ],
         };
         this.publications.unshift(pub);
@@ -2883,14 +2939,24 @@ function encodeUtf8Base64(text: string): string {
         const prev = this.publications[idx];
         const nextRev = (asNumber(prev.revision) ?? 1) + 1;
         const verId = makeHexId("pubver", 86000 + this.seq++);
+        const nextTitle = asString(body.title) ?? prev.title;
+        const nextBody = asString(body.body) ?? prev.body;
         const versions = [
-          { id: verId, revision: nextRev, author_id: PREVIEW_IDS.mira, created_at: now, summary: asString(body.reason) || "Updated publication." },
+          {
+            id: verId,
+            revision: nextRev,
+            title: nextTitle,
+            body: nextBody,
+            author_id: PREVIEW_IDS.mira,
+            created_at: now,
+            summary: asString(body.reason) || "Updated publication.",
+          },
           ...((asArray(prev.versions) as JSONObject[]) ?? []),
         ];
         this.publications[idx] = {
           ...prev,
-          title: asString(body.title) ?? prev.title,
-          body: asString(body.body) ?? prev.body,
+          title: nextTitle,
+          body: nextBody,
           archived: body.archived !== undefined ? asBool(body.archived) ?? false : prev.archived,
           revision: nextRev,
           latest_version_id: verId,
@@ -3149,14 +3215,17 @@ export function resolveEntityTitleFromCache(
   }
   const pub = publications.find((p) => entityIdOf(p) === id);
   if (pub) return asString(pub.title);
-  const pubByVersion = publications.find((p) => {
-    if (asString(p.version_id) === id || asString(p.latest_version_id) === id) return true;
+  for (const p of publications) {
     const versions = asArray(p.versions);
-    return Boolean(versions?.some((v) => asString(asObject(v)?.id) === id));
-  });
-  if (pubByVersion) {
-    const title = asString(pubByVersion.title);
-    return title ? `${title} (version)` : undefined;
+    const matchedVer = versions?.map((v) => asObject(v)).find((v) => asString(v?.id) === id);
+    if (matchedVer) {
+      const title = asString(matchedVer.title) ?? asString(p.title);
+      return title ? `${title} (version)` : undefined;
+    }
+    if (asString(p.version_id) === id || asString(p.latest_version_id) === id) {
+      const title = asString(p.title);
+      return title ? `${title} (version)` : undefined;
+    }
   }
   const noteRef = parseNoteReference(id);
   if (noteRef) {

@@ -1,8 +1,73 @@
 import React, { useEffect, useState } from "react";
-import { ChevronDown, ChevronRight, Cpu, RefreshCw } from "lucide-react";
-import { asArray, asNumber, asObject, asString } from "@shared/types";
+import { AlertTriangle, ChevronDown, ChevronRight, Cpu, RefreshCw } from "lucide-react";
+import { asArray, asNumber, asObject, asString, type JSONValue } from "@shared/types";
 import { useApp } from "../state/AppContext";
 import { EntityTimestamp, formatBytes, JSONInspector, ResourceContent, StateBadge } from "./Common";
+
+export interface EnvironmentProblemDisplay {
+  component?: string;
+  code?: string;
+  text: string;
+}
+
+const UNSPECIFIED_PROBLEM_TEXT = "Unspecified problem";
+
+function cleanProblemField(value: JSONValue | undefined): string | undefined {
+  const text = asString(value)?.trim();
+  if (!text || text === "[object Object]") return undefined;
+  return text;
+}
+
+export function formatEnvironmentProblem(
+  entry: JSONValue | undefined,
+): EnvironmentProblemDisplay | undefined {
+  if (entry === undefined || entry === null) {
+    return undefined;
+  }
+  if (typeof entry === "string") {
+    const trimmed = entry.trim();
+    if (!trimmed) return undefined;
+    if (trimmed === "[object Object]") {
+      return { text: UNSPECIFIED_PROBLEM_TEXT };
+    }
+    return { text: trimmed };
+  }
+  const obj = asObject(entry);
+  if (obj) {
+    const component = cleanProblemField(obj.component);
+    const code = cleanProblemField(obj.code);
+    if (component && code) {
+      return { component, code, text: `${component}: ${code}` };
+    }
+    if (component) {
+      return { component, text: component };
+    }
+    if (code) {
+      return { code, text: code };
+    }
+    return { text: UNSPECIFIED_PROBLEM_TEXT };
+  }
+  return { text: UNSPECIFIED_PROBLEM_TEXT };
+}
+
+export function extractEnvironmentProblems(value: JSONValue | undefined): EnvironmentProblemDisplay[] {
+  const root = asObject(value);
+  const computers = asArray(root?.computers) ?? [];
+  const firstComp = asObject(computers[0]);
+  const obs = asObject(firstComp?.observation);
+  const rootProblems = asArray(root?.problems);
+  const obsProblems = asArray(obs?.problems);
+  const rawProblems =
+    rootProblems && rootProblems.length > 0 ? rootProblems : (obsProblems ?? rootProblems ?? []);
+  const formatted: EnvironmentProblemDisplay[] = [];
+  for (const entry of rawProblems) {
+    const item = formatEnvironmentProblem(entry);
+    if (item) {
+      formatted.push(item);
+    }
+  }
+  return formatted;
+}
 
 export const EnvironmentSection: React.FC<{ agentId: string }> = ({ agentId }) => {
   const { getResource, loadResource } = useApp();
@@ -52,7 +117,7 @@ export const EnvironmentSection: React.FC<{ agentId: string }> = ({ agentId }) =
               const disk = asObject(obs?.disk);
               const execs = (asArray(obs?.executables) ?? []).map((e) => asObject(e));
               const cliExec = execs.find((e) => asString(e?.name) === "agent-cli") ?? execs[0];
-              const problems = asArray(root?.problems) ?? asArray(obs?.problems) ?? [];
+              const problems = extractEnvironmentProblems(value);
 
               const deviceName = asString(firstComp?.device_name) ?? asString(root?.device_name) ?? "Not reported";
               const freshness =
@@ -113,8 +178,29 @@ export const EnvironmentSection: React.FC<{ agentId: string }> = ({ agentId }) =
                     <span>Commit: <strong className="mono">{commit.slice(0, 12)}</strong></span>
                   </div>
                   {problems.length > 0 && (
-                    <div className="error-notice">
-                      Reported problems: {problems.map((p) => String(p)).join(", ")}
+                    <div className="error-notice" role="alert" aria-label="Reported problems">
+                      <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <div style={{ fontWeight: 600 }}>Reported problems</div>
+                        <ul style={{ margin: 0, paddingLeft: 18, display: "flex", flexDirection: "column", gap: 2 }}>
+                          {problems.map((problem, idx) => (
+                            <li key={`${problem.text}-${idx}`}>
+                              {problem.component && problem.code ? (
+                                <>
+                                  <strong className="mono">{problem.component}</strong>:{" "}
+                                  <span className="mono">{problem.code}</span>
+                                </>
+                              ) : problem.component ? (
+                                <strong className="mono">{problem.component}</strong>
+                              ) : problem.code ? (
+                                <span className="mono">{problem.code}</span>
+                              ) : (
+                                <span>{problem.text}</span>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
                     </div>
                   )}
                   <JSONInspector value={value} title="Full environment report JSON" />

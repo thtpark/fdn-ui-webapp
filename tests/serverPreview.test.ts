@@ -788,8 +788,12 @@ process.stdout.write(JSON.stringify({
     for (const badBody of [
       { mode: "manual", reason: "" },
       { mode: "manual", reason: "   \t\n  " },
+      { mode: "manual", reason: "\u0085" },
+      { mode: "manual", reason: " \t\u0085\u00A0\u2003\u2028\u2029\u3000\n " },
       { mode: "ai", reason: "" },
       { mode: "ai", reason: "   " },
+      { mode: "ai", reason: "\u0085" },
+      { mode: "ai", reason: "\u0085 \t\r\n\u00A0\u2003\u3000" },
       { mode: "manual", reason: "bad\0reason" },
       { mode: "ai", reason: "x".repeat(8193) },
     ]) {

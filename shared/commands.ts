@@ -45,8 +45,39 @@ export function validateNoteChangeReason(reason: string): string | null {
   return null;
 }
 
+// Matches Go's unicode.IsSpace (used by strings.TrimSpace in core domain.CheckText):
+// ASCII whitespace (\t, \n, \v, \f, \r, space), U+0085 (NEL), U+00A0 (NBSP),
+// and Unicode White_Space separators.
+function isServerWhitespaceCodeUnit(code: number): boolean {
+  return (
+    (code >= 0x0009 && code <= 0x000d) ||
+    code === 0x0020 ||
+    code === 0x0085 ||
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+export function trimServerWhitespace(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && isServerWhitespaceCodeUnit(value.charCodeAt(start))) {
+    start += 1;
+  }
+  while (end > start && isServerWhitespaceCodeUnit(value.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  return value.slice(start, end);
+}
+
 export function validateModeChangeReason(reason: string): string | null {
-  if (!reason.trim()) {
+  if (!trimServerWhitespace(reason)) {
     return "A clear non-secret reason is required.";
   }
   if (reason.includes("\0") || utf8ByteLength(reason) > MAX_MODE_REASON_BYTES) {

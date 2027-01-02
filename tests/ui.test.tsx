@@ -3047,6 +3047,29 @@ describe("Foundation React UI", () => {
     expect(pauseModeSelect.value).toBe("manual");
     expect(pauseAck.checked).toBe(true);
 
+    // U+0085 (NEXT LINE)-only reason blocked, input retained, zero dispatch
+    fireEvent.change(pauseReasonInput, { target: { value: "\u0085" } });
+    fireEvent.click(pausePublishBtn);
+    expect(await within(pausePanel).findByRole("alert")).toHaveTextContent(
+      "A clear non-secret reason is required.",
+    );
+    expect(backend.mutateCalls).toHaveLength(0);
+    expect(pauseReasonInput.value).toBe("\u0085");
+    expect(pauseModeSelect.value).toBe("manual");
+    expect(pauseAck.checked).toBe(true);
+
+    // Mixed ASCII + U+0085 + Unicode server whitespace blocked, input retained, zero dispatch
+    const mixedServerWhitespace = " \t\u0085\u00A0\u2003\u2028\u2029\u3000 ";
+    fireEvent.change(pauseReasonInput, { target: { value: mixedServerWhitespace } });
+    fireEvent.click(pausePublishBtn);
+    expect(await within(pausePanel).findByRole("alert")).toHaveTextContent(
+      "A clear non-secret reason is required.",
+    );
+    expect(backend.mutateCalls).toHaveLength(0);
+    expect(pauseReasonInput.value).toBe(mixedServerWhitespace);
+    expect(pauseModeSelect.value).toBe("manual");
+    expect(pauseAck.checked).toBe(true);
+
     // NUL-byte reason blocked, input retained, zero dispatch
     fireEvent.change(pauseReasonInput, { target: { value: "pause\0bad" } });
     fireEvent.click(pausePublishBtn);
@@ -3066,8 +3089,10 @@ describe("Foundation React UI", () => {
     expect(backend.mutateCalls).toHaveLength(0);
     expect(pauseReasonInput.value).toBe(tooLongReason);
 
-    // Valid pause reason submits once with trimmed reason
-    fireEvent.change(pauseReasonInput, { target: { value: "  Pause Atlas for release checks  " } });
+    // Valid pause reason (with surrounding U+0085 and ASCII whitespace) submits once trimmed
+    fireEvent.change(pauseReasonInput, {
+      target: { value: "\u0085  Pause Atlas for release checks  \u0085" },
+    });
     fireEvent.click(pausePublishBtn);
 
     await waitFor(() =>
@@ -3124,8 +3149,31 @@ describe("Foundation React UI", () => {
     expect(resumeModeSelect.value).toBe("ai");
     expect(resumeAck.checked).toBe(true);
 
-    // Valid resume reason submits once with trimmed reason
-    fireEvent.change(resumeReasonInput, { target: { value: "  Resume Atlas after checks  " } });
+    // U+0085 (NEXT LINE)-only and mixed server whitespace resume reasons blocked, input retained, zero dispatch
+    fireEvent.change(resumeReasonInput, { target: { value: "\u0085" } });
+    fireEvent.click(resumePublishBtn);
+    expect(await within(resumePanel).findByRole("alert")).toHaveTextContent(
+      "A clear non-secret reason is required.",
+    );
+    expect(backend.mutateCalls).toHaveLength(1);
+    expect(resumeReasonInput.value).toBe("\u0085");
+    expect(resumeModeSelect.value).toBe("ai");
+    expect(resumeAck.checked).toBe(true);
+
+    fireEvent.change(resumeReasonInput, { target: { value: mixedServerWhitespace } });
+    fireEvent.click(resumePublishBtn);
+    expect(await within(resumePanel).findByRole("alert")).toHaveTextContent(
+      "A clear non-secret reason is required.",
+    );
+    expect(backend.mutateCalls).toHaveLength(1);
+    expect(resumeReasonInput.value).toBe(mixedServerWhitespace);
+    expect(resumeModeSelect.value).toBe("ai");
+    expect(resumeAck.checked).toBe(true);
+
+    // Valid resume reason (with surrounding U+0085 and ASCII whitespace) submits once trimmed
+    fireEvent.change(resumeReasonInput, {
+      target: { value: "\u0085  Resume Atlas after checks  \u0085" },
+    });
     fireEvent.click(resumePublishBtn);
 
     await waitFor(() =>

@@ -1752,6 +1752,20 @@ describe("Unified actor authorization for web commands and protected terminal la
         expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
       },
       {
+        label: "typed pause U+0085-only reason",
+        mutation: { kind: "mode", target: WORKER_ID, body: { mode: "manual", reason: "\u0085" } },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "typed pause mixed server whitespace reason",
+        mutation: {
+          kind: "mode",
+          target: WORKER_ID,
+          body: { mode: "manual", reason: " \t\u0085\u00A0\u2003\u2028\u2029\u3000\n " },
+        },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
         label: "typed resume empty reason",
         mutation: { kind: "mode", target: WORKER_ID, body: { mode: "ai", reason: "" } },
         expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
@@ -1759,6 +1773,20 @@ describe("Unified actor authorization for web commands and protected terminal la
       {
         label: "typed resume whitespace reason",
         mutation: { kind: "mode", target: WORKER_ID, body: { mode: "ai", reason: "   " } },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "typed resume U+0085-only reason",
+        mutation: { kind: "mode", target: WORKER_ID, body: { mode: "ai", reason: "\u0085" } },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "typed resume mixed server whitespace reason",
+        mutation: {
+          kind: "mode",
+          target: WORKER_ID,
+          body: { mode: "ai", reason: "\u0085 \t\r\n\u00A0\u2003\u3000" },
+        },
         expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
       },
       {
@@ -1785,10 +1813,48 @@ describe("Unified actor authorization for web commands and protected terminal la
         expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
       },
       {
+        label: "cliCommand pause U+0085-only reason",
+        mutation: {
+          kind: "cliCommand",
+          body: { arguments: ["agent", "mode", WORKER_ID], input: { mode: "manual", reason: "\u0085" } },
+        },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "cliCommand pause mixed server whitespace reason",
+        mutation: {
+          kind: "cliCommand",
+          body: {
+            arguments: ["agent", "mode", WORKER_ID],
+            input: { mode: "manual", reason: " \t\u0085\u00A0\u3000\n " },
+          },
+        },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
         label: "cliCommand resume blank reason",
         mutation: {
           kind: "cliCommand",
           body: { arguments: ["agent", "mode", WORKER_ID], input: { mode: "ai", reason: "" } },
+        },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "cliCommand resume U+0085-only reason",
+        mutation: {
+          kind: "cliCommand",
+          body: { arguments: ["agent", "mode", WORKER_ID], input: { mode: "ai", reason: "\u0085" } },
+        },
+        expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
+      },
+      {
+        label: "cliCommand resume mixed server whitespace reason",
+        mutation: {
+          kind: "cliCommand",
+          body: {
+            arguments: ["agent", "mode", WORKER_ID],
+            input: { mode: "ai", reason: "\u0085\u2003 \t\n" },
+          },
         },
         expectedMessage: /mode request reason is empty, too long, or contains a NUL byte/i,
       },

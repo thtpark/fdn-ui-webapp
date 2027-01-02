@@ -10,6 +10,7 @@ import { asArray, asBool, asNumber, asObject, asString, isOutcomeUnknown } from 
 import {
   buildTaskVerifyPayload,
   type TaskVerifyDecision,
+  trimServerWhitespace,
   validateModeChangeReason,
   validateNoteChangeReason,
 } from "@shared/commands";
@@ -578,7 +579,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
             kind: "mode",
             target: t,
             revision: request.revision,
-            body: { mode, reason: reason.trim() },
+            body: { mode, reason: trimServerWhitespace(reason) },
           },
           refresh: [
             { kind: "agents" },
@@ -705,7 +706,7 @@ export const EditorModal: React.FC<{ request: EditorRequest }> = ({ request }) =
         request.kind === "noteEdit"
           ? validateNoteChangeReason(reason.trim())
           : request.kind === "agentMode"
-            ? validateModeChangeReason(reason.trim())
+            ? validateModeChangeReason(trimServerWhitespace(reason))
             : !reason.trim()
               ? "A clear non-secret reason is required."
               : null;
